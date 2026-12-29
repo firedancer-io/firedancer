@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* syscall, pwritev2, RENAME_EXCHANGE */
 #include "fd_votor_tile.h"
+#include "fd_votor_quic_private.h"
 #include <linux/futex.h>
 #include "generated/fd_votor_tile_seccomp.h"
 
@@ -23,10 +24,13 @@
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stake_weight.h"
 #include "../../util/net/fd_net_headers.h"
-#include "../../util/fd_hash32.h"
-#include "../../waltz/quic/fd_quic.h"
-#include "../../waltz/quic/fd_quic_conn.h"
-#include "../../waltz/quic/fd_quic_private.h"
+#include "../../ballet/siphash13/fd_siphash13.h"
+#include "../../waltz/slow/fd_slow_conn.h"
+#include "../../waltz/slow/fd_slow_tx.h"
+#include "../../waltz/slow/fd_slow_qos.h"
+#include "../../waltz/slow/fd_slow_ip_guard.h"
+#include "../../waltz/slow/fd_slow_retry.h"
+#include "../../waltz/slow/fd_wheel.h"
 #include "../replay/fd_replay_tile.h"
 #include "../restore/utils/fd_wfs.h"
 
@@ -57,15 +61,18 @@
 #define QUIC_CLOSE_CODE_TOO_MANY_CONNECTIONS (5U) /* agave_votor_transport::error::close_codes::TOO_MANY_CONNECTIONS */
 
 #define QUIC_BAN_TIMEOUT_NS   (10L*1000L*1000L*1000L) /* agave_bls_sigverify::bls_sigverifier::BAN_TIMEOUT */
-#define QUIC_K_GRANULARITY_NS (1000000L)              /* 1 ms, RFC 9002 kGranularity, same as FD_QUIC_K_GRANULARITY_NS */
 
 #define QUIC_CLIENT_CONN_BACKOFF_MIN_NS (1L*1000L*1000L*1000L)       /* 1 s */
 #define QUIC_CLIENT_CONN_BACKOFF_MAX_NS (1L*1000L*1000L*1000L)       /* 1 s */
 #define QUIC_CLIENT_CONN_AHEAD_NS       (10L*1000L*1000L*1000L)      /* connect to peers this long before our first ranked epoch, spreading the handshakes out (Agave admits next-epoch voters from 30000 slots out) */
 #define QUIC_CLIENT_CONN_MAX            (FD_VOTOR_VAT_MAX * (3 + 1)) /* one conn to every validator of the prev, curr and next epochs, plus an epoch of evicted conns still closing */
+#define QUIC_CLIENT_DIAL_PKT_CNT        (2UL)                        /* Initial packets per ClientHello (hybrid key share exceeds one MTU) */
+#define QUIC_CLIENT_RECONN_PER_TICK_MAX (8UL)                        /* pace reconnect waves across ticks */
 
-#define QUIC_SERVER_CONN_PER_PEER_MAX (2UL)                                              /* allow up to 2 per peer, in case of failures (zombies, network partition, etc.) */
-#define QUIC_SERVER_CONN_MAX          (FD_VOTOR_VAT_MAX * QUIC_SERVER_CONN_PER_PEER_MAX) /* at most FD_VOTOR_VAT_MAX connections */
+#define QUIC_SERVER_CONN_PER_PEER_MAX (2UL)    /* allow up to 2 per peer, in case of failures (zombies, network partition, etc.) */
+#define QUIC_CLIENT_HANDSHAKE_MAX     (2048UL)
+#define QUIC_SERVER_HANDSHAKE_MAX     (1024UL) /* dedicated handshake headroom above staked peer capacity */
+#define QUIC_SERVER_CONN_MAX          (FD_VOTOR_VAT_MAX * QUIC_SERVER_CONN_PER_PEER_MAX + QUIC_SERVER_HANDSHAKE_MAX)
 
 #define REWARD_VOTE_MAX        (FD_VOTOR_REWARD_SLOT_DELTA+FD_VOTOR_SLOTS_PER_WINDOW) /* voting slot+REWARD_VOTE_MAX needs ParentReady past slot+8's window, deciding slot's reward */
 #define REWARD_VOTE_RTT_MIN_NS (10000000L)                                            /* retry a reward vote no sooner than 10ms */
@@ -80,20 +87,30 @@
 
 #define SER_MAX (FD_VOTE_SER_MAX>FD_CERT_SER_MAX ? FD_VOTE_SER_MAX : FD_CERT_SER_MAX)
 
-static fd_quic_limits_t quic_client_limits = {
-  .conn_cnt                    = QUIC_CLIENT_CONN_MAX,
-  .handshake_cnt               = 1024UL,
-  .conn_id_cnt                 = FD_QUIC_MIN_CONN_ID_CNT,
-  .inflight_frame_cnt          = 16UL * QUIC_CLIENT_CONN_MAX,
-  .min_inflight_frame_cnt_conn = 8UL,
+/* max_inflight_pages_per_conn applies to each packet number space.  The
+   page pools cover the quota of every handshake (Initial and Handshake
+   spaces) and of every client connection (1-RTT datagrams), so peers
+   cannot exhaust them.  Server connections use no 1-RTT pages. */
+#define QUIC_INFLIGHT_PAGES_PER_SPACE (4UL)
+
+static votor_quic_limits_t const quic_client_limits = {
+  .conn_cnt                    = (uint)QUIC_CLIENT_CONN_MAX,
+  .handshake_cnt               = (uint)QUIC_CLIENT_HANDSHAKE_MAX,
+  .max_hs_per_ip               = FD_SLOW_IP_GUARD_DEFAULT_PER_IP,
+  .inflight_page_cnt           = (uint)( QUIC_INFLIGHT_PAGES_PER_SPACE * ( QUIC_CLIENT_CONN_MAX + 2UL*QUIC_CLIENT_HANDSHAKE_MAX ) ),
+  .max_inflight_pages_per_conn = (uint)QUIC_INFLIGHT_PAGES_PER_SPACE,
+  .rx_hs_ring_cnt              = 2048UL,
+  .rx_init_ring_cnt            = 2048UL,
 };
 
-static fd_quic_limits_t quic_server_limits = {
-  .conn_cnt                    = QUIC_SERVER_CONN_MAX,
-  .handshake_cnt               = 1024UL,
-  .conn_id_cnt                 = FD_QUIC_MIN_CONN_ID_CNT,
-  .inflight_frame_cnt          = 64UL * QUIC_SERVER_CONN_MAX,
-  .min_inflight_frame_cnt_conn = 32UL,
+static votor_quic_limits_t const quic_server_limits = {
+  .conn_cnt                    = (uint)QUIC_SERVER_CONN_MAX,
+  .handshake_cnt               = (uint)QUIC_SERVER_HANDSHAKE_MAX,
+  .max_hs_per_ip               = FD_SLOW_IP_GUARD_DEFAULT_PER_IP,
+  .inflight_page_cnt           = (uint)( QUIC_INFLIGHT_PAGES_PER_SPACE * 2UL*QUIC_SERVER_HANDSHAKE_MAX ),
+  .max_inflight_pages_per_conn = (uint)QUIC_INFLIGHT_PAGES_PER_SPACE,
+  .rx_hs_ring_cnt              = 2048UL,
+  .rx_init_ring_cnt            = 2048UL,
 };
 
 #define CONTACT_INFOS_LG_SLOT_CNT (16) /* FD_CONTACT_INFO_TABLE_SIZE keys, fill ratio 0.5 */
@@ -116,7 +133,7 @@ typedef struct contact_info contact_info_t;
 #define MAP_KEY_INVAL(k)        (!((k).ul[0]|(k).ul[1]|(k).ul[2]|(k).ul[3]))
 #define MAP_KEY_EQUAL(k0,k1)    (!memcmp(&(k0),&(k1),sizeof(fd_pubkey_t)))
 #define MAP_KEY_EQUAL_IS_SLOW   1
-#define MAP_KEY_HASH(key,seed)  ((uint)fd_hash32((key).uc,(seed)))
+#define MAP_KEY_HASH(key,seed)  ((uint)fd_siphash13_hash( (key).uc, sizeof(fd_pubkey_t), (seed), (seed) ^ 0x9e3779b97f4a7c15UL ))
 #include "../../util/tmpl/fd_map_dynamic.c"
 
 #define PEERS_LG_SLOT_CNT (13) /* Capacity for four epochs of FD_VOTOR_VAT_MAX identities. */
@@ -128,8 +145,10 @@ struct peer {
   ushort           prev_rank;
   ushort           curr_rank;
   ushort           next_rank;
-  fd_quic_conn_t * tx_conn;
-  fd_quic_conn_t * rx_conn[ QUIC_SERVER_CONN_PER_PEER_MAX ];
+  fd_slow_conn_t * tx_conn;
+  fd_slow_conn_t * rx_conn[ QUIC_SERVER_CONN_PER_PEER_MAX ];
+  votor_rx_rl_t    dgram_rl; /* post-AEAD per-peer 1-RTT DATAGRAM token bucket */
+  votor_rx_rl_t    pkt_rl;   /* post-AEAD per-peer 1-RTT packet token bucket */
   long             ban_ts;
   long             conn_ts;
   long             conn_backoff;
@@ -145,7 +164,7 @@ typedef struct peer peer_t;
 #define MAP_KEY_INVAL(k)        (!((k).ul[0]|(k).ul[1]|(k).ul[2]|(k).ul[3]))
 #define MAP_KEY_EQUAL(k0,k1)    (!memcmp(&(k0),&(k1),sizeof(fd_pubkey_t)))
 #define MAP_KEY_EQUAL_IS_SLOW   1
-#define MAP_KEY_HASH(key,seed)  ((uint)fd_hash32((key).uc,(seed)))
+#define MAP_KEY_HASH(key,seed)  ((uint)fd_siphash13_hash( (key).uc, sizeof(fd_pubkey_t), (seed), (seed) ^ 0x9e3779b97f4a7c15UL ))
 #include "../../util/tmpl/fd_map_dynamic.c"
 
 struct reconn {
@@ -168,7 +187,7 @@ struct reward_vote {
   long             retry_ts;
   long             backoff;
   ulong            tx_cnt;
-  fd_quic_conn_t * conn; /* conn the pkt_nums were sent on */
+  fd_slow_conn_t * conn; /* conn the pkt_nums were sent on */
   ulong            pkt_num[ REWARD_VOTE_TX_MAX ]; /* every send on conn, an ACK of any acks the vote */
   fd_vote_t        vote;
 };
@@ -346,15 +365,13 @@ struct fd_votor_tile {
 
   contact_info_t *   contact_infos;
   peer_t *           peers;
-  fd_pubkey_t        client_peer_id_keys[ QUIC_CLIENT_CONN_MAX ];
-  fd_pubkey_t        server_peer_id_keys[ QUIC_SERVER_CONN_MAX ];
   fd_net_rx_bounds_t net_in_bounds[ 32 ];
   uchar              net_buf[ FD_NET_MTU ];
-  fd_quic_t *        quic_client;
-  fd_quic_t *        quic_server;
+  votor_quic_ep_t *  quic_client;
+  votor_quic_ep_t *  quic_server;
   fd_clock_tile_t    clock[1];
-  fd_aio_t           quic_tx_aio[ 1 ];
   ushort             client_udp_port;
+  ushort             server_udp_port;
   uint               src_ip_addr;
   fd_ip4_udp_hdrs_t  hdr[ 1 ];
   ushort             net_id;
@@ -415,13 +432,13 @@ struct fd_votor_tile {
   /* Metrics */
 
   struct {
-    ulong datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_CNT ];
-    ulong vote_rx    [ FD_METRICS_ENUM_VOTE_RX_RESULT_CNT     ];
-    ulong cert_rx    [ FD_METRICS_ENUM_CERT_RX_RESULT_CNT     ];
-    ulong bls_verify;
-    ulong vote_history_write;
-    ulong leader_window_superseded;
-    ulong cert_tx_unstaked;
+    ulong      datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_CNT ];
+    ulong      vote_rx    [ FD_METRICS_ENUM_VOTE_RX_RESULT_CNT     ];
+    ulong      cert_rx    [ FD_METRICS_ENUM_CERT_RX_RESULT_CNT     ];
+    ulong      bls_verify;
+    ulong      vote_history_write;
+    ulong      leader_window_superseded;
+    ulong      cert_tx_unstaked;
   } metrics;
 
   /* Failover */
@@ -467,6 +484,41 @@ struct fd_votor_tile {
 };
 typedef struct fd_votor_tile fd_votor_tile_t;
 
+static inline votor_conn_meta_t *
+votor_conn_meta( fd_votor_tile_t const * ctx,
+                 fd_slow_conn_t const *  conn ) {
+  votor_quic_ep_t const * ep = conn->is_server ? ctx->quic_server : ctx->quic_client;
+  return &ep->meta_pool[ conn->conn_idx ];
+}
+
+/* conn_peer_key returns the identity of the peer that conn is attached
+   to, or NULL if there is none. */
+
+static inline fd_pubkey_t const *
+conn_peer_key( fd_votor_tile_t const * ctx,
+               fd_slow_conn_t const *  conn ) {
+  votor_conn_meta_t const * meta = votor_conn_meta( ctx, conn );
+  return meta->has_peer ? &meta->peer_id : NULL;
+}
+
+/* conn_peer returns the peer that conn is attached to, or NULL. */
+
+static inline peer_t *
+conn_peer( fd_votor_tile_t const * ctx,
+           fd_slow_conn_t const *  conn ) {
+  fd_pubkey_t const * id_key = conn_peer_key( ctx, conn );
+  return id_key ? peers_query( ctx->peers, *id_key, NULL ) : NULL;
+}
+
+static inline void
+conn_attach_peer( fd_votor_tile_t *      ctx,
+                  fd_slow_conn_t const * conn,
+                  fd_pubkey_t const *    id_key ) {
+  votor_conn_meta_t * meta = votor_conn_meta( ctx, conn );
+  meta->peer_id  = *id_key;
+  meta->has_peer = 1U;
+}
+
 #define GUI_MSG_MAX (QUIC_DGRAM_BURST+REWARD_VOTE_MAX+4UL)
 FD_STATIC_ASSERT( 2UL*GUI_MSG_MAX<=FD_VOTOR_GUI_REC_MAX, gui_rec_max );
 
@@ -507,7 +559,7 @@ gui_publish( fd_votor_tile_t *   ctx,
 
 static void
 report_alpenglow_vote( fd_votor_tile_t * ctx,
-                       fd_quic_conn_t *  conn,
+                       fd_slow_conn_t *  conn,
                        fd_vote_t const * vote,
                        uchar             tag,
                        int               result,
@@ -528,9 +580,9 @@ report_alpenglow_vote( fd_votor_tile_t * ctx,
     if( FD_LIKELY( block_hash ) ) memcpy( ev.block_id, block_hash, sizeof(fd_block_hash_t) );
   }
 
-  fd_pubkey_t const * id_key = conn ? fd_quic_conn_get_context( conn ) : &ctx->id_key;
+  fd_pubkey_t const * id_key = conn ? conn_peer_key( ctx, conn ) : &ctx->id_key;
   FD_STORE( ushort, ev.received_from_ip+10, (ushort)0xffff );
-  FD_STORE( uint,   ev.received_from_ip+12, conn ? conn->peer[ 0 ].ip_addr : ctx->src_ip_addr );
+  FD_STORE( uint,   ev.received_from_ip+12, conn ? conn->peer_ip4 : ctx->src_ip_addr );
   if( FD_LIKELY( id_key ) ) memcpy( ev.received_from_identity, id_key->uc, sizeof(fd_pubkey_t) );
 
   ev.our_vote                           = !conn;
@@ -571,14 +623,14 @@ report_alpenglow_vote( fd_votor_tile_t * ctx,
       peer_t const * peer = &ctx->peers[ slot ];
       if( FD_LIKELY(    peers_key_inval( peer->id_key )
                      || !peer->tx_conn
-                     || peer->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE
+                     || peer->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE
                      || (peer==reward_leader)!=(reason==FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD) ) ) continue;
       ushort rank = fd_ushort_if( rank_slot>=ctx->next_epoch_slot, peer->next_rank, fd_ushort_if( rank_slot>=ctx->curr_epoch_slot, peer->curr_rank, peer->prev_rank ) );
       if( FD_UNLIKELY( rank>=cnt ) ) continue;
       memcpy( ev.broadcast_to[ rank ].identity, peer->id_key.uc, sizeof(fd_pubkey_t) );
       FD_STORE( ushort, ev.broadcast_to[ rank ].ip+10, (ushort)0xffff );
-      FD_STORE( uint,   ev.broadcast_to[ rank ].ip+12, peer->tx_conn->peer[ 0 ].ip_addr );
-      ev.broadcast_to[ rank ].port = peer->tx_conn->peer[ 0 ].udp_port;
+      FD_STORE( uint,   ev.broadcast_to[ rank ].ip+12, peer->tx_conn->peer_ip4 );
+      ev.broadcast_to[ rank ].port = peer->tx_conn->peer_port;
     }
     ev.broadcast_to_cnt = cnt;
   }
@@ -588,7 +640,7 @@ report_alpenglow_vote( fd_votor_tile_t * ctx,
 
 static void
 report_alpenglow_cert( fd_votor_tile_t * ctx,
-                       fd_quic_conn_t *  conn,
+                       fd_slow_conn_t *  conn,
                        fd_cert_t const * cert,
                        uchar             tag,
                        int               result,
@@ -628,9 +680,9 @@ report_alpenglow_cert( fd_votor_tile_t * ctx,
     }
   }
 
-  fd_pubkey_t const * id_key = conn ? fd_quic_conn_get_context( conn ) : &ctx->id_key;
+  fd_pubkey_t const * id_key = conn ? conn_peer_key( ctx, conn ) : &ctx->id_key;
   FD_STORE( ushort, ev.relayer_ip+10, (ushort)0xffff );
-  FD_STORE( uint,   ev.relayer_ip+12, conn ? conn->peer[ 0 ].ip_addr : ctx->src_ip_addr );
+  FD_STORE( uint,   ev.relayer_ip+12, conn ? conn->peer_ip4 : ctx->src_ip_addr );
   if( FD_LIKELY( id_key ) ) memcpy( ev.relayer_identity, id_key->uc, sizeof(fd_pubkey_t) );
 
   ev.our_cert             = !conn;
@@ -644,18 +696,61 @@ report_alpenglow_cert( fd_votor_tile_t * ctx,
     fd_memset( ev.broadcast_to, 0, cnt*sizeof(fd_event_alpenglow_cert_broadcast_to_t) );
     for( ulong slot=0UL; slot<peers_slot_cnt( ctx->peers ); slot++ ) {
       peer_t const * peer = &ctx->peers[ slot ];
-      if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) continue;
+      if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE ) ) continue;
       ushort rank = fd_ushort_if( ev.slot>=ctx->next_epoch_slot, peer->next_rank, fd_ushort_if( ev.slot>=ctx->curr_epoch_slot, peer->curr_rank, peer->prev_rank ) );
       if( FD_UNLIKELY( rank>=cnt ) ) continue;
       memcpy( ev.broadcast_to[ rank ].identity, peer->id_key.uc, sizeof(fd_pubkey_t) );
       FD_STORE( ushort, ev.broadcast_to[ rank ].ip+10, (ushort)0xffff );
-      FD_STORE( uint,   ev.broadcast_to[ rank ].ip+12, peer->tx_conn->peer[ 0 ].ip_addr );
-      ev.broadcast_to[ rank ].port = peer->tx_conn->peer[ 0 ].udp_port;
+      FD_STORE( uint,   ev.broadcast_to[ rank ].ip+12, peer->tx_conn->peer_ip4 );
+      ev.broadcast_to[ rank ].port = peer->tx_conn->peer_port;
     }
     ev.broadcast_to_cnt = cnt;
   }
 
   fd_event_report_alpenglow_cert( &ev );
+}
+
+/* reconn_schedule queues a connect to peer at time timeout, unless one is
+   queued already. */
+
+static void
+reconn_schedule( fd_votor_tile_t * ctx,
+                 peer_t *          peer,
+                 long              timeout ) {
+  if( FD_UNLIKELY( peer->reconn_pending ) ) return;
+  reconn_t reconn = { .timeout = timeout, .id_key = peer->id_key };
+  reconn_prq_insert( ctx->reconn_prq, &reconn );
+  peer->reconn_pending = 1;
+}
+
+/* conn_close_detached closes *conn on behalf of its peer and sets it to
+   NULL.  Detaches it from the peer first, so that the close does not
+   cause a reconnect.  No-op if *conn is NULL. */
+
+static void
+conn_close_detached( fd_votor_tile_t * ctx,
+                     fd_slow_conn_t ** conn,
+                     ulong             err_code,
+                     int               is_app,
+                     long              now ) {
+  if( !*conn ) return;
+  votor_quic_ep_t * ep = (*conn)->is_server ? ctx->quic_server : ctx->quic_client;
+  votor_conn_meta( ctx, *conn )->has_peer = 0U;
+  votor_quic_ep_close_conn( ctx, ep, *conn, err_code, is_app, now );
+  *conn = NULL;
+}
+
+/* peer_close_conns closes all conns to and from peer. */
+
+static void
+peer_close_conns( fd_votor_tile_t * ctx,
+                  peer_t *          peer,
+                  ulong             app_err_code,
+                  long              now ) {
+  for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) {
+    conn_close_detached( ctx, &peer->rx_conn[ i ], app_err_code, 1, now );
+  }
+  conn_close_detached( ctx, &peer->tx_conn, app_err_code, 1, now );
 }
 
 static void
@@ -664,23 +759,9 @@ ban_peer( fd_votor_tile_t * ctx,
           long              now ) {
   FD_BASE58_ENCODE_32_BYTES( peer->id_key.uc, id_key_b58 );
   FD_LOG_WARNING(( "banning peer %s", id_key_b58 ));
-  for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) {
-    if( FD_UNLIKELY( !peer->rx_conn[ i ] ) ) continue;
-    fd_quic_conn_set_context( peer->rx_conn[ i ], NULL );
-    fd_quic_conn_close( peer->rx_conn[ i ], QUIC_CLOSE_CODE_BANNED );
-    peer->rx_conn[ i ] = NULL;
-  }
-  if( FD_LIKELY( peer->tx_conn ) ) {
-    fd_quic_conn_set_context( peer->tx_conn, NULL );
-    fd_quic_conn_close( peer->tx_conn, QUIC_CLOSE_CODE_BANNED );
-    peer->tx_conn = NULL;
-  }
+  peer_close_conns( ctx, peer, QUIC_CLOSE_CODE_BANNED, now );
   peer->ban_ts = now;
-  if( FD_LIKELY( !peer->reconn_pending ) ) { /* redial outbound when the ban lapses */
-    reconn_t reconn = { .timeout = now+QUIC_BAN_TIMEOUT_NS, .id_key = peer->id_key };
-    reconn_prq_insert( ctx->reconn_prq, &reconn );
-    peer->reconn_pending = 1;
-  }
+  reconn_schedule( ctx, peer, now+QUIC_BAN_TIMEOUT_NS ); /* redial outbound when the ban lapses */
 }
 
 static void
@@ -716,72 +797,123 @@ quic_client_connect( fd_votor_tile_t *      ctx,
   if( FD_UNLIKELY( peer->prev_rank==USHORT_MAX && peer->curr_rank==USHORT_MAX && peer->next_rank==USHORT_MAX ) ) return;
   if( FD_UNLIKELY( peer->tx_conn ) ) return;
   if( FD_UNLIKELY( now<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) { /* redial when the ban lapses, nothing else would */
-    if( FD_LIKELY( !peer->reconn_pending ) ) {
-      reconn_t reconn = { .timeout = peer->ban_ts+QUIC_BAN_TIMEOUT_NS, .id_key = peer->id_key };
-      reconn_prq_insert( ctx->reconn_prq, &reconn );
-      peer->reconn_pending = 1;
-    }
+    reconn_schedule( ctx, peer, peer->ban_ts+QUIC_BAN_TIMEOUT_NS );
     return;
   }
 
-  fd_quic_conn_t * conn = fd_quic_connect( ctx->quic_client, ci->ip4, ci->port, ctx->src_ip_addr, ctx->client_udp_port, now );
+  /* Outside of stem callbacks that can publish, packets are held back in
+     net_tx.  If the ClientHello does not fit, let after_credit dial. */
+  if( FD_UNLIKELY( !ctx->stem && ctx->net_out_mem && ctx->net_tx_cnt+QUIC_CLIENT_DIAL_PKT_CNT>FD_VOTOR_NET_BURST ) ) {
+    reconn_schedule( ctx, peer, now );
+    return;
+  }
+
+  /* Pin the peer's identity, so that the handshake fails before we
+     authenticate to whoever else holds its address */
+  fd_slow_conn_t * conn = votor_quic_ep_connect( ctx, ctx->quic_client, ci->ip4, ci->port,
+                                                 ctx->src_ip_addr, ctx->client_udp_port,
+                                                 peer->id_key.uc, now );
   if( FD_UNLIKELY( !conn ) ) {
-    if( FD_LIKELY( !peer->reconn_pending ) ) {
-      reconn_t reconn = { .timeout = now+QUIC_CLIENT_CONN_BACKOFF_MIN_NS, .id_key = peer->id_key };
-      reconn_prq_insert( ctx->reconn_prq, &reconn );
-      peer->reconn_pending = 1;
-    }
+    reconn_schedule( ctx, peer, now+QUIC_CLIENT_CONN_BACKOFF_MIN_NS );
     return;
   }
-
-  memcpy( conn->tls_hs->hs.cli.server_pubkey, peer->id_key.uc, sizeof(fd_pubkey_t) ); /* fail the handshake before authenticating to whoever else holds the peer's address */
-  conn->tls_hs->hs.cli.server_pubkey_len = sizeof(fd_pubkey_t);
-  conn->tls_hs->hs.cli.server_pubkey_pin = 1;
-
-  peer->conn_ts = now;
-  ctx->client_peer_id_keys[ conn->conn_idx ] = peer->id_key;
-  fd_quic_conn_set_context( conn, &ctx->client_peer_id_keys[ conn->conn_idx ] );
+  conn_attach_peer( ctx, conn, &peer->id_key );
   peer->tx_conn = conn;
-  for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) if( ctx->reward_votes[ i ].conn==conn ) ctx->reward_votes[ i ].conn = NULL;
+  peer->conn_ts = now;
+
+  /* Forget packet numbers of a previous conn in the same slot */
+  for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) {
+    if( ctx->reward_votes[ i ].conn==conn ) ctx->reward_votes[ i ].conn = NULL;
+  }
 }
 
-static ulong
-quic_client_datagram_tx( fd_votor_tile_t *   ctx,
-                         fd_stem_context_t * stem,
-                         fd_quic_conn_t *    conn,
-                         uchar const *       buf,
-                         ulong               buf_sz ) {
-  uchar * packet_l2 = fd_chunk_to_laddr( ctx->net_out_mem, ctx->net_out_chunk );
-  uchar * payload   = packet_l2 + sizeof(fd_ip4_udp_hdrs_t);
+/* votor_net_tx_flush publishes the packets held back in net_tx. */
 
-  ulong pkt_num;
-  ulong pkt_sz = fd_quic_conn_tx_dgram( conn, payload, FD_NET_MTU-sizeof(fd_ip4_udp_hdrs_t), buf, buf_sz, &pkt_num );
-  if( FD_UNLIKELY( !pkt_sz ) ) return ULONG_MAX;
+static void
+votor_net_tx_flush( fd_votor_tile_t *   ctx,
+                    fd_stem_context_t * stem ) {
+  if( FD_UNLIKELY( !stem ) ) return;
+  for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) {
+    fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
+  }
+  ctx->net_tx_cnt = 0UL;
+}
 
-  fd_ip4_udp_hdrs_t * hdr = (fd_ip4_udp_hdrs_t *)fd_type_pun( packet_l2 );
+uchar *
+votor_quic_tx_buf( fd_votor_tile_t * ctx,
+                   votor_quic_ep_t * ep ) {
+  if( FD_UNLIKELY( !ctx->net_out_mem ) ) return ep->tx_scratch;
+  if( FD_UNLIKELY( !ctx->stem && ctx->net_tx_cnt>=FD_VOTOR_NET_BURST ) ) return NULL;
+  return (uchar *)fd_chunk_to_laddr( ctx->net_out_mem, ctx->net_out_chunk ) + sizeof(fd_ip4_udp_hdrs_t);
+}
+
+void
+votor_quic_tx_publish( fd_votor_tile_t * ctx,
+                       votor_quic_ep_t * ep,
+                       uint              peer_ip4,
+                       ushort            peer_port,
+                       uint              self_ip4,
+                       ushort            self_port,
+                       ulong             pkt_sz ) {
+  if( !pkt_sz ) return;
+  ulong sz_l2 = sizeof(fd_ip4_udp_hdrs_t)+pkt_sz;
+  if( ep->is_server ) {
+    FD_MCNT_INC( VOTOR, SERVER_PKT_TX,       1UL   );
+    FD_MCNT_INC( VOTOR, SERVER_PKT_TX_BYTES, sz_l2 );
+  } else {
+    FD_MCNT_INC( VOTOR, CLIENT_PKT_TX,       1UL   );
+    FD_MCNT_INC( VOTOR, CLIENT_PKT_TX_BYTES, sz_l2 );
+  }
+  if( FD_UNLIKELY( !ctx->net_out_mem ) ) return;
+
+  ulong               chunk = ctx->net_out_chunk;
+  fd_ip4_udp_hdrs_t * hdr   = fd_chunk_to_laddr( ctx->net_out_mem, chunk );
   *hdr = *ctx->hdr;
 
-  hdr->ip4->daddr       = conn->peer[ 0 ].ip_addr;
+  hdr->ip4->saddr       = self_ip4;
+  hdr->ip4->daddr       = peer_ip4;
   hdr->ip4->net_tot_len = fd_ushort_bswap( (ushort)( pkt_sz+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) ) );
   hdr->ip4->net_id      = fd_ushort_bswap( ctx->net_id++ );
   hdr->ip4->check       = 0;
   hdr->ip4->check       = fd_ip4_hdr_check_fast( hdr->ip4 );
 
-  hdr->udp->net_dport = fd_ushort_bswap( conn->peer[ 0 ].udp_port );
+  hdr->udp->net_sport = fd_ushort_bswap( self_port );
+  hdr->udp->net_dport = fd_ushort_bswap( peer_port );
   hdr->udp->net_len   = fd_ushort_bswap( (ushort)( pkt_sz+sizeof(fd_udp_hdr_t) ) );
-  hdr->udp->check     = (ushort)0;
+  hdr->udp->check     = 0;
 
-  uint  ip_dst = hdr->ip4->daddr;
-  ulong sig    = fd_disco_netmux_sig( ip_dst, 0U, ip_dst, DST_PROTO_OUTGOING, FD_NETMUX_SIG_MIN_HDR_SZ );
-  ulong sz_l2  = sizeof(fd_ip4_udp_hdrs_t) + pkt_sz;
-  fd_stem_publish( stem, OUT_IDX_NET, sig, ctx->net_out_chunk, sz_l2, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
-  ctx->net_out_chunk = fd_dcache_compact_next( ctx->net_out_chunk, FD_NET_MTU, ctx->net_out_chunk0, ctx->net_out_wmark );
-  ctx->quic_client->metrics.net_tx_pkt_cnt++; /* bypasses fd_quic's aio send, which counts the rest */
-  ctx->quic_client->metrics.net_tx_byte_cnt += sz_l2-sizeof(fd_eth_hdr_t); /* IP bytes, as fd_quic counts */
+  ulong sig = fd_disco_netmux_sig( peer_ip4, 0U, peer_ip4, DST_PROTO_OUTGOING, FD_NETMUX_SIG_MIN_HDR_SZ );
+  if( FD_LIKELY( ctx->stem ) ) {
+    votor_net_tx_flush( ctx, ctx->stem );
+    fd_stem_publish( ctx->stem, OUT_IDX_NET, sig, chunk, sz_l2, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
+  } else {
+    ctx->net_tx[ ctx->net_tx_cnt ].chunk = chunk;
+    ctx->net_tx[ ctx->net_tx_cnt ].sz    = sz_l2;
+    ctx->net_tx[ ctx->net_tx_cnt ].sig   = sig;
+    ctx->net_tx_cnt++;
+  }
+  ctx->net_out_chunk = fd_dcache_compact_next( chunk, FD_NET_MTU, ctx->net_out_chunk0, ctx->net_out_wmark );
+}
+
+/* quic_client_datagram_tx sends buf to the peer of conn.  Returns the
+   number of the packet that carries it, or ULONG_MAX if it was not
+   sent. */
+
+static ulong
+quic_client_datagram_tx( fd_votor_tile_t *   ctx,
+                         fd_stem_context_t * stem,
+                         fd_slow_conn_t *    conn,
+                         uchar const *       buf,
+                         ulong               buf_sz,
+                         long                now ) {
+  fd_stem_context_t * prev_stem = ctx->stem;
+  ctx->stem = stem;
+  ulong pkt_num = votor_quic_ep_send_dgram( ctx, ctx->quic_client, conn, buf, buf_sz, now );
+  ctx->stem = prev_stem;
   return pkt_num;
 }
 
-/* QUIC callback */
+/* TLS Ed25519 signer (fd_tls_sign_t for keyguard) */
 
 static void
 quic_sign( void *      signer_ctx,
@@ -791,97 +923,54 @@ quic_sign( void *      signer_ctx,
   fd_keyguard_client_sign( ctx->keyguard_client, sig, msg, FD_TLS_CV_SIGN_SZ, FD_KEYGUARD_SIGN_TYPE_ED25519 );
 }
 
-/* QUIC callback */
+/* QUIC client and server event handlers */
 
-static int
-quic_aio_tx( void *                    _ctx,
-             fd_aio_pkt_info_t const * batch,
-             ulong                     batch_cnt,
-             ulong *                   opt_batch_idx,
-             int                       flush ) {
-  (void)flush;
-
-  fd_votor_tile_t * ctx = _ctx;
-
-  for( ulong i=0UL; i<batch_cnt; i++ ) {
-    if( FD_UNLIKELY( ctx->net_tx_cnt==FD_VOTOR_NET_BURST ) ) {
-      if( FD_LIKELY( opt_batch_idx ) ) *opt_batch_idx = i;
-      return FD_AIO_ERR_AGAIN;
-    }
-    if( FD_UNLIKELY( batch[ i ].buf_sz<FD_NETMUX_SIG_MIN_HDR_SZ ) ) continue;
-
-    ulong const sz_l2 = sizeof(fd_eth_hdr_t) + batch[ i ].buf_sz;
-    if( FD_UNLIKELY( sz_l2>FD_ETH_PAYLOAD_MAX ) ) continue;
-
-    uint const ip_dst = FD_LOAD( uint, batch[ i ].buf+offsetof( fd_ip4_hdr_t, daddr_c ) );
-    uchar * packet_l2 = fd_chunk_to_laddr( ctx->net_out_mem, ctx->net_out_chunk );
-    uchar * packet_l3 = packet_l2 + sizeof(fd_eth_hdr_t);
-    memset( packet_l2, 0, 12 );
-    FD_STORE( ushort, packet_l2+offsetof( fd_eth_hdr_t, net_type ), fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) );
-    fd_memcpy( packet_l3, batch[ i ].buf, batch[ i ].buf_sz );
-
-    ctx->net_tx[ ctx->net_tx_cnt ].chunk = ctx->net_out_chunk;
-    ctx->net_tx[ ctx->net_tx_cnt ].sz    = sz_l2;
-    ctx->net_tx[ ctx->net_tx_cnt ].sig   = fd_disco_netmux_sig( ip_dst, 0U, ip_dst, DST_PROTO_OUTGOING, FD_NETMUX_SIG_MIN_HDR_SZ );
-    ctx->net_tx_cnt++;
-
-    ctx->net_out_chunk = fd_dcache_compact_next( ctx->net_out_chunk, FD_NET_MTU, ctx->net_out_chunk0, ctx->net_out_wmark );
-  }
-
-  if( FD_LIKELY( opt_batch_idx ) ) *opt_batch_idx = batch_cnt;
-
-  return FD_AIO_SUCCESS;
-}
-
-/* QUIC callback */
-
-static void
-quic_client_conn_final( fd_quic_conn_t * conn,
-                        void *           quic_ctx ) {
-  fd_votor_tile_t *   ctx    = quic_ctx;
-  fd_pubkey_t const * id_key = fd_quic_conn_get_context( conn ); /* NULL for conns we closed ourselves, which are not reconnected */
-  if( FD_UNLIKELY( !id_key ) ) return;
-  peer_t * peer = peers_query( ctx->peers, *id_key, NULL );
+void
+quic_client_conn_final( fd_votor_tile_t * ctx,
+                        fd_slow_conn_t *  conn ) {
+  peer_t * peer = conn_peer( ctx, conn ); /* NULL if we closed the conn ourselves */
   if( FD_UNLIKELY( !peer ) ) return;
 
   long now = fd_clock_tile_now( ctx->clock );
-  long pto = (long)( conn->rtt->smoothed_rtt + fmaxf( 4.0f*conn->rtt->var_rtt, (float)QUIC_K_GRANULARITY_NS ) + conn->peer_max_ack_delay_ns ); /* RFC 9002 PTO */
+  long pto = fd_slow_pto_ns( &conn->rtt, conn->peer_max_ack_delay_ns, 0U ); /* RFC 9002 PTO */
   peer->tx_conn      = NULL;
   peer->conn_backoff = fd_long_min( fd_long_max( 2L*peer->conn_backoff, pto ), QUIC_CLIENT_CONN_BACKOFF_MAX_NS );
   peer->conn_ts      = now;
-  if( FD_LIKELY( !peer->reconn_pending ) ) {
-    reconn_t reconn = { .timeout = now+peer->conn_backoff, .id_key = peer->id_key };
-    reconn_prq_insert( ctx->reconn_prq, &reconn );
-    peer->reconn_pending = 1;
-  }
+  reconn_schedule( ctx, peer, now+peer->conn_backoff );
 }
 
-/* QUIC callback */
+void
+quic_conn_rx_rl( fd_votor_tile_t *      ctx,
+                 fd_slow_conn_t const * conn,
+                 votor_rx_rl_t **       pkt_rl,
+                 votor_rx_rl_t **       dgram_rl ) {
+  peer_t * peer = conn_peer( ctx, conn );
+  if( FD_UNLIKELY( !peer ) ) return;
+  *pkt_rl   = &peer->pkt_rl;
+  *dgram_rl = &peer->dgram_rl;
+}
 
-static void
-quic_client_conn_hs_complete( fd_quic_conn_t * conn,
-                              void *           quic_ctx ) {
-  fd_votor_tile_t *   ctx    = quic_ctx;
-  fd_pubkey_t const * id_key = fd_quic_conn_get_context( conn );
+void
+quic_client_conn_hs_complete( fd_votor_tile_t * ctx,
+                              fd_slow_conn_t *  conn,
+                              uchar const *     peer_pubkey ) {
+  fd_pubkey_t const * id_key = conn_peer_key( ctx, conn );
   if( FD_UNLIKELY( !id_key ) ) return;
 
-  if( FD_LIKELY( !conn->tls_hs || memcmp( conn->tls_hs->hs.cli.server_pubkey, id_key->uc, sizeof(fd_pubkey_t) ) ) ) {
-    fd_quic_conn_close( conn, QUIC_CLOSE_CODE_INVALID_IDENTITY );
+  if( FD_UNLIKELY( !peer_pubkey || memcmp( peer_pubkey, id_key->uc, sizeof(fd_pubkey_t) ) ) ) {
+    votor_quic_ep_close_conn( ctx, ctx->quic_client, conn, QUIC_CLOSE_CODE_INVALID_IDENTITY, 1,
+                              fd_clock_tile_now( ctx->clock ) );
     return;
   }
-
-  peer_t * peer = peers_query( ctx->peers, *id_key, NULL );
+  peer_t * peer = conn_peer( ctx, conn );
   if( FD_LIKELY( peer ) ) peer->conn_backoff = 0L;
 }
 
-/* QUIC callback */
-
-static void
-quic_client_ack_range( fd_quic_conn_t * conn,
-                       ulong            pkt_num_lo,
-                       ulong            pkt_num_hi,
-                       void *           quic_ctx ) {
-  fd_votor_tile_t * ctx = quic_ctx;
+void
+quic_client_ack_range( fd_votor_tile_t * ctx,
+                       fd_slow_conn_t *  conn,
+                       ulong             pkt_num_lo,
+                       ulong             pkt_num_hi ) {
   for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) {
     reward_vote_t * rv = &ctx->reward_votes[ i ];
     if( FD_LIKELY( rv->slot==ULONG_MAX || rv->conn!=conn ) ) continue;
@@ -896,60 +985,66 @@ quic_client_ack_range( fd_quic_conn_t * conn,
   }
 }
 
-/* QUIC callback */
+/* peer_rx_conn_acquire returns the slot in rx_conn for a new conn from
+   peer.  If all are in use, closes the conn we heard from least recently,
+   so that a peer that restarted or moved can reconnect right away. */
 
-static void
-quic_server_conn_new( fd_quic_conn_t * conn,
-                      void *           _ctx ) {
-  if( FD_UNLIKELY( !conn->tls_hs ) ) return; /* no authenticated identity, so no votes will be attributed */
-  fd_pubkey_t const * id_key = (fd_pubkey_t const *)fd_type_pun_const( conn->tls_hs->hs.srv.client_pubkey );
-
-  fd_votor_tile_t * ctx  = _ctx;
-  peer_t *          peer = peers_query( ctx->peers, *id_key, NULL );
-  if( FD_LIKELY( ctx->curr_epoch_info ) && FD_UNLIKELY( !peer ) ) {
-    fd_quic_conn_close( conn, QUIC_CLOSE_CODE_NOT_ADMITTED );
-    return;
+static fd_slow_conn_t **
+peer_rx_conn_acquire( fd_votor_tile_t * ctx,
+                      peer_t *          peer,
+                      long              now ) {
+  fd_slow_conn_t ** oldest = &peer->rx_conn[ 0 ];
+  for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) {
+    fd_slow_conn_t ** slot = &peer->rx_conn[ i ];
+    if( !*slot ) return slot;
+    if( (*slot)->last_rx_ts<(*oldest)->last_rx_ts ) oldest = slot;
   }
-  if( FD_UNLIKELY( peer && fd_clock_tile_now( ctx->clock )<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) {
-    fd_quic_conn_close( conn, QUIC_CLOSE_CODE_BANNED );
-    return;
-  }
-  ulong idx = 0UL;
-  while( peer && idx<QUIC_SERVER_CONN_PER_PEER_MAX && peer->rx_conn[ idx ] ) idx++;
-  if( FD_UNLIKELY( idx==QUIC_SERVER_CONN_PER_PEER_MAX ) ) { /* never the incumbents: another node's contact info can make the peer dial us */
-    fd_quic_conn_close( conn, QUIC_CLOSE_CODE_TOO_MANY_CONNECTIONS );
-    return;
-  }
-  ctx->server_peer_id_keys[ conn->conn_idx ] = *id_key;
-  fd_quic_conn_set_context( conn, &ctx->server_peer_id_keys[ conn->conn_idx ] );
-  if( FD_LIKELY( peer ) ) peer->rx_conn[ idx ] = conn;
+  /* Reconnects must not tie up shared pool slots while draining. */
+  votor_quic_ep_close_conn( ctx, ctx->quic_server, *oldest, QUIC_CLOSE_CODE_TOO_MANY_CONNECTIONS, 1, now );
+  votor_quic_finalize_conn( ctx, ctx->quic_server, *oldest );
+  return oldest;
 }
 
-/* QUIC callback */
+void
+quic_server_conn_hs_complete( fd_votor_tile_t * ctx,
+                              fd_slow_conn_t *  conn,
+                              uchar const *     peer_pubkey ) {
+  long                now    = fd_clock_tile_now( ctx->clock );
+  fd_pubkey_t const * id_key = fd_type_pun_const( peer_pubkey );
+  peer_t *            peer   = id_key ? peers_query( ctx->peers, *id_key, NULL ) : NULL;
 
-static void
-quic_server_conn_final( fd_quic_conn_t * conn,
-                        void *           _ctx ) {
-  fd_votor_tile_t *   ctx    = _ctx;
-  fd_pubkey_t const * id_key = fd_quic_conn_get_context( conn );
-  fd_quic_conn_set_context( conn, NULL ); /* a reused conn slot must not carry this peer's key */
-  if( FD_UNLIKELY( !id_key ) ) return;
-  peer_t * peer = peers_query( ctx->peers, *id_key, NULL );
+  /* Until the first epoch arrives, any identity could turn out to be a
+     peer */
+  if( FD_UNLIKELY( !id_key || ( !peer && ctx->curr_epoch_info ) ) ) {
+    votor_quic_ep_close_conn( ctx, ctx->quic_server, conn, QUIC_CLOSE_CODE_NOT_ADMITTED, 1, now );
+    return;
+  }
+  if( FD_UNLIKELY( peer && now<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) {
+    votor_quic_ep_close_conn( ctx, ctx->quic_server, conn, QUIC_CLOSE_CODE_BANNED, 1, now );
+    return;
+  }
+  if( FD_LIKELY( peer ) ) *peer_rx_conn_acquire( ctx, peer, now ) = conn;
+  conn_attach_peer( ctx, conn, id_key );
+}
+
+void
+quic_server_conn_final( fd_votor_tile_t * ctx,
+                        fd_slow_conn_t *  conn ) {
+  peer_t * peer = conn_peer( ctx, conn );
+  votor_conn_meta( ctx, conn )->has_peer = 0U;
   if( FD_UNLIKELY( !peer ) ) return;
-  for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) if( FD_UNLIKELY( peer->rx_conn[ i ]==conn ) ) peer->rx_conn[ i ] = NULL;
+  for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) {
+    if( FD_UNLIKELY( peer->rx_conn[ i ]==conn ) ) peer->rx_conn[ i ] = NULL;
+  }
 }
 
-/* QUIC callback */
-
-static void
-quic_server_datagram_rx( fd_quic_conn_t * conn,
-                         uchar const *    data,
-                         ulong            data_sz,
-                         void *           _ctx ) {
-
-  fd_votor_tile_t * ctx = _ctx;
+void
+quic_server_datagram_rx( fd_votor_tile_t * ctx,
+                         fd_slow_conn_t *  conn,
+                         uchar const *     data,
+                         ulong             data_sz ) {
   if( FD_UNLIKELY( !ctx->init  ) ) { ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_NOT_READY_IDX ]++; return; }
-  if( FD_UNLIKELY( conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) { ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_NOT_ADMITTED_IDX ]++; return; }
+  if( FD_UNLIKELY( conn->state!=FD_SLOW_CONN_STATE_ACTIVE ) ) { ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_NOT_ADMITTED_IDX ]++; return; }
   if( FD_UNLIKELY( data_sz<2UL ) ) { ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_TOO_SMALL_IDX ]++; return; }
   uchar kind = data[ 1 ];
 
@@ -960,14 +1055,15 @@ quic_server_datagram_rx( fd_quic_conn_t * conn,
   case FD_VOTE_SERDE_TAG_NOTAR_FALLBACK:
   case FD_VOTE_SERDE_TAG_SKIP_FALLBACK: {
     ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_VOTE_IDX ]++;
-    fd_pubkey_t const * id_key = fd_quic_conn_get_context( conn );
+    fd_pubkey_t const * id_key = conn_peer_key( ctx, conn );
     if( FD_UNLIKELY( !id_key ) ) { ctx->metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_UNKNOWN_SIGNER_IDX ]++; report_alpenglow_vote( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_UNKNOWN_PEER, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_NOT_OUR_VOTE, 0L, 0L, NULL ); return; }
     peer_t * peer = peers_query( ctx->peers, *id_key, NULL );
     if( FD_UNLIKELY( !peer ) ) { ctx->metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_NOT_PEER_IDX ]++; report_alpenglow_vote( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_UNKNOWN_PEER, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_NOT_OUR_VOTE, 0L, 0L, NULL ); return; }
-    if( FD_UNLIKELY( fd_clock_tile_now( ctx->clock )<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) {
+    long now = fd_clock_tile_now( ctx->clock );
+    if( FD_UNLIKELY( now<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) {
       ctx->metrics.vote_rx[FD_METRICS_ENUM_VOTE_RX_RESULT_V_BANNED_IDX]++;
       report_alpenglow_vote( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_BANNED_PEER, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_NOT_OUR_VOTE, 0L, 0L, NULL );
-      fd_quic_conn_close( conn, QUIC_CLOSE_CODE_BANNED );
+      votor_quic_ep_close_conn( ctx, ctx->quic_server, conn, QUIC_CLOSE_CODE_BANNED, 1, now );
       return;
     }
 
@@ -1024,11 +1120,12 @@ quic_server_datagram_rx( fd_quic_conn_t * conn,
   case FD_CERT_SERDE_TAG_NOTAR_FALLBACK:
   case FD_CERT_SERDE_TAG_SKIP: {
     ctx->metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_CERT_IDX ]++;
-    fd_pubkey_t const * id_key = fd_quic_conn_get_context( conn );
+    fd_pubkey_t const * id_key = conn_peer_key( ctx, conn );
     if( FD_UNLIKELY( !id_key ) ) { ctx->metrics.cert_rx[ FD_METRICS_ENUM_CERT_RX_RESULT_V_UNKNOWN_SIGNER_IDX ]++; report_alpenglow_cert( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_CERT_PROCESSING_RESULT_UNKNOWN_PEER, 0L, 0L ); return; }
     peer_t * peer = peers_query( ctx->peers, *id_key, NULL );
     if( FD_UNLIKELY( !peer ) ) { ctx->metrics.cert_rx[ FD_METRICS_ENUM_CERT_RX_RESULT_V_NOT_PEER_IDX ]++; report_alpenglow_cert( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_CERT_PROCESSING_RESULT_UNKNOWN_PEER, 0L, 0L ); return; }
-    if( FD_UNLIKELY( fd_clock_tile_now( ctx->clock )<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) { ctx->metrics.cert_rx[ FD_METRICS_ENUM_CERT_RX_RESULT_V_BANNED_IDX ]++; report_alpenglow_cert( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_CERT_PROCESSING_RESULT_BANNED_PEER, 0L, 0L ); fd_quic_conn_close( conn, QUIC_CLOSE_CODE_BANNED ); return; }
+    long now = fd_clock_tile_now( ctx->clock );
+    if( FD_UNLIKELY( now<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) { ctx->metrics.cert_rx[ FD_METRICS_ENUM_CERT_RX_RESULT_V_BANNED_IDX ]++; report_alpenglow_cert( ctx, conn, NULL, kind, FD_EVENT_ALPENGLOW_CERT_PROCESSING_RESULT_BANNED_PEER, 0L, 0L ); votor_quic_ep_close_conn( ctx, ctx->quic_server, conn, QUIC_CLOSE_CODE_BANNED, 1, now ); return; }
 
     ulong bit_cnt;
     int   err = fd_cert_de( &ctx->scratch.cert, &bit_cnt, data, data_sz );
@@ -1108,7 +1205,7 @@ reward_leader( fd_votor_tile_t *     ctx,
   fd_pubkey_t const * leader_key = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, rv->slot+FD_VOTOR_REWARD_SLOT_DELTA );
   peer_t *            leader     = leader_key ? peers_query( ctx->peers, *leader_key, NULL ) : NULL;
   if( FD_UNLIKELY( !leader ) ) return NULL;
-  if( FD_LIKELY( leader->tx_conn && leader->tx_conn->state==FD_QUIC_CONN_STATE_ACTIVE ) ) return leader;
+  if( FD_LIKELY( leader->tx_conn && leader->tx_conn->state==FD_SLOW_CONN_STATE_ACTIVE ) ) return leader;
   contact_info_t const * ci = contact_infos_query( ctx->contact_infos, leader->id_key, NULL );
   if( FD_LIKELY( ci && now>=leader->conn_ts+REWARD_VOTE_RTT_MAX_NS ) ) quic_client_connect( ctx, leader, ci, now ); /* skip the reconnect backoff, the reward vote is only useful until we replay slot+8 */
   return NULL;
@@ -1144,7 +1241,7 @@ publish_reward_vote( fd_votor_tile_t *   ctx,
                      long                now ) {
   long  broadcast_start_time = fd_clock_tile_now( ctx->clock );
   ulong ser_sz               = fd_vote_ser( &rv->vote, ctx->scratch.ser );
-  ulong pkt_num              = quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz );
+  ulong pkt_num              = quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz, now );
   if( FD_UNLIKELY( pkt_num==ULONG_MAX ) ) {
     rv->retry_ts = now+REWARD_VOTE_RTT_MIN_NS;
     return;
@@ -1157,7 +1254,7 @@ publish_reward_vote( fd_votor_tile_t *   ctx,
   rv->pkt_num[ rv->tx_cnt ] = pkt_num;
   rv->tx_cnt++;
   report_alpenglow_vote( ctx, NULL, &rv->vote, ctx->scratch.ser[ 1 ], FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_ACCEPTED, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD, 0L, broadcast_start_time, peer );
-  long pto     = (long)( peer->tx_conn->rtt->smoothed_rtt + fmaxf( 4.0f*peer->tx_conn->rtt->var_rtt, (float)QUIC_K_GRANULARITY_NS ) + peer->tx_conn->peer_max_ack_delay_ns ); /* RFC 9002 PTO */
+  long pto     = fd_slow_pto_ns( &peer->tx_conn->rtt, peer->tx_conn->peer_max_ack_delay_ns, 0U ); /* RFC 9002 PTO */
   rv->backoff  = fd_long_min( fd_long_max( fd_long_max( 2L*rv->backoff, pto ), REWARD_VOTE_RTT_MIN_NS ), REWARD_VOTE_RTT_MAX_NS ); /* double per unacked send, clamp between RTT_MIN, RTT_MAX */
   rv->retry_ts = now + rv->backoff;
 }
@@ -1697,6 +1794,22 @@ failover_adopt_response( fd_votor_tile_t *   ctx,
   ctx->failov_out_chunk = fd_dcache_compact_next( ctx->failov_out_chunk, sizeof(result), ctx->failov_out_chunk0, ctx->failov_out_wmark );
 }
 
+/* peer_insert adds a peer without ranks. */
+
+static peer_t *
+peer_insert( fd_votor_tile_t * ctx,
+             fd_pubkey_t       id_key ) {
+  peer_t * peer = peers_insert( ctx->peers, id_key );
+  *peer = (peer_t){
+    .id_key    = id_key,
+    .hash      = peer->hash,
+    .prev_rank = USHORT_MAX,
+    .curr_rank = USHORT_MAX,
+    .next_rank = USHORT_MAX,
+  };
+  return peer;
+}
+
 static void
 handle_epoch( fd_votor_tile_t *           ctx,
               fd_epoch_info_msg_t const * msg ) {
@@ -1793,17 +1906,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
     memcpy( id_key.uc, ctx->prev_epoch_info->validators[ rank ].id_key, sizeof(fd_pubkey_t) );
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
-    if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->curr_rank      = USHORT_MAX;
-      peer->next_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
-      memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
-    }
+    if( FD_UNLIKELY( !peer ) ) peer = peer_insert( ctx, id_key );
     peer->prev_rank = (ushort)rank;
   }
 
@@ -1816,17 +1919,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
     if( FD_UNLIKELY( ctx->curr_epoch_info==epoch_info && fd_pubkey_eq( &id_key, &ctx->id_key ) ) ) own_rank = (ushort)rank;
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
-    if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->prev_rank      = USHORT_MAX;
-      peer->next_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
-      memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
-    }
+    if( FD_UNLIKELY( !peer ) ) peer = peer_insert( ctx, id_key );
     peer->curr_rank = (ushort)rank;
   }
 
@@ -1839,17 +1932,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
     if( FD_UNLIKELY( ctx->next_epoch_info==epoch_info && fd_pubkey_eq( &id_key, &ctx->id_key ) ) ) own_rank = (ushort)rank;
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
-    if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->prev_rank      = USHORT_MAX;
-      peer->curr_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
-      memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
-    }
+    if( FD_UNLIKELY( !peer ) ) peer = peer_insert( ctx, id_key );
     peer->next_rank = (ushort)rank;
   }
 
@@ -1859,7 +1942,8 @@ handle_epoch( fd_votor_tile_t *           ctx,
     peer_t * peer = &ctx->peers[ slot ];
     if( FD_LIKELY( peers_key_inval( peer->id_key ) ) ) continue;
     contact_info_t const * ci = contact_infos_query( ctx->contact_infos, peer->id_key, NULL );
-    if( FD_LIKELY( ci ) ) quic_client_connect( ctx, peer, ci, fd_clock_tile_now( ctx->clock ) );
+    int ranked = peer->prev_rank != USHORT_MAX || peer->curr_rank != USHORT_MAX || peer->next_rank != USHORT_MAX;
+    if( FD_LIKELY( ranked && ci ) ) quic_client_connect( ctx, peer, ci, fd_clock_tile_now( ctx->clock ) );
   }
 
   /* quic_conn_close evicted peers */
@@ -1874,17 +1958,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
       slot++;
       continue;
     }
-    if( FD_LIKELY( peer->tx_conn ) ) {
-      fd_quic_conn_set_context( peer->tx_conn, NULL );
-      fd_quic_conn_close( peer->tx_conn, QUIC_CLOSE_CODE_NOT_ADMITTED );
-      peer->tx_conn = NULL;
-    }
-    for( ulong i=0UL; i<QUIC_SERVER_CONN_PER_PEER_MAX; i++ ) {
-      if( FD_UNLIKELY( !peer->rx_conn[ i ] ) ) continue;
-      fd_quic_conn_set_context( peer->rx_conn[ i ], NULL );
-      fd_quic_conn_close( peer->rx_conn[ i ], QUIC_CLOSE_CODE_NOT_ADMITTED );
-      peer->rx_conn[ i ] = NULL;
-    }
+    peer_close_conns( ctx, peer, QUIC_CLOSE_CODE_NOT_ADMITTED, fd_clock_tile_now( ctx->clock ) );
     if( FD_UNLIKELY( peer->reconn_pending ) ) {
       for( ulong i=0UL; i<reconn_prq_cnt( ctx->reconn_prq ); i++ ) {
         if( FD_UNLIKELY( fd_pubkey_eq( &ctx->reconn_prq[i].id_key, &peer->id_key ) ) ) {
@@ -1957,13 +2031,15 @@ handle_gossip( fd_votor_tile_t *                  ctx,
     ci->port    = port;
     ci->removed = 0;
     if( FD_LIKELY( !peer ) ) return;
-    if( FD_UNLIKELY( peer->tx_conn ) ) {
-      fd_quic_conn_set_context( peer->tx_conn, NULL );
-      fd_quic_conn_close( peer->tx_conn, 0U );
-      peer->tx_conn = NULL;
+    long now = fd_clock_tile_now( ctx->clock );
+    conn_close_detached( ctx, &peer->tx_conn, FD_SLOW_ERR_NO_ERROR, 0, now );
+    if( FD_UNLIKELY( peer->conn_ts && now < peer->conn_ts + QUIC_CLIENT_CONN_BACKOFF_MIN_NS ) ) {
+      peer->conn_backoff = fd_long_max( peer->conn_backoff, QUIC_CLIENT_CONN_BACKOFF_MIN_NS );
+      reconn_schedule( ctx, peer, peer->conn_ts + QUIC_CLIENT_CONN_BACKOFF_MIN_NS );
+      break;
     }
     peer->conn_backoff = 0L;
-    quic_client_connect( ctx, peer, ci, fd_clock_tile_now( ctx->clock ) );
+    quic_client_connect( ctx, peer, ci, now );
     break;
   }
   case FD_GOSSIP_UPDATE_TAG_CONTACT_INFO_REMOVE:
@@ -2066,7 +2142,7 @@ handle_replay( fd_votor_tile_t *           ctx,
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
-  return fd_ulong_max( alignof(fd_votor_tile_t), fd_quic_align() );
+  return fd_ulong_max( alignof(fd_votor_tile_t), votor_quic_ep_align() );
 }
 
 FD_FN_PURE static inline ulong
@@ -2074,8 +2150,8 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_votor_tile_t),       sizeof(fd_votor_tile_t)                                                 );
   l = FD_LAYOUT_APPEND( l, auth_vtr_align(),               auth_vtr_footprint()                                                    );
-  l = FD_LAYOUT_APPEND( l, fd_quic_align(),                fd_quic_footprint( &quic_client_limits )                                );
-  l = FD_LAYOUT_APPEND( l, fd_quic_align(),                fd_quic_footprint( &quic_server_limits )                                );
+  l = FD_LAYOUT_APPEND( l, votor_quic_ep_align(),          votor_quic_ep_footprint( &quic_client_limits, 0 )                       );
+  l = FD_LAYOUT_APPEND( l, votor_quic_ep_align(),          votor_quic_ep_footprint( &quic_server_limits, 1 )                       );
   l = FD_LAYOUT_APPEND( l, fd_votor_pool_align(),          fd_votor_pool_footprint( tile->votor.slot_max, QUIC_DGRAM_BURST )       );
   l = FD_LAYOUT_APPEND( l, fd_votor_loop_align(),          fd_votor_loop_footprint( tile->votor.slot_max )                         );
   l = FD_LAYOUT_APPEND( l, peers_align(),                  peers_footprint( PEERS_LG_SLOT_CNT )                                    );
@@ -2108,9 +2184,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
       for( ulong slot=0UL; slot<peers_slot_cnt( ctx->peers ); slot++ ) {
         peer_t * peer = &ctx->peers[ slot ];
         if( FD_UNLIKELY( peers_key_inval( peer->id_key ) || peer==self || peer->tx_conn || peer->reconn_pending || !contact_infos_query( ctx->contact_infos, peer->id_key, NULL ) ) ) continue;
-        reconn_t reconn = { .timeout = now+(long)idx*(QUIC_CLIENT_CONN_AHEAD_NS/2L)/(long)cnt, .id_key = peer->id_key };
-        reconn_prq_insert( ctx->reconn_prq, &reconn );
-        peer->reconn_pending = 1;
+        reconn_schedule( ctx, peer, now+(long)idx*(QUIC_CLIENT_CONN_AHEAD_NS/2L)/(long)cnt );
         idx++;
       }
     }
@@ -2165,10 +2239,13 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->id_keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
     if( FD_UNLIKELY( fd_seq_lt( ctx->replay_in_seq, fd_keyswitch_param_query( ctx->id_keyswitch ) ) ) ) return;
 
-    /* Halt signing at first. */
+    /* Halt signing at first and flush parked Long Header packets so
+       stale handshakes targeting the old identity cannot drain later. */
 
     ctx->keyswitch_state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
     if( FD_UNLIKELY( ctx->failover_enabled && FD_VOLATILE_CONST( ctx->id_keyswitch->failover ) ) ) update_own_bls_key( ctx );
+    votor_quic_flush_qos_lh( ctx->quic_client );
+    votor_quic_flush_qos_lh( ctx->quic_server );
 
     /* If votes and pool events drained close quic conns and update
        leader tracking.  The pool queue drains only under ctx->init,
@@ -2232,28 +2309,23 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
       ctx->failover_epoch            = FD_LOAD( ulong, ctx->id_keyswitch->bytes+40UL );
       ctx->vote_history_slot         = fd_ulong_max( FD_LOAD( ulong, ctx->id_keyswitch->bytes+32UL ), next_window( ctx->highest_vote_or_lead_slot ) );
       ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, fd_ulong_sat_sub( ctx->vote_history_slot, 1UL ) );
-      fd_quic_set_identity_public_key( ctx->quic_client, ctx->id_key.uc );
-      fd_quic_set_identity_public_key( ctx->quic_server, ctx->id_key.uc );
+      long ks_now = fd_clock_tile_now( ctx->clock );
+      fd_slow_tls_set_identity_pubkey( ctx->quic_client->tls, ctx->id_key.uc, 1 );
+      fd_slow_tls_set_identity_pubkey( ctx->quic_server->tls, ctx->id_key.uc, 1 );
       for( ulong slot=0UL; slot<peers_slot_cnt( ctx->peers ); slot++ ) {
         peer_t * peer = &ctx->peers[ slot ];
         if( FD_LIKELY( peers_key_inval( peer->id_key ) ) ) continue;
-        if( FD_LIKELY( peer->tx_conn ) ) {
-          fd_quic_conn_set_context( peer->tx_conn, NULL );
-          fd_quic_conn_close( peer->tx_conn, 0U );
-          peer->tx_conn = NULL;
-        }
+        conn_close_detached( ctx, &peer->tx_conn, FD_SLOW_ERR_NO_ERROR, 0, ks_now );
       }
 
       /* Keep established server conns, which identify the peer, not us.
          Close handshakes in progress, which are not yet rx_conns and
          would complete as the old identity. */
 
-      fd_quic_state_t * server_state = fd_quic_get_state( ctx->quic_server );
-      for( ulong i=0UL; i<ctx->quic_server->limits.conn_cnt; i++ ) {
-        fd_quic_conn_t * conn = fd_quic_conn_at_idx( server_state, i );
-        if( FD_LIKELY( conn->state!=FD_QUIC_CONN_STATE_HANDSHAKE && conn->state!=FD_QUIC_CONN_STATE_HANDSHAKE_COMPLETE ) ) continue;
-        fd_quic_conn_set_context( conn, NULL );
-        fd_quic_conn_close( conn, 0U );
+      for( uint i=0U; i<ctx->quic_server->limits.conn_cnt; i++ ) {
+        fd_slow_conn_t * conn = &ctx->quic_server->conn_pool[ i ];
+        if( FD_LIKELY( conn->state!=FD_SLOW_CONN_STATE_HANDSHAKING ) ) continue;
+        conn_close_detached( ctx, &conn, FD_SLOW_ERR_NO_ERROR, 0, ks_now );
       }
       for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) ctx->reward_votes[ i ].slot = ULONG_MAX;
       for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) ctx->reward_certs[ i ] = (reward_cert_t){ .slot = ULONG_MAX };
@@ -2299,7 +2371,10 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
 static inline long
 next_deadline( fd_votor_tile_t * ctx ) {
   long reconn = reconn_prq_cnt( ctx->reconn_prq ) ? ctx->reconn_prq[ 0 ].timeout : LONG_MAX;
-  long next   = fd_long_min( fd_long_min( fd_quic_get_next_wakeup( ctx->quic_client ), fd_quic_get_next_wakeup( ctx->quic_server ) ), reconn );
+  int  lh_ok  = !!ctx->curr_epoch_info && !ctx->keyswitch_state;
+  long cli_wk = ctx->quic_client ? votor_quic_ep_next_wakeup( ctx->quic_client, lh_ok ) : LONG_MAX;
+  long srv_wk = ctx->quic_server ? votor_quic_ep_next_wakeup( ctx->quic_server, lh_ok ) : LONG_MAX;
+  long next   = fd_long_min( fd_long_min( cli_wk, srv_wk ), reconn );
   if( FD_LIKELY( ctx->init ) ) {
     if( FD_LIKELY( !ctx->keyswitch_state ) ) next = fd_long_min( next, fd_votor_loop_next_skip_timeout( ctx->votor ) );
     next = fd_long_min( next, ctx->standstill_ts );
@@ -2314,7 +2389,55 @@ next_deadline( fd_votor_tile_t * ctx ) {
     }
   }
   if( FD_UNLIKELY( ctx->gui.rec_cnt ) ) next = fd_long_min( next, ctx->gui.rec_ts+FD_VOTOR_GUI_FLUSH_NS );
-  return next==LONG_MAX ? LONG_MAX : fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
+  if( FD_UNLIKELY( next==LONG_MAX ) ) return LONG_MAX;
+  if( FD_UNLIKELY( next<=0L       ) ) return fd_tickcount(); /* immediate wakeup (e.g. pending LH) */
+  return fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
+}
+
+static void
+quic_client_metrics_write( fd_votor_tile_t * ctx ) {
+  votor_quic_ep_t * ep        = ctx->quic_client;
+  ulong             used      = (ulong)( ep->limits.conn_cnt - ep->conn_free_cnt );
+  ulong             closing   = (ulong)ep->conn_closing_cnt;
+  ulong             handshake = (ulong)( ep->hs_active_cnt - ep->conn_closing_hs_cnt );
+  ulong             active    = used - closing - handshake;
+  FD_MGAUGE_SET( VOTOR, CLIENT_CONN_USED_HANDSHAKE,     handshake                   );
+  FD_MGAUGE_SET( VOTOR, CLIENT_CONN_USED_ACTIVE,        active                      );
+  FD_MGAUGE_SET( VOTOR, CLIENT_CONN_USED_CLOSE_PENDING, closing                     );
+  FD_MGAUGE_SET( VOTOR, CLIENT_CONN_FREE,               (ulong)ep->conn_free_cnt    );
+  FD_MGAUGE_SET( VOTOR, CLIENT_CONN_CAPACITY,           (ulong)ep->limits.conn_cnt  );
+
+  /* Move drop counts out of the QoS queue */
+  fd_slow_qos_metrics_t * qos = &ep->qos->metrics;
+  FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_UNDERSIZE,           qos->initial_short_drop_cnt                                                     );
+  FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_OVERSIZE,            qos->oversize_drop_cnt                                                          );
+  FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_VERSION_UNSUPPORTED, qos->verneg_drop_cnt                                                            );
+  FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_HEADER_INVALID,      qos->hdr_invalid_drop_cnt                                                       );
+  FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_LOAD_SHED,           qos->ring_full_cnt[ FD_SLOW_QOS_TIER_HANDSHAKE ] + qos->ring_full_cnt[ FD_SLOW_QOS_TIER_INITIAL ] );
+  *qos = (fd_slow_qos_metrics_t){0};
+}
+
+static void
+quic_server_metrics_write( fd_votor_tile_t * ctx ) {
+  votor_quic_ep_t * ep        = ctx->quic_server;
+  ulong             used      = (ulong)( ep->limits.conn_cnt - ep->conn_free_cnt );
+  ulong             closing   = (ulong)ep->conn_closing_cnt;
+  ulong             handshake = (ulong)( ep->hs_active_cnt - ep->conn_closing_hs_cnt );
+  ulong             active    = used - closing - handshake;
+  FD_MGAUGE_SET( VOTOR, SERVER_CONN_USED_HANDSHAKE,     handshake                   );
+  FD_MGAUGE_SET( VOTOR, SERVER_CONN_USED_ACTIVE,        active                      );
+  FD_MGAUGE_SET( VOTOR, SERVER_CONN_USED_CLOSE_PENDING, closing                     );
+  FD_MGAUGE_SET( VOTOR, SERVER_CONN_FREE,               (ulong)ep->conn_free_cnt    );
+  FD_MGAUGE_SET( VOTOR, SERVER_CONN_CAPACITY,           (ulong)ep->limits.conn_cnt  );
+
+  /* Move drop counts out of the QoS queue */
+  fd_slow_qos_metrics_t * qos = &ep->qos->metrics;
+  FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_UNDERSIZE,           qos->initial_short_drop_cnt                                                     );
+  FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_OVERSIZE,            qos->oversize_drop_cnt                                                          );
+  FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_VERSION_UNSUPPORTED, qos->verneg_drop_cnt                                                            );
+  FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_HEADER_INVALID,      qos->hdr_invalid_drop_cnt                                                       );
+  FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_LOAD_SHED,           qos->ring_full_cnt[ FD_SLOW_QOS_TIER_HANDSHAKE ] + qos->ring_full_cnt[ FD_SLOW_QOS_TIER_INITIAL ] );
+  *qos = (fd_slow_qos_metrics_t){0};
 }
 
 static void
@@ -2343,85 +2466,23 @@ metrics_write( fd_votor_tile_t * ctx ) {
   ulong rank = self && self->curr_rank!=USHORT_MAX ? self->curr_rank : ULONG_MAX;
   FD_MGAUGE_SET( VOTOR, RANK, rank );
 
+  quic_client_metrics_write( ctx );
+  quic_server_metrics_write( ctx );
+}
 
-  /* QUIC client (outbound conns) */
+/* quic_service handles expired timers of ep, and up to one queued
+   datagram if lh_ok.  Returns 1 if there was anything to do, 0
+   otherwise. */
 
-  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_RX_BYTES,                 ctx->quic_client->metrics.net_rx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_client->metrics.net_rx_pkt_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_FRAME_RX,                     ctx->quic_client->metrics.frame_rx_cnt            );
-  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_RX,                       ctx->quic_client->metrics.net_rx_pkt_cnt          );
-  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_TX,                       ctx->quic_client->metrics.net_tx_pkt_cnt          );
-  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_TX_BYTES,                 ctx->quic_client->metrics.net_tx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_client->metrics.net_tx_pkt_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_ACK_PROCESSED,            ctx->quic_client->metrics.ack_tx                  );
-  FD_MGAUGE_ENUM_COPY( VOTOR, CLIENT_CONN_USED,                    (ctx->quic_client->metrics.conn_state_cnt+1)      ); /* skip FD_QUIC_CONN_STATE_INVALID (free slots) */
-  FD_MGAUGE_SET      ( VOTOR, CLIENT_CONN_FREE,                    ctx->quic_client->limits.conn_cnt-ctx->quic_client->metrics.conn_alloc_cnt );
-  FD_MGAUGE_SET      ( VOTOR, CLIENT_CONN_CAPACITY,                ctx->quic_client->limits.conn_cnt                 );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_CREATED,                 ctx->quic_client->metrics.conn_created_cnt        );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_CLOSED,                  ctx->quic_client->metrics.conn_closed_cnt         );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_ABORTED,                 ctx->quic_client->metrics.conn_aborted_cnt        );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_TIMED_OUT,               ctx->quic_client->metrics.conn_timeout_cnt        );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_NO_SLOT_REJECTED,        ctx->quic_client->metrics.conn_err_no_slots_cnt   );
-  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_RETRY_REJECTED,          ctx->quic_client->metrics.conn_err_retry_fail_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_DECRYPT_FAILED,           ctx->quic_client->metrics.pkt_decrypt_fail_cnt    );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_NO_KEY_DROPPED,           ctx->quic_client->metrics.pkt_no_key_cnt          );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_NO_CONN_DROPPED,          ctx->quic_client->metrics.pkt_no_conn_cnt         );
-  ulong pkt_drop_client[ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_CNT ] = {
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_UNDERSIZE_IDX           ] = ctx->quic_client->metrics.pkt_undersz_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_OVERSIZE_IDX            ] = ctx->quic_client->metrics.pkt_oversz_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_SRC_IP_MISMATCH_IDX     ] = ctx->quic_client->metrics.pkt_wrong_src_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_HEADER_INVALID_IDX      ] = ctx->quic_client->metrics.pkt_quic_hdr_err_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_NET_HEADER_INVALID_IDX  ] = ctx->quic_client->metrics.pkt_net_hdr_err_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_VERSION_UNSUPPORTED_IDX ] = ctx->quic_client->metrics.pkt_verneg_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_DUPLICATE_IDX           ] = ctx->quic_client->metrics.pkt_dup_cnt,
-  };
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_DROPPED,                  pkt_drop_client                             );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_META_ACQUIRE_ATTEMPTED,   ctx->quic_client->metrics.frame_tx_alloc_cnt      );
-  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_RETRANSMITTED,            ctx->quic_client->metrics.pkt_retransmissions_cnt );
-  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_CREATED,            ctx->quic_client->metrics.hs_created_cnt          );
-  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_POOL_FULL_REJECTED, ctx->quic_client->metrics.hs_err_alloc_fail_cnt   );
-  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_EVICTED,            ctx->quic_client->metrics.hs_evicted_cnt          );
-  FD_MCNT_SET        ( VOTOR, CLIENT_FRAME_PARSE_FAILED,           ctx->quic_client->metrics.frame_rx_err_cnt        );
-  FD_MHIST_COPY      ( VOTOR, CLIENT_SERVICE_DURATION_NANOS,       ctx->quic_client->metrics.service_duration        );
-  FD_MHIST_COPY      ( VOTOR, CLIENT_PKT_RX_DURATION_NANOS,        ctx->quic_client->metrics.receive_duration        );
-
-  /* QUIC server (inbound conns) */
-
-  FD_MCNT_SET        ( VOTOR, SERVER_PKT_RX_BYTES,                 ctx->quic_server->metrics.net_rx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_server->metrics.net_rx_pkt_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_FRAME_RX,                     ctx->quic_server->metrics.frame_rx_cnt            );
-  FD_MCNT_SET        ( VOTOR, SERVER_PKT_RX,                       ctx->quic_server->metrics.net_rx_pkt_cnt          );
-  FD_MCNT_SET        ( VOTOR, SERVER_PKT_TX,                       ctx->quic_server->metrics.net_tx_pkt_cnt          );
-  FD_MCNT_SET        ( VOTOR, SERVER_PKT_TX_BYTES,                 ctx->quic_server->metrics.net_tx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_server->metrics.net_tx_pkt_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_ACK_PROCESSED,            ctx->quic_server->metrics.ack_tx                  );
-  FD_MGAUGE_ENUM_COPY( VOTOR, SERVER_CONN_USED,                    (ctx->quic_server->metrics.conn_state_cnt+1)      ); /* skip FD_QUIC_CONN_STATE_INVALID (free slots) */
-  FD_MGAUGE_SET      ( VOTOR, SERVER_CONN_FREE,                    ctx->quic_server->limits.conn_cnt-ctx->quic_server->metrics.conn_alloc_cnt );
-  FD_MGAUGE_SET      ( VOTOR, SERVER_CONN_CAPACITY,                ctx->quic_server->limits.conn_cnt                 );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_CREATED,                 ctx->quic_server->metrics.conn_created_cnt        );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_CLOSED,                  ctx->quic_server->metrics.conn_closed_cnt         );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_ABORTED,                 ctx->quic_server->metrics.conn_aborted_cnt        );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_TIMED_OUT,               ctx->quic_server->metrics.conn_timeout_cnt        );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_NO_SLOT_REJECTED,        ctx->quic_server->metrics.conn_err_no_slots_cnt   );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_RETRY_REJECTED,          ctx->quic_server->metrics.conn_err_retry_fail_cnt );
-  FD_MCNT_SET        ( VOTOR, SERVER_CONN_RETRY_EXPIRED_REJECTED,  ctx->quic_server->metrics.conn_err_retry_expired_cnt );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_DECRYPT_FAILED,           ctx->quic_server->metrics.pkt_decrypt_fail_cnt    );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_NO_KEY_DROPPED,           ctx->quic_server->metrics.pkt_no_key_cnt          );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_NO_CONN_DROPPED,          ctx->quic_server->metrics.pkt_no_conn_cnt         );
-  ulong pkt_drop_server[ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_CNT ] = {
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_UNDERSIZE_IDX           ] = ctx->quic_server->metrics.pkt_undersz_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_OVERSIZE_IDX            ] = ctx->quic_server->metrics.pkt_oversz_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_SRC_IP_MISMATCH_IDX     ] = ctx->quic_server->metrics.pkt_wrong_src_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_HEADER_INVALID_IDX      ] = ctx->quic_server->metrics.pkt_quic_hdr_err_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_NET_HEADER_INVALID_IDX  ] = ctx->quic_server->metrics.pkt_net_hdr_err_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_VERSION_UNSUPPORTED_IDX ] = ctx->quic_server->metrics.pkt_verneg_cnt,
-    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_DUPLICATE_IDX           ] = ctx->quic_server->metrics.pkt_dup_cnt,
-  };
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_DROPPED,                  pkt_drop_server                             );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_META_ACQUIRE_ATTEMPTED,   ctx->quic_server->metrics.frame_tx_alloc_cnt      );
-  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_RETRANSMITTED,            ctx->quic_server->metrics.pkt_retransmissions_cnt );
-  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_CREATED,            ctx->quic_server->metrics.hs_created_cnt          );
-  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_POOL_FULL_REJECTED, ctx->quic_server->metrics.hs_err_alloc_fail_cnt   );
-  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_EVICTED,            ctx->quic_server->metrics.hs_evicted_cnt          );
-  FD_MCNT_SET        ( VOTOR, SERVER_FRAME_PARSE_FAILED,           ctx->quic_server->metrics.frame_rx_err_cnt        );
-  FD_MHIST_COPY      ( VOTOR, SERVER_SERVICE_DURATION_NANOS,       ctx->quic_server->metrics.service_duration        );
-  FD_MHIST_COPY      ( VOTOR, SERVER_PKT_RX_DURATION_NANOS,        ctx->quic_server->metrics.receive_duration        );
+static int
+quic_service( fd_votor_tile_t * ctx,
+              votor_quic_ep_t * ep,
+              int               lh_ok,
+              long              now ) {
+  if( FD_UNLIKELY( !ep ) ) return 0;
+  int busy = !!votor_quic_ep_service_timers( ctx, ep, now );
+  if( lh_ok ) busy |= votor_quic_ep_service_lh( ctx, ep, now );
+  return busy;
 }
 
 /* after_credit is the tile's event loop.  Each step handles at most
@@ -2434,17 +2495,21 @@ metrics_write( fd_votor_tile_t * ctx ) {
    5. broadcast new votes (one per tile loop)
    6. standstill re-broadcast */
 
-static inline void
-after_credit( fd_votor_tile_t *   ctx,
-              fd_stem_context_t * stem,
-              int *               opt_poll_in,
-              int *               charge_busy ) {
+static void
+after_credit_inner( fd_votor_tile_t *   ctx,
+                    fd_stem_context_t * stem,
+                    int *               opt_poll_in,
+                    int *               charge_busy ) {
 
   long now = fd_clock_tile_now( ctx->clock );
 
-  /* Reconnect any dropped QUIC conns. */
+  /* Reconnect any dropped QUIC conns (paced to <= QUIC_CLIENT_RECONN_PER_TICK_MAX
+     dials per tick so large epoch/unhalt waves do not overflow hs_pool). */
 
-  while( FD_UNLIKELY( reconn_prq_cnt( ctx->reconn_prq ) && ctx->reconn_prq[ 0 ].timeout<=now ) ) {
+  ulong reconn_dials = 0UL;
+  while( FD_UNLIKELY( reconn_dials<QUIC_CLIENT_RECONN_PER_TICK_MAX &&
+                      reconn_prq_cnt( ctx->reconn_prq ) &&
+                      ctx->reconn_prq[ 0 ].timeout<=now ) ) {
     fd_pubkey_t id_key = ctx->reconn_prq[ 0 ].id_key;
     reconn_prq_remove_min( ctx->reconn_prq );
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
@@ -2453,20 +2518,22 @@ after_credit( fd_votor_tile_t *   ctx,
     contact_info_t const * ci = contact_infos_query( ctx->contact_infos, id_key, NULL );
     if( FD_UNLIKELY( !ci ) ) continue;
     if( FD_UNLIKELY( now<peer->conn_ts+peer->conn_backoff ) ) {
-      reconn_t reconn = { .timeout = peer->conn_ts+peer->conn_backoff, .id_key = id_key };
-      reconn_prq_insert( ctx->reconn_prq, &reconn );
-      peer->reconn_pending = 1;
+      reconn_schedule( ctx, peer, peer->conn_ts+peer->conn_backoff );
       continue;
     }
     quic_client_connect( ctx, peer, ci, now );
+    reconn_dials++;
     *charge_busy = 1;
   }
 
-  /* Service both QUIC client and server. */
+  /* after_frag already processed 1-RTT packets.  Handshakes can wait
+     until RX is caught up.  They also need the peers of the epoch, and
+     cannot be signed while halted for an identity switch. */
 
-  *charge_busy = fd_quic_service( ctx->quic_client, now ) | fd_quic_service( ctx->quic_server, now );
-  for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
-  ctx->net_tx_cnt = 0UL;
+  int lh_ok = stem && stem->caught_up && ctx->curr_epoch_info && !ctx->keyswitch_state;
+  *charge_busy |= quic_service( ctx, ctx->quic_client, lh_ok, now );
+  *charge_busy |= quic_service( ctx, ctx->quic_server, lh_ok, now );
+  votor_net_tx_flush( ctx, stem );
 
   /* Publish batched votor_gui records */
   gui_publish( ctx, stem, now );
@@ -2546,8 +2613,8 @@ after_credit( fd_votor_tile_t *   ctx,
       long  broadcast_start_time = fd_clock_tile_now( ctx->clock );
       for( ulong slot=0UL; slot<peers_slot_cnt( ctx->peers ); slot++ ) {
         peer_t const * peer = &ctx->peers[ slot ];
-        if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) continue;
-        quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz );
+        if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE ) ) continue;
+        quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz, now );
       }
 
       ulong stake;
@@ -2722,9 +2789,9 @@ after_credit( fd_votor_tile_t *   ctx,
         peer_t const * peer = &ctx->peers[ slot ];
         if( FD_LIKELY(    peers_key_inval( peer->id_key )
                        || !peer->tx_conn
-                       || peer->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE
+                       || peer->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE
                        || peer==leader ) ) continue;
-        quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz );
+        quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz, now );
       }
 
       long  aggregation_start_time = fd_clock_tile_now( ctx->clock );
@@ -2747,7 +2814,7 @@ after_credit( fd_votor_tile_t *   ctx,
       report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_BLOCK_REPLAYED+reason, aggregation_start_time, broadcast_start_time, leader );
       /**/                                    gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_CAST, (uchar)kind, vote_slot, (ushort)rank, broadcast_start_time   );
       if( FD_LIKELY( err==FD_VOTOR_POOL_SUCCESS ) ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE,      (uchar)kind, vote_slot, (ushort)rank, aggregation_start_time );
-      if( FD_UNLIKELY( leader && ( !leader->tx_conn || leader->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) ) report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION, 0L, 0L, leader );
+      if( FD_UNLIKELY( leader && ( !leader->tx_conn || leader->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE ) ) ) report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION, 0L, 0L, leader );
     }
     if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_vote( ctx, stem, vote_slot, sent );
     *opt_poll_in = 0;
@@ -2778,13 +2845,25 @@ after_credit( fd_votor_tile_t *   ctx,
     ulong ser_sz = standstill_iter->is_vote ? fd_vote_ser( &standstill_iter->vote, ctx->scratch.ser ) : fd_cert_ser( &standstill_iter->cert, ctx->scratch.ser );
     for( ulong slot=0UL; slot<peers_slot_cnt( ctx->peers ); slot++ ) {
       peer_t const * peer = &ctx->peers[ slot ];
-      if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) continue;
-      quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz );
+      if( FD_LIKELY( peers_key_inval( peer->id_key ) || !peer->tx_conn || peer->tx_conn->state!=FD_SLOW_CONN_STATE_ACTIVE ) ) continue;
+      quic_client_datagram_tx( ctx, stem, peer->tx_conn, ctx->scratch.ser, ser_sz, now );
     }
     fd_votor_pool_standstill_iter_next( standstill_iter, ctx->pool );
     *charge_busy = 1;
   }
   ctx->standstill_ts = now+fd_long_if( fd_votor_pool_standstill_iter_done( standstill_iter ), STANDSTILL_CYCLE_INTERVAL_NS, STANDSTILL_TX_INTERVAL_NS );
+}
+
+static inline void
+after_credit( fd_votor_tile_t *   ctx,
+              fd_stem_context_t * stem,
+              int *               opt_poll_in,
+              int *               charge_busy ) {
+  ctx->stem = stem;
+  votor_net_tx_flush( ctx, stem );
+  after_credit_inner( ctx, stem, opt_poll_in, charge_busy );
+  votor_net_tx_flush( ctx, stem );
+  ctx->stem = NULL;
 }
 
 static int
@@ -2800,7 +2879,7 @@ before_frag( fd_votor_tile_t * ctx,
   case IN_KIND_IPECHO:
     return 0;
   case IN_KIND_NET: {
-    if( FD_UNLIKELY( !ctx->curr_epoch_info || ctx->keyswitch_state ) ) return 1; /* halted, no TLS handshake may sign */
+    if( FD_UNLIKELY( !ctx->curr_epoch_info ) ) return 1;
     ulong proto = fd_disco_netmux_sig_proto( sig );
     return proto!=DST_PROTO_VOTOR_CLIENT && proto!=DST_PROTO_VOTOR_SERVER;
   }
@@ -2864,6 +2943,86 @@ during_frag( fd_votor_tile_t * ctx,
   }
 }
 
+/* net_hdrs_valid checks the headers of a sz byte Ethernet frame.  sz is
+   at least the size of a frame without IPv4 options. */
+
+static int
+net_hdrs_valid( uchar const * frame,
+                ulong         sz ) {
+  fd_eth_hdr_t const * eth = fd_type_pun_const( frame );
+  if( FD_UNLIKELY( eth->net_type!=fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) ) ) return 0;
+
+  fd_ip4_hdr_t const * ip4     = fd_type_pun_const( frame+sizeof(fd_eth_hdr_t) );
+  ulong                ip_sz   = sz-sizeof(fd_eth_hdr_t);
+  ulong                ihl     = FD_IP4_GET_LEN( *ip4 );
+  ulong                tot_len = fd_ushort_bswap( ip4->net_tot_len );
+  if( FD_UNLIKELY( FD_IP4_GET_VERSION( *ip4 )!=4U ||
+                   ihl<sizeof(fd_ip4_hdr_t) ||
+                   tot_len<ihl+sizeof(fd_udp_hdr_t) ||
+                   tot_len>ip_sz ||
+                   !fd_ip4_hdr_net_frag_off_is_unfragmented( ip4->net_frag_off ) ||
+                   ip4->protocol!=FD_IP4_HDR_PROTOCOL_UDP ) ) return 0;
+
+  fd_udp_hdr_t const * udp     = fd_type_pun_const( (uchar const *)ip4+ihl );
+  ulong                udp_len = fd_ushort_bswap( udp->net_len );
+  if( FD_UNLIKELY( udp_len<sizeof(fd_udp_hdr_t) || ihl+udp_len>tot_len ||
+                   !ip4->daddr || !udp->net_sport || !udp->net_dport ) ) return 0;
+
+  /* Drop bogon source IPs (0.0.0.0/8 and 224.0.0.0/3), and packets that
+     claim to come from loopback or ourselves.  Local clusters talk over
+     loopback, where only the ports differ. */
+  uint src_hi = ip4->saddr_c[ 0 ];
+  uint dst_hi = ip4->daddr_c[ 0 ];
+  if( FD_UNLIKELY( !src_hi || src_hi>=224U || ( src_hi==127U && dst_hi!=127U ) ) ) return 0;
+  return ip4->saddr!=ip4->daddr || ( dst_hi==127U && udp->net_sport!=udp->net_dport );
+}
+
+/* handle_net processes the sz byte Ethernet frame in net_buf. */
+
+static void
+handle_net( fd_votor_tile_t *   ctx,
+            fd_stem_context_t * stem,
+            ulong               sig,
+            ulong               sz ) {
+  int               is_client = fd_disco_netmux_sig_proto( sig )==DST_PROTO_VOTOR_CLIENT;
+  votor_quic_ep_t * ep        = is_client ? ctx->quic_client : ctx->quic_server;
+  if( is_client ) {
+    FD_MCNT_INC( VOTOR, CLIENT_PKT_RX,       1UL );
+    FD_MCNT_INC( VOTOR, CLIENT_PKT_RX_BYTES, sz  );
+  } else {
+    FD_MCNT_INC( VOTOR, SERVER_PKT_RX,       1UL );
+    FD_MCNT_INC( VOTOR, SERVER_PKT_RX_BYTES, sz  );
+  }
+
+  if( FD_UNLIKELY( sz<sizeof(fd_ip4_udp_hdrs_t)+FD_SLOW_QOS_1RTT_MIN_SZ ||
+                   !net_hdrs_valid( ctx->net_buf, sz ) ) ) {
+    if( is_client ) FD_MCNT_INC( VOTOR, CLIENT_PKT_DROPPED_NET_HEADER_INVALID, 1UL );
+    else            FD_MCNT_INC( VOTOR, SERVER_PKT_DROPPED_NET_HEADER_INVALID, 1UL );
+    return;
+  }
+  fd_ip4_hdr_t const * ip4        = fd_type_pun_const( ctx->net_buf+sizeof(fd_eth_hdr_t) );
+  fd_udp_hdr_t const * udp        = fd_type_pun_const( (uchar const *)ip4+FD_IP4_GET_LEN( *ip4 ) );
+  uchar *              payload    = (uchar *)udp+sizeof(fd_udp_hdr_t);
+  ulong                payload_sz = (ulong)fd_ushort_bswap( udp->net_len )-sizeof(fd_udp_hdr_t);
+
+  /* Handshakes cannot be signed while halted for an identity switch.
+     Votes and certs keep flowing. */
+  if( FD_UNLIKELY( ctx->keyswitch_state && ( !payload_sz || fd_slow_h0_hdr_form( payload[ 0 ] ) ) ) ) return;
+
+  ulong prev_catchup_vote_slot = ctx->catchup_vote_slot;
+  long  now                    = fd_clock_tile_now( ctx->clock );
+  ctx->stem = stem;
+  votor_net_tx_flush( ctx, stem );
+  votor_quic_ep_rx_pkt( ctx, ep, ip4->saddr, fd_ushort_bswap( udp->net_sport ),
+                        ip4->daddr, fd_ushort_bswap( udp->net_dport ), payload, payload_sz, now );
+  /* A handoff can start before the next vote or replay slot publishes the new bound. */
+  if( FD_UNLIKELY( ctx->failover_enabled && ctx->catchup_vote_slot>prev_catchup_vote_slot ) ) {
+    failover_publish_hist( ctx, stem, 0 );
+  }
+  votor_net_tx_flush( ctx, stem );
+  ctx->stem = NULL;
+}
+
 static void
 after_frag( fd_votor_tile_t *   ctx,
             ulong               in_idx,
@@ -2894,18 +3053,9 @@ after_frag( fd_votor_tile_t *   ctx,
     ctx->shred_version = (ushort)sig;
     ctx->init = !!ctx->next_epoch_info && fd_votor_pool_finalized_slot( ctx->pool )!=ULONG_MAX && wfs;
     break;
-  case IN_KIND_NET: {
-    if( FD_UNLIKELY( sz<sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) ) ) break;
-    fd_quic_t * quic = fd_ptr_if( fd_disco_netmux_sig_proto( sig )==DST_PROTO_VOTOR_CLIENT, ctx->quic_client, ctx->quic_server );
-    ulong prev_catchup_vote_slot = ctx->catchup_vote_slot;
-    ctx->stem = stem;
-    fd_quic_process_packet( quic, ctx->net_buf+sizeof(fd_eth_hdr_t), sz-sizeof(fd_eth_hdr_t), fd_clock_tile_now( ctx->clock ) );
-    /* A handoff can start before the next vote or replay slot publishes the new bound. */
-    if( FD_UNLIKELY( ctx->failover_enabled && ctx->catchup_vote_slot>prev_catchup_vote_slot ) ) failover_publish_hist( ctx, stem, 0 );
-    for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
-    ctx->net_tx_cnt = 0UL;
+  case IN_KIND_NET:
+    handle_net( ctx, stem, sig, sz );
     break;
-  }
   case IN_KIND_REPLAY: {
     /* reliable link, handled in during_frag */
     if( FD_UNLIKELY( ctx->failover_enabled && sig==REPLAY_SIG_SLOT_COMPLETED ) ) failover_publish_hist( ctx, stem, 0 ); /* keeps the failover deadlines ticking */
@@ -3050,8 +3200,8 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_votor_tile_t * ctx           = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_votor_tile_t),       sizeof(fd_votor_tile_t)                                                 );
   void *            auth_vtr      = FD_SCRATCH_ALLOC_APPEND( l, auth_vtr_align(),               auth_vtr_footprint()                                                    );
-  void *            quic_client   = FD_SCRATCH_ALLOC_APPEND( l, fd_quic_align(),                fd_quic_footprint( &quic_client_limits )                                );
-  void *            quic_server   = FD_SCRATCH_ALLOC_APPEND( l, fd_quic_align(),                fd_quic_footprint( &quic_server_limits )                                );
+  void *            quic_client   = FD_SCRATCH_ALLOC_APPEND( l, votor_quic_ep_align(),          votor_quic_ep_footprint( &quic_client_limits, 0 )                       );
+  void *            quic_server   = FD_SCRATCH_ALLOC_APPEND( l, votor_quic_ep_align(),          votor_quic_ep_footprint( &quic_server_limits, 1 )                       );
   void *            pool          = FD_SCRATCH_ALLOC_APPEND( l, fd_votor_pool_align(),          fd_votor_pool_footprint( tile->votor.slot_max, QUIC_DGRAM_BURST )       );
   void *            votor         = FD_SCRATCH_ALLOC_APPEND( l, fd_votor_loop_align(),          fd_votor_loop_footprint( tile->votor.slot_max )                         );
   void *            peers         = FD_SCRATCH_ALLOC_APPEND( l, peers_align(),                  peers_footprint( PEERS_LG_SLOT_CNT )                                    );
@@ -3069,13 +3219,14 @@ unprivileged_init( fd_topo_t const *      topo,
 
   memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
 
-  ulong seed;
-  FD_TEST( fd_rng_secure( &seed, sizeof(seed) ) );
+  ulong pool_seed, votor_seed;
+  FD_TEST( fd_rng_secure( &pool_seed,  sizeof(pool_seed)  ) );
+  FD_TEST( fd_rng_secure( &votor_seed, sizeof(votor_seed) ) );
 
-  ctx->pool = fd_votor_pool_join( fd_votor_pool_new( pool, tile->votor.slot_max, QUIC_DGRAM_BURST, seed ) );
+  ctx->pool = fd_votor_pool_join( fd_votor_pool_new( pool, tile->votor.slot_max, QUIC_DGRAM_BURST, pool_seed ) );
   FD_TEST( ctx->pool );
 
-  ctx->votor = fd_votor_loop_join( fd_votor_loop_new( votor, tile->votor.slot_max, seed ) );
+  ctx->votor = fd_votor_loop_join( fd_votor_loop_new( votor, tile->votor.slot_max, votor_seed ) );
   FD_TEST( ctx->votor );
 
   ctx->prev_epoch_info = NULL;
@@ -3085,8 +3236,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->next_epoch_info = NULL;
   ctx->next_epoch_slot = ULONG_MAX;
   ctx->conn_ahead_slot = ULONG_MAX;
-  memset( ctx->client_peer_id_keys, 0, sizeof(ctx->client_peer_id_keys) );
-  memset( ctx->server_peer_id_keys, 0, sizeof(ctx->server_peer_id_keys) );
 
   if( FD_UNLIKELY( !tile->votor.client_udp_port ) )
     FD_LOG_ERR(( "[tiles.votor.client_udp_port] must be non-zero when alpenglow is enabled" ));
@@ -3095,6 +3244,7 @@ unprivileged_init( fd_topo_t const *      topo,
                  tile->votor.client_udp_port ));
 
   ctx->client_udp_port = tile->votor.client_udp_port;
+  ctx->server_udp_port = tile->votor.server_udp_port;
   ctx->src_ip_addr             = tile->votor.ip_addr;
   ctx->net_id                  = (ushort)0;
   fd_ip4_udp_hdr_init( ctx->hdr, FD_NET_MTU, ctx->src_ip_addr, ctx->client_udp_port );
@@ -3105,6 +3255,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->peers = peers_join( peers_new( peers, PEERS_LG_SLOT_CNT, peers_seed ) );
   FD_TEST( ctx->peers );
+
 
   ctx->contact_infos = contact_infos_join( contact_infos_new( contact_infos, CONTACT_INFOS_LG_SLOT_CNT, contact_infos_seed ) );
   FD_TEST( ctx->contact_infos );
@@ -3180,6 +3331,7 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_topo_link_t const * net_out = &topo->links[ tile->out_link_id[ OUT_IDX_NET ] ];
   FD_TEST( !strcmp( net_out->name, "votor_net" ) );
   FD_TEST( net_out->burst>=FD_VOTOR_NET_BURST );
+  FD_TEST( net_out->dcache && net_out->mtu>=FD_NET_MTU );
   ctx->net_out_mem    = topo->workspaces[ topo->objs[ net_out->dcache_obj_id ].wksp_id ].wksp;
   ctx->net_out_chunk0 = fd_dcache_compact_chunk0( ctx->net_out_mem, net_out->dcache );
   ctx->net_out_wmark  = fd_dcache_compact_wmark ( ctx->net_out_mem, net_out->dcache, net_out->mtu );
@@ -3221,63 +3373,20 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->keyswitch_state   = FD_KEYSWITCH_STATE_UNLOCKED;
   ctx->replay_in_seq     = 0UL;
 
-  fd_aio_t * quic_tx_aio = fd_aio_join( fd_aio_new( ctx->quic_tx_aio, ctx, quic_aio_tx ) );
-  FD_TEST( quic_tx_aio );
-
-  ctx->quic_client = fd_quic_join( fd_quic_new( quic_client, &quic_client_limits ) );
-  FD_TEST( ctx->quic_client );
-  fd_quic_set_aio_net_tx( ctx->quic_client, quic_tx_aio );
-
-  ctx->quic_client->config.role                       = FD_QUIC_ROLE_CLIENT;
-  ctx->quic_client->config.retry                      = 0;
-  ctx->quic_client->config.keep_alive                 = 1;
-  ctx->quic_client->config.idle_timeout               = 5L*1000L*1000L*1000L;
-  ctx->quic_client->config.ack_delay                  = 2L*1000L*1000L;
-  memcpy( ctx->quic_client->config.identity_public_key, ctx->id_key.uc, 32UL );
-  ctx->quic_client->config.sign                       = quic_sign;
-  ctx->quic_client->config.sign_ctx                   = ctx;
-  ctx->quic_client->config.alpn[ 0 ]                  = 0x0c;
-  memcpy( ctx->quic_client->config.alpn+1, "alpenglow-v1", 12UL );
-  ctx->quic_client->config.alpn_sz                    = 13UL;
-  ctx->quic_client->config.initial_rx_max_stream_data = 0UL;
-
-  ctx->quic_client->cb.quic_ctx         = ctx;
-  ctx->quic_client->cb.conn_hs_complete = quic_client_conn_hs_complete;
-  ctx->quic_client->cb.conn_final       = quic_client_conn_final;
-  ctx->quic_client->cb.ack_range        = quic_client_ack_range;
-
-  FD_TEST( fd_quic_init( ctx->quic_client ) );
-
-  ctx->quic_server = fd_quic_join( fd_quic_new( quic_server, &quic_server_limits ) );
-  FD_TEST( ctx->quic_server );
   fd_clock_tile_init( ctx->clock );
-  fd_quic_set_aio_net_tx( ctx->quic_server, quic_tx_aio );
+  long init_now = fd_clock_tile_now( ctx->clock );
 
-  ctx->quic_server->config.role                       = FD_QUIC_ROLE_SERVER;
-  ctx->quic_server->config.retry                      = 1;
-  ctx->quic_server->config.idle_timeout               = 5L*1000L*1000L*1000L;
-  ctx->quic_server->config.ack_delay                  = 2L*1000L*1000L;
-  memcpy( ctx->quic_server->config.identity_public_key, ctx->id_key.uc, 32UL );
-  ctx->quic_server->config.sign                       = quic_sign;
-  ctx->quic_server->config.sign_ctx                   = ctx;
-  ctx->quic_server->config.req_client_cert            = 1;
-  ctx->quic_server->config.alpn[ 0 ]                  = 0x0c;
-  memcpy( ctx->quic_server->config.alpn+1, "alpenglow-v1", 12UL );
-  ctx->quic_server->config.alpn_sz                    = 13UL;
-  ctx->quic_server->config.initial_rx_max_stream_data = 0UL;
-  ctx->quic_server->config.max_datagram_frame_size    = 1280UL;
+  fd_tls_sign_t signer = { .ctx = ctx, .sign_fn = quic_sign };
 
-  ctx->quic_server->cb.quic_ctx    = ctx;
-  ctx->quic_server->cb.conn_new    = quic_server_conn_new;
-  ctx->quic_server->cb.conn_final  = quic_server_conn_final;
-  ctx->quic_server->cb.datagram_rx = quic_server_datagram_rx;
+  ctx->quic_client = votor_quic_ep_init(
+      quic_client, &quic_client_limits, 0 /* is_server */, 0 /* retry_enabled */,
+      signer, ctx->id_key.uc, NULL /* secure rng */, init_now );
+  FD_TEST( ctx->quic_client );
 
-  FD_TEST( fd_quic_init( ctx->quic_server ) );
-
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_client->metrics.service_duration, FD_MHIST_EDGES_NS( VOTOR, CLIENT_SERVICE_DURATION_NANOS ) ) );
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_client->metrics.receive_duration, FD_MHIST_EDGES_NS( VOTOR, CLIENT_PKT_RX_DURATION_NANOS  ) ) );
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_server->metrics.service_duration, FD_MHIST_EDGES_NS( VOTOR, SERVER_SERVICE_DURATION_NANOS ) ) );
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_server->metrics.receive_duration, FD_MHIST_EDGES_NS( VOTOR, SERVER_PKT_RX_DURATION_NANOS  ) ) );
+  ctx->quic_server = votor_quic_ep_init(
+      quic_server, &quic_server_limits, 1 /* is_server */, 1 /* retry_enabled */,
+      signer, ctx->id_key.uc, NULL /* secure rng */, init_now );
+  FD_TEST( ctx->quic_server );
 }
 
 static ulong
