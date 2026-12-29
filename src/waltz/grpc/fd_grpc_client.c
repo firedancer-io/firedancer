@@ -761,6 +761,16 @@ fd_grpc_client_stream_cancel( fd_grpc_client_t *    client,
   return 1;
 }
 
+int
+fd_grpc_client_request_cancel( fd_grpc_client_t * client,
+                               ulong              request_ctx ) {
+  for( ulong i=0UL; i<client->stream_cnt; i++ ) {
+    fd_grpc_h2_stream_t * stream = client->streams[ i ];
+    if( stream->request_ctx==request_ctx ) return fd_grpc_client_stream_cancel( client, stream );
+  }
+  return 0;
+}
+
 void
 fd_grpc_client_deadline_set( fd_grpc_h2_stream_t * stream,
                              int                   deadline_kind,

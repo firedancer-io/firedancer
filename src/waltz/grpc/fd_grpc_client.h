@@ -404,6 +404,14 @@ int
 fd_grpc_client_stream_cancel( fd_grpc_client_t *    client,
                               fd_grpc_h2_stream_t * stream );
 
+/* fd_grpc_client_request_cancel cancels the inflight request identified
+   by request_ctx, see fd_grpc_client_stream_cancel.  Returns 1 on
+   success, 0 if there is no such request or no TX space. */
+
+int
+fd_grpc_client_request_cancel( fd_grpc_client_t * client,
+                               ulong              request_ctx );
+
 /* fd_grpc_client_deadline_set sets a request deadline (used to
    configure timeouts).  deadline_kind is FD_GRPC_DEADLINE_*.  Logs
    error and aborts app if deadline_kind is unsupported.
