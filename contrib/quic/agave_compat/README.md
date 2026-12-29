@@ -1,4 +1,4 @@
-This directory contains a fd_quic <> solana-streamer integration test.
+This directory contains an fd_slow <> solana-streamer integration test.
 
 Usage:
 
