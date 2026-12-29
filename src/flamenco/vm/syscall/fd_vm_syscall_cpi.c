@@ -400,6 +400,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
   FD_VM_MEM_HADDR_LD( vm, acc_meta->pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) )
 
 /* VM_SYSCALL_CPI_ACC_INFO_T accessors */
+#define VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR( vm, acc_info ) acc_info->pubkey_addr
 #define VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR( vm, acc_info, decl ) \
   ulong decl = acc_info->lamports_addr;
 #define VM_SYSCALL_CPI_ACC_INFO_LAMPORTS( vm, acc_info, decl ) \
@@ -432,6 +433,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_META_IS_WRITABLE
 #undef VM_SYSCALL_CPI_ACC_META_IS_SIGNER
 #undef VM_SYSCALL_CPI_ACC_META_PUBKEY
+#undef VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
@@ -465,6 +467,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta ) acc_meta->pubkey
 
 /* VM_SYSCALL_CPI_ACC_INFO_T accessors */
+#define VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR( vm, acc_info ) acc_info->pubkey_addr
 
 /* The lamports and the account data are stored behind RefCells,
    so we have an additional layer of indirection to unwrap. */
@@ -531,6 +534,7 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_META_IS_WRITABLE
 #undef VM_SYSCALL_CPI_ACC_META_IS_SIGNER
 #undef VM_SYSCALL_CPI_ACC_META_PUBKEY
+#undef VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
@@ -538,3 +542,104 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_RC_REFCELL_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR
+
+/**********************************************************************
+   CROSS PROGRAM INVOCATION (V2 ABI)
+ **********************************************************************/
+
+#define VM_SYSCALL_CPI_ABI                     v2
+#define VM_SYSCALL_CPI_V2                      1
+#define VM_SYSCALL_CPI_INSTR_T                 fd_vm_c_instruction_t
+#define VM_SYSCALL_CPI_INSTR_ALIGN             (FD_VM_C_INSTRUCTION_ALIGN)
+#define VM_SYSCALL_CPI_INSTR_SIZE              (FD_VM_C_INSTRUCTION_SIZE)
+#define VM_SYSCALL_CPI_ACC_META_T              fd_vm_v2_account_meta_t
+#define VM_SYSCALL_CPI_ACC_META_ALIGN          (FD_VM_V2_ACCOUNT_META_ALIGN)
+#define VM_SYSCALL_CPI_ACC_META_SIZE           (FD_VM_V2_ACCOUNT_META_SIZE)
+#define VM_SYSCALL_CPI_ACC_INFO_T              fd_vm_v2_account_meta_t
+#define VM_SYSCALL_CPI_ACC_INFO_ALIGN          (FD_VM_V2_ACCOUNT_META_ALIGN)
+#define VM_SYSCALL_CPI_ACC_INFO_SIZE           (FD_VM_V2_ACCOUNT_META_SIZE)
+
+#define VM_SYSCALL_CPI_INSTR_DATA_ADDR( instr ) instr->data_addr
+#define VM_SYSCALL_CPI_INSTR_DATA_LEN( instr )  instr->data_len
+#define VM_SYSCALL_CPI_INSTR_ACCS_ADDR( instr ) instr->accounts_addr
+#define VM_SYSCALL_CPI_INSTR_ACCS_LEN( instr )  instr->accounts_len
+#define VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, instr ) \
+  FD_VM_MEM_HADDR_LD( vm, instr->program_id_addr, alignof(uchar), sizeof(fd_pubkey_t)  )
+
+#define VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( acc_meta ) acc_meta->is_writable
+#define VM_SYSCALL_CPI_ACC_META_IS_SIGNER( acc_meta ) acc_meta->is_signer
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L967-L971 */
+#define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta ) (__extension__({                                      \
+    ushort _account_index = acc_meta->account_index;                                                         \
+    if( FD_UNLIKELY( _account_index>=vm->instr_ctx->instr->acct_cnt ) ) {                                    \
+      FD_VM_ERR_FOR_LOG_INSTR( vm, FD_EXECUTOR_INSTR_ERR_MISSING_ACC );                                      \
+      return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;                                                              \
+    }                                                                                                        \
+    (void const *)&vm->instr_ctx->txn_out->accounts.keys[                                                    \
+      vm->instr_ctx->instr->accounts[ _account_index ].index_in_transaction ];                               \
+  }))
+
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L912-L917 */
+#define VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR( vm, acc_info ) (__extension__({                                \
+    ushort _account_index = acc_info->account_index;                                                         \
+    if( FD_UNLIKELY( _account_index>=vm->instr_ctx->instr->acct_cnt ) ) {                                    \
+      FD_VM_ERR_FOR_LOG_INSTR( vm, FD_EXECUTOR_INSTR_ERR_MISSING_ACC );                                      \
+      return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;                                                              \
+    }                                                                                                        \
+    vm->acc_region_metas[ _account_index ].vm_key_addr;                                                      \
+  }))
+
+static int
+fd_vm_syscall_cpi_v2( void * _vm,
+                      ulong  instruction_va,
+                      ulong  acct_infos_va,
+                      ulong  acct_info_cnt,
+                      ulong  signers_seeds_va,
+                      ulong  signers_seeds_cnt );
+
+#include "fd_vm_syscall_cpi_common.c"
+
+#undef VM_SYSCALL_CPI_ABI
+#undef VM_SYSCALL_CPI_V2
+#undef VM_SYSCALL_CPI_INSTR_T
+#undef VM_SYSCALL_CPI_INSTR_ALIGN
+#undef VM_SYSCALL_CPI_INSTR_SIZE
+#undef VM_SYSCALL_CPI_ACC_META_T
+#undef VM_SYSCALL_CPI_ACC_META_ALIGN
+#undef VM_SYSCALL_CPI_ACC_META_SIZE
+#undef VM_SYSCALL_CPI_ACC_INFO_T
+#undef VM_SYSCALL_CPI_ACC_INFO_ALIGN
+#undef VM_SYSCALL_CPI_ACC_INFO_SIZE
+#undef VM_SYSCALL_CPI_INSTR_DATA_ADDR
+#undef VM_SYSCALL_CPI_INSTR_DATA_LEN
+#undef VM_SYSCALL_CPI_INSTR_ACCS_ADDR
+#undef VM_SYSCALL_CPI_INSTR_ACCS_LEN
+#undef VM_SYSCALL_CPI_INSTR_PROGRAM_ID
+#undef VM_SYSCALL_CPI_ACC_META_IS_WRITABLE
+#undef VM_SYSCALL_CPI_ACC_META_IS_SIGNER
+#undef VM_SYSCALL_CPI_ACC_META_PUBKEY
+#undef VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR
+
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/cpi.rs#L95-L123 */
+int
+fd_vm_syscall_sol_invoke_signed_v2( void * _vm,
+                                    ulong  instruction_va,
+                                    ulong  signers_seeds_va,
+                                    ulong  signers_seeds_cnt,
+                                    ulong  r4 FD_PARAM_UNUSED,
+                                    ulong  r5 FD_PARAM_UNUSED ) {
+  fd_vm_t * vm = (fd_vm_t *)_vm;
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/cpi.rs#L103-L109 */
+  if( FD_UNLIKELY( vm->is_deprecated ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+    return FD_VM_SYSCALL_ERR_SEGFAULT;
+  }
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/cpi.rs#L111-L113 */
+  fd_vm_c_instruction_t const * instruction =
+    FD_VM_MEM_HADDR_LD( vm, instruction_va, FD_VM_C_INSTRUCTION_ALIGN, FD_VM_C_INSTRUCTION_SIZE );
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/cpi.rs#L115-L122 */
+  return fd_vm_syscall_cpi_v2( vm, instruction_va, instruction->accounts_addr, instruction->accounts_len, signers_seeds_va, signers_seeds_cnt );
+}

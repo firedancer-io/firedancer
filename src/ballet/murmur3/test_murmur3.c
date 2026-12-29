@@ -33,6 +33,7 @@ static fd_murmur3_32_test_vector_t const fd_murmur3_32_test_vector[] = {
   { 0x3770fb22U, "sol_memset_",                           11UL, 0 },
   { 0xa22b9c85U, "sol_invoke_signed_c",                   19UL, 0 },
   { 0xd7449092U, "sol_invoke_signed_rust",                22UL, 0 },
+  { 0xa2437f44U, "sol_invoke_signed_v2",                  20UL, 0 },
   { 0x83f00e8fU, "sol_alloc_free_",                       15UL, 0 },
   { 0xa226d3ebU, "sol_set_return_data",                   19UL, 0 },
   { 0x5d2245e4U, "sol_get_return_data",                   19UL, 0 },
