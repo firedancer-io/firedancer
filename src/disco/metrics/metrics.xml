@@ -354,6 +354,11 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="Other" label="Token of another length" />
 </enum>
 
+<enum name="InitialPktType">
+    <int value="0" name="Initial" label="First conn attempt (no Retry token)" />
+    <int value="1" name="Retried" label="Second conn attempt (with a Retry token)" />
+</enum>
+
 <enum name="QuicFrameType">
     <!-- These don't correspond to QUIC frame IDs because gen_metrics.py is currently bugged and corrupts enums with sparse IDs -->
     <int value="0" name="Unknown" label="Unknown frame type" />
@@ -423,67 +428,96 @@ deliberate exception with lint-allow="<rule id>")
     <int value="6" name="Duplicate" label="Packet number already received or too old" />
 </enum>
 
+<enum name="TpuPktDropReason">
+    <int value="0" name="Undersize" label="QUIC packet too small" />
+    <int value="1" name="Oversize" label="QUIC packet too large" />
+    <int value="2" name="SrcIpMismatch" label="Wrong source IP" />
+    <int value="3" name="HeaderInvalid" label="Invalid QUIC header" />
+    <int value="4" name="NetHeaderInvalid" label="Invalid IPv4 or UDP header" />
+    <int value="5" name="VersionUnsupported" label="Version negotiation or unsupported version" />
+    <int value="6" name="Duplicate" label="Packet number already received or too old" />
+    <int value="7" name="LoadShed" label="Handshake traffic dropped because the tile is overloaded" />
+    <int value="8" name="NoConn" label="Unknown connection ID" />
+    <int value="9" name="NoKey" label="Decryption key missing" />
+    <int value="10" name="DecryptFailed" label="Decryption failed" />
+</enum>
+
+<enum name="QuicHandshakeDropReason">
+    <int value="0" name="PoolFull" label="All handshake slots busy (max_concurrent_handshakes)" />
+    <int value="1" name="PeerLimit" label="Too many handshakes from one IP or /24 subnet" />
+    <int value="2" name="Evicted" label="Unfinished handshake replaced by a newer one" />
+</enum>
+
 <tile name="quic">
     <counter name="TxnReassemblyEvicted" summary="Txns evicted from reassembly before completing (txn_reassembly_count too small)" />
+    <counter name="TxnReassemblyConnLimitEvicted" summary="Txns evicted from reassembly before completing (fixed limit of 4 per conn)" />
     <counter name="TxnReassemblyStarted" summary="Fragmented txn receive ops started" />
     <gauge name="TxnReassemblyPending" summary="Fragmented txn reassemblies in progress" />
-    <counter name="TxnReassemblyChunkRx" summary="Txn stream chunks received for reassembly" />
+    <counter name="TxnReassemblyChunkRx" deprecated="true" summary="Txn stream chunks received for reassembly" />
     <counter name="TxnReassemblyGapDropped" summary="Txn stream chunks dropped because of a data gap" />
     <counter name="TxnReassemblyDuplicateDropped" summary="Txn stream chunks dropped as duplicates of a completed stream" />
     <counter name="TxnRx" enum="TpuRxType" summary="Transactions published to verify, by TPU ingress path; excludes all *Dropped" />
-    <counter name="TxnReassemblyAbandoned" summary="Txn reassemblies abandoned because the connection was lost" />
+    <counter name="TxnReassemblyAbandoned" summary="Txn reassemblies cancelled because the connection ended" />
 
     <counter name="TxnUndersizeDropped" summary="Txns received via QUIC dropped because they were too small" />
-    <counter name="TxnOversizeDropped" summary="Txns received via QUIC dropped because they were too large" />
+    <counter name="TxnOversizeDropped" deprecated="true" summary="Txns received via QUIC dropped because they were too large" />
 
-    <counter name="UdpTxnUndersizeDropped" summary="Packets received on the non-QUIC port that were too small to be a valid IP packet" />
+    <counter name="UdpTxnUndersizeDropped" summary="Packets received on the non-QUIC port that were too small to be a valid transaction" />
     <counter name="UdpTxnOversizeDropped" summary="Packets received on the non-QUIC port that were too large to be a valid transaction" />
 
-    <counter name="PktRx" summary="UDP datagrams received (one may carry several coalesced QUIC packets)" />
-    <counter name="PktRxBytes" summary="Bytes of UDP datagrams received, including Ethernet, IPv4 and UDP headers" />
+    <counter name="PktRx" summary="UDP datagrams received on the QUIC port" />
+    <counter name="PktRxBytes" summary="Bytes of UDP datagrams received on the QUIC port (incl Ethernet header)" />
     <counter name="PktTx" summary="UDP datagrams sent" />
     <counter name="PktTxBytes" summary="Bytes of UDP datagrams sent, including Ethernet, IPv4 and UDP headers" />
 
     <gauge name="ConnUsed" enum="QuicConnState" summary="Connection slots in use, by state; sum + ConnFree = ConnCapacity" />
     <gauge name="ConnFree" summary="Connection slots free" />
     <gauge name="ConnCapacity" summary="Connection slots" />
-    <counter name="ConnCreated" summary="Connections created" />
+    <counter name="ConnCreated" summary="Connection attempts admitted" />
     <counter name="ConnClosed" summary="Connections gracefully closed" />
     <counter name="ConnAborted" summary="Connections aborted" />
-    <counter name="ConnTimedOut" summary="Connections timed out" />
-    <counter name="ConnRetried" summary="Connections established with retry" />
+    <counter name="ConnTimedOut" summary="Conns removed on idle timeout, handshake timeout or no client response" />
+    <counter name="ConnRetried" summary="Conn attempts admitted with a valid Retry token (subset of ConnCreated)" />
+    <counter name="ConnEvicted" summary="Conn slots reclaimed for new peers when the table is full" />
     <counter name="ConnNoSlotRejected" summary="Connections that failed to create due to lack of slots" />
-    <counter name="ConnRetryRejected" summary="Retries rejected: an invalid or expired token as server, a late or invalid Retry packet as client" />
-    <counter name="ConnRetryExpiredRejected" summary="Initials with an expired Retry token, also counted in ConnRetryRejected. Each gets an INVALID_TOKEN close so the client reconnects" />
+    <counter name="ConnRetryRejected" summary="Conn attempts rejected for an invalid, expired or reused Retry token" />
+    <counter name="ConnRetryExpiredRejected" summary="Conn attempts with an expired Retry token (also counted in ConnRetryRejected)" />
+    <counter name="PktAmplificationBlocked" summary="Times TX was held back by the unverified-client reply limit" />
 
-    <counter name="PktDropped" enum="QuicPktDropReason" summary="Received packets dropped, by reason" />
-    <counter name="PktNoConnDropped" enum="QuicPktType" summary="Packets with an unknown connection ID, by packet type" />
-    <counter name="PktMetaAcquireAttempted" enum="PktMetaAcquireResult" summary="Attempts to acquire packet metadata for transmission, by result" />
-    <counter name="InitialPktRx" enum="InitialTokenType" summary="Initial packets received, by token type" />
+    <counter name="PktDropped" enum="TpuPktDropReason" summary="Received packets dropped, by reason" />
+    <counter name="PktNoConnDropped" enum="QuicPktType" deprecated="true" summary="Packets with an unknown connection ID, by packet type" />
+    <counter name="PktMetaAcquireAttempted" enum="PktMetaAcquireResult" deprecated="true" summary="Attempts to acquire packet metadata for transmission, by result" />
+    <counter name="InitialPktRx" enum="InitialTokenType" deprecated="true" summary="Initial packets received, by token type" />
+    <counter name="InitialRx" enum="InitialPktType" summary="QUIC Initial packets received (connection requests), by type" />
 
-    <counter name="HandshakeCreated" summary="Handshake flows created" />
-    <counter name="HandshakePoolFullRejected" summary="Handshakes dropped due to alloc fail" />
-    <counter name="HandshakeEvicted" summary="Handshakes dropped due to eviction" />
+    <counter name="HandshakeCreated" deprecated="true" summary="Handshake flows created" />
+    <counter name="HandshakePoolFullRejected" deprecated="true" summary="Handshakes dropped due to alloc fail" />
+    <counter name="HandshakeCompleted" summary="Handshakes completed (connection established)" />
+    <counter name="HandshakeDropped" enum="QuicHandshakeDropReason" summary="Handshakes dropped due to overload, by reason" />
+    <counter name="HandshakeEvicted" deprecated="true" summary="Handshakes dropped due to eviction" />
 
-    <counter name="StreamRx" summary="Stream receive events" />
+    <counter name="StreamRx" deprecated="true" summary="Stream receive events" />
     <counter name="StreamRxBytes" summary="Stream payload bytes received" />
 
-    <counter name="FrameRx" enum="QuicFrameType" summary="QUIC frames received, by frame type" />
+    <counter name="FrameRx" enum="QuicFrameType" deprecated="true" summary="QUIC frames received, by frame type" />
 
-    <counter name="PktAckProcessed" enum="AckResult" summary="Received packets processed for acknowledgement, by result" />
+    <counter name="PktAckProcessed" enum="AckResult" deprecated="true" summary="Received packets processed for acknowledgement, by result" />
 
-    <histogram name="ServiceDurationNanos" min="10" max="100000000" source="ticks">
+    <histogram name="ServiceDurationNanos" min="10" max="100000000" source="ticks" deprecated="true">
         <summary>Duration of one fd_quic_service call that processed a due connection timer</summary>
     </histogram>
-    <histogram name="PktRxDurationNanos" min="10" max="100000000" source="ticks">
+    <histogram name="PktRxDurationNanos" min="10" max="100000000" source="ticks" deprecated="true">
         <summary>Duration of processing one received packet</summary>
+    </histogram>
+    <histogram name="IngestDelayNanos" min="100" max="100000000" source="ticks">
+        <summary>Delay from a txn's last packet arriving to the txn being sent to verify</summary>
     </histogram>
 
     <counter name="FrameParseFailed" summary="QUIC frames that failed to parse" />
-    <counter name="PktDecryptFailed" enum="QuicEncryptionLevel" summary="Packets that failed decryption, by encryption level" />
-    <counter name="PktNoKeyDropped" enum="QuicEncryptionLevel" summary="Packets dropped because the decryption key was missing, by encryption level" />
+    <counter name="PktDecryptFailed" enum="QuicEncryptionLevel" deprecated="true" summary="Packets that failed decryption, by encryption level" />
+    <counter name="PktNoKeyDropped" enum="QuicEncryptionLevel" deprecated="true" summary="Packets dropped because the decryption key was missing, by encryption level" />
     <counter name="RetryPktTx" summary="QUIC Retry packets sent" />
-    <counter name="PktRetransmitted" enum="QuicEncryptionLevel" summary="QUIC packets retransmitted, by encryption level" />
+    <counter name="PktRetransmitted" enum="QuicEncryptionLevel" summary="QUIC packets that retransmitted lost data, by encryption level" />
 </tile>
 
 <enum name="BundleClientFailureReason">

@@ -1774,7 +1774,63 @@ message MetricsSockRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
-// QUIC packets retransmitted, by encryption level
+// Delay from a txn's last packet arriving to the txn being sent to verify
+message MetricsQuicIngestDelayNanos {
+  // [0, 100) nanos
+  uint64 b0 = 1;
+  // [100, 268) nanos
+  uint64 b1 = 2;
+  // [268, 719) nanos
+  uint64 b2 = 3;
+  // [719, 1929) nanos
+  uint64 b3 = 4;
+  // [1929, 5175) nanos
+  uint64 b4 = 5;
+  // [5175, 13884) nanos
+  uint64 b5 = 6;
+  // [13884, 37250) nanos
+  uint64 b6 = 7;
+  // [37250, 99939) nanos
+  uint64 b7 = 8;
+  // [99939, 268129) nanos
+  uint64 b8 = 9;
+  // [268129, 719371) nanos
+  uint64 b9 = 10;
+  // [719371, 1930022) nanos
+  uint64 b10 = 11;
+  // [1930022, 5178115) nanos
+  uint64 b11 = 12;
+  // [5178115, 13892523) nanos
+  uint64 b12 = 13;
+  // [13892523, 37272675) nanos
+  uint64 b13 = 14;
+  // [37272675, 100000000) nanos
+  uint64 b14 = 15;
+  // [100000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Handshakes dropped due to overload, by reason
+message MetricsQuicHandshakeDropped {
+  // All handshake slots busy (max_concurrent_handshakes)
+  uint64 pool_full = 1;
+  // Too many handshakes from one IP or /24 subnet
+  uint64 peer_limit = 2;
+  // Unfinished handshake replaced by a newer one
+  uint64 evicted = 3;
+}
+
+// QUIC Initial packets received (connection requests), by type
+message MetricsQuicInitialRx {
+  // First conn attempt (no Retry token)
+  uint64 initial = 1;
+  // Second conn attempt (with a Retry token)
+  uint64 retried = 2;
+}
+
+// QUIC packets that retransmitted lost data, by encryption level
 message MetricsQuicPktRetransmitted {
   // Initial
   uint64 initial = 1;
@@ -1998,6 +2054,14 @@ message MetricsQuicPktDropped {
   uint64 version_unsupported = 6;
   // Packet number already received or too old
   uint64 duplicate = 7;
+  // Handshake traffic dropped because the tile is overloaded
+  uint64 load_shed = 8;
+  // Unknown connection ID
+  uint64 no_conn = 9;
+  // Decryption key missing
+  uint64 no_key = 10;
+  // Decryption failed
+  uint64 decrypt_failed = 11;
 }
 
 // Connection slots in use, by state; sum + ConnFree = ConnCapacity
@@ -10833,26 +10897,26 @@ message MetricsQuic {
   // Fragmented txn reassemblies in progress
   uint64 txn_reassembly_pending = 27;
   // Txn stream chunks received for reassembly
-  uint64 txn_reassembly_chunk_rx = 28;
+  uint64 txn_reassembly_chunk_rx = 28 [deprecated = true];
   // Txn stream chunks dropped because of a data gap
   uint64 txn_reassembly_gap_dropped = 29;
   // Txn stream chunks dropped as duplicates of a completed stream
   uint64 txn_reassembly_duplicate_dropped = 30;
   // Transactions published to verify, by TPU ingress path; excludes all *Dropped
   MetricsQuicTxnRx txn_rx = 31;
-  // Txn reassemblies abandoned because the connection was lost
+  // Txn reassemblies cancelled because the connection ended
   uint64 txn_reassembly_abandoned = 32;
   // Txns received via QUIC dropped because they were too small
   uint64 txn_undersize_dropped = 33;
   // Txns received via QUIC dropped because they were too large
-  uint64 txn_oversize_dropped = 34;
-  // Packets received on the non-QUIC port that were too small to be a valid IP packet
+  uint64 txn_oversize_dropped = 34 [deprecated = true];
+  // Packets received on the non-QUIC port that were too small to be a valid transaction
   uint64 udp_txn_undersize_dropped = 35;
   // Packets received on the non-QUIC port that were too large to be a valid transaction
   uint64 udp_txn_oversize_dropped = 36;
-  // UDP datagrams received (one may carry several coalesced QUIC packets)
+  // UDP datagrams received on the QUIC port
   uint64 pkt_rx = 37;
-  // Bytes of UDP datagrams received, including Ethernet, IPv4 and UDP headers
+  // Bytes of UDP datagrams received on the QUIC port (incl Ethernet header)
   uint64 pkt_rx_bytes = 38;
   // UDP datagrams sent
   uint64 pkt_tx = 39;
@@ -10864,58 +10928,72 @@ message MetricsQuic {
   uint64 conn_free = 42;
   // Connection slots
   uint64 conn_capacity = 43;
-  // Connections created
+  // Connection attempts admitted
   uint64 conn_created = 44;
   // Connections gracefully closed
   uint64 conn_closed = 45;
   // Connections aborted
   uint64 conn_aborted = 46;
-  // Connections timed out
+  // Conns removed on idle timeout, handshake timeout or no client response
   uint64 conn_timed_out = 47;
-  // Connections established with retry
+  // Conn attempts admitted with a valid Retry token (subset of ConnCreated)
   uint64 conn_retried = 48;
   // Connections that failed to create due to lack of slots
   uint64 conn_no_slot_rejected = 49;
-  // Retries rejected: an invalid or expired token as server, a late or invalid Retry packet as client
+  // Conn attempts rejected for an invalid, expired or reused Retry token
   uint64 conn_retry_rejected = 50;
   // Received packets dropped, by reason
   MetricsQuicPktDropped pkt_dropped = 51;
   // Packets with an unknown connection ID, by packet type
-  MetricsQuicPktNoConnDropped pkt_no_conn_dropped = 52;
+  MetricsQuicPktNoConnDropped pkt_no_conn_dropped = 52 [deprecated = true];
   // Attempts to acquire packet metadata for transmission, by result
-  MetricsQuicPktMetaAcquireAttempted pkt_meta_acquire_attempted = 53;
+  MetricsQuicPktMetaAcquireAttempted pkt_meta_acquire_attempted = 53 [deprecated = true];
   // Initial packets received, by token type
-  MetricsQuicInitialPktRx initial_pkt_rx = 54;
+  MetricsQuicInitialPktRx initial_pkt_rx = 54 [deprecated = true];
   // Handshake flows created
-  uint64 handshake_created = 55;
+  uint64 handshake_created = 55 [deprecated = true];
   // Handshakes dropped due to alloc fail
-  uint64 handshake_pool_full_rejected = 56;
+  uint64 handshake_pool_full_rejected = 56 [deprecated = true];
   // Handshakes dropped due to eviction
-  uint64 handshake_evicted = 57;
+  uint64 handshake_evicted = 57 [deprecated = true];
   // Stream receive events
-  uint64 stream_rx = 58;
+  uint64 stream_rx = 58 [deprecated = true];
   // Stream payload bytes received
   uint64 stream_rx_bytes = 59;
   // QUIC frames received, by frame type
-  MetricsQuicFrameRx frame_rx = 60;
+  MetricsQuicFrameRx frame_rx = 60 [deprecated = true];
   // Received packets processed for acknowledgement, by result
-  MetricsQuicPktAckProcessed pkt_ack_processed = 61;
+  MetricsQuicPktAckProcessed pkt_ack_processed = 61 [deprecated = true];
   // Duration of one fd_quic_service call that processed a due connection timer
-  MetricsQuicServiceDurationNanos service_duration_nanos = 62;
+  MetricsQuicServiceDurationNanos service_duration_nanos = 62 [deprecated = true];
   // Duration of processing one received packet
-  MetricsQuicPktRxDurationNanos pkt_rx_duration_nanos = 63;
+  MetricsQuicPktRxDurationNanos pkt_rx_duration_nanos = 63 [deprecated = true];
   // QUIC frames that failed to parse
   uint64 frame_parse_failed = 64;
   // Packets that failed decryption, by encryption level
-  MetricsQuicPktDecryptFailed pkt_decrypt_failed = 65;
+  MetricsQuicPktDecryptFailed pkt_decrypt_failed = 65 [deprecated = true];
   // Packets dropped because the decryption key was missing, by encryption level
-  MetricsQuicPktNoKeyDropped pkt_no_key_dropped = 66;
+  MetricsQuicPktNoKeyDropped pkt_no_key_dropped = 66 [deprecated = true];
   // QUIC Retry packets sent
   uint64 retry_pkt_tx = 67;
-  // QUIC packets retransmitted, by encryption level
+  // QUIC packets that retransmitted lost data, by encryption level
   MetricsQuicPktRetransmitted pkt_retransmitted = 68;
-  // Initials with an expired Retry token, also counted in ConnRetryRejected. Each gets an INVALID_TOKEN close so the client reconnects
+  // Conn attempts with an expired Retry token (also counted in ConnRetryRejected)
   uint64 conn_retry_expired_rejected = 69;
+  // Txns evicted from reassembly before completing (fixed limit of 4 per conn)
+  uint64 txn_reassembly_conn_limit_evicted = 70;
+  // Conn slots reclaimed for new peers when the table is full
+  uint64 conn_evicted = 71;
+  // Times TX was held back by the unverified-client reply limit
+  uint64 pkt_amplification_blocked = 72;
+  // QUIC Initial packets received (connection requests), by type
+  MetricsQuicInitialRx initial_rx = 73;
+  // Handshakes completed (connection established)
+  uint64 handshake_completed = 74;
+  // Handshakes dropped due to overload, by reason
+  MetricsQuicHandshakeDropped handshake_dropped = 75;
+  // Delay from a txn's last packet arriving to the txn being sent to verify
+  MetricsQuicIngestDelayNanos ingest_delay_nanos = 76;
 }
 
 // Metrics of one bundle tile instance, one row per sweep

@@ -158,7 +158,7 @@ fd_tpu_reasm_prepare( fd_tpu_reasm_t * reasm,
                       ulong            stream_id,
                       long             first_seen_nanos ) {
   fd_tpu_reasm_slot_t * slot = slotq_pop_tail( reasm );
-  smap_remove( reasm, slot );
+  if( slot->k.conn_uid != ULONG_MAX ) smap_remove( reasm, slot );
   slot_begin( slot );
   slotq_push_head( reasm, slot );
   slot->k.conn_uid  = conn_uid;
@@ -279,7 +279,7 @@ fd_tpu_reasm_cancel( fd_tpu_reasm_t *      reasm,
                      fd_tpu_reasm_slot_t * slot ) {
   if( FD_UNLIKELY( slot->k.state != FD_TPU_REASM_STATE_BUSY ) ) return;
   slotq_remove( reasm, slot );
-  smap_remove( reasm, slot );
+  if( slot->k.conn_uid != ULONG_MAX ) smap_remove( reasm, slot );
   slot->k.state     = FD_TPU_REASM_STATE_FREE;
   slot->k.conn_uid  = ULONG_MAX;
   slot->k.stream_id = 0UL;
@@ -302,7 +302,7 @@ fd_tpu_reasm_publish_fast( fd_tpu_reasm_t * reasm,
 
   /* Acquire least recent slot.  This is our "new slot" */
   fd_tpu_reasm_slot_t * slot = slotq_pop_tail( reasm );
-  smap_remove( reasm, slot );
+  if( slot->k.conn_uid != ULONG_MAX ) smap_remove( reasm, slot );
   slot_begin( slot );
 
   /* Derive buffer address of new slot */
