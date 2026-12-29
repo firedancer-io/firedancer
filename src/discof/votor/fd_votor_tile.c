@@ -24,7 +24,7 @@
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stake_weight.h"
 #include "../../util/net/fd_net_headers.h"
-#include "../../ballet/siphash13/fd_siphash13.h"
+#include "../../util/fd_hash32.h"
 #include "../../waltz/slow/fd_slow_conn.h"
 #include "../../waltz/slow/fd_slow_tx.h"
 #include "../../waltz/slow/fd_slow_qos.h"
@@ -133,7 +133,7 @@ typedef struct contact_info contact_info_t;
 #define MAP_KEY_INVAL(k)        (!((k).ul[0]|(k).ul[1]|(k).ul[2]|(k).ul[3]))
 #define MAP_KEY_EQUAL(k0,k1)    (!memcmp(&(k0),&(k1),sizeof(fd_pubkey_t)))
 #define MAP_KEY_EQUAL_IS_SLOW   1
-#define MAP_KEY_HASH(key,seed)  ((uint)fd_siphash13_hash( (key).uc, sizeof(fd_pubkey_t), (seed), (seed) ^ 0x9e3779b97f4a7c15UL ))
+#define MAP_KEY_HASH(key,seed)  ((uint)fd_hash32((key).uc,(seed)))
 #include "../../util/tmpl/fd_map_dynamic.c"
 
 #define PEERS_LG_SLOT_CNT (13) /* Capacity for four epochs of FD_VOTOR_VAT_MAX identities. */
@@ -164,7 +164,7 @@ typedef struct peer peer_t;
 #define MAP_KEY_INVAL(k)        (!((k).ul[0]|(k).ul[1]|(k).ul[2]|(k).ul[3]))
 #define MAP_KEY_EQUAL(k0,k1)    (!memcmp(&(k0),&(k1),sizeof(fd_pubkey_t)))
 #define MAP_KEY_EQUAL_IS_SLOW   1
-#define MAP_KEY_HASH(key,seed)  ((uint)fd_siphash13_hash( (key).uc, sizeof(fd_pubkey_t), (seed), (seed) ^ 0x9e3779b97f4a7c15UL ))
+#define MAP_KEY_HASH(key,seed)  ((uint)fd_hash32((key).uc,(seed)))
 #include "../../util/tmpl/fd_map_dynamic.c"
 
 struct reconn {
