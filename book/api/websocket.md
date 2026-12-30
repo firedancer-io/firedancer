@@ -256,6 +256,22 @@ When changing identity key, current vote information is reset and
 republished for the new identity. Other summary information continues
 counting for blocks published by this validator instance.
 
+#### `summary.vote_key`
+| frequency | type           | example        |
+|-----------|----------------|----------------|
+| *Once*    | `string\|null` | `"8ri9HeWZv4Dcf4BD46pVPjmefzJLpbtfdAtyxyeG4enL"` |
+
+The public key of the vote account the validator is configured to vote
+with (`paths.vote_account` in the configuration file), encoded in
+base58. The value is `null` if no vote account is configured, in which
+case the validator does not vote.
+
+The vote key comes from the configuration and not from the chain, so it
+is available as soon as the client connects, and does not imply that the
+vote account exists or has stake. It does not change during the lifetime
+of a validator process, including when the identity key is changed with
+`set-identity`.
+
 #### `summary.vote_state`
 | frequency       | type     | example  |
 |-----------------|----------|----------|
