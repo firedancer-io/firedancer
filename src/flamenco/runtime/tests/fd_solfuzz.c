@@ -153,9 +153,13 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   runner->runtime = fd_wksp_alloc_laddr( wksp, alignof(fd_runtime_t), sizeof(fd_runtime_t), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime ) ) goto bail2;
+  runner->bundle_overlay_buf = fd_wksp_alloc_laddr( wksp, 64UL, FD_BUNDLE_OVERLAY_BUF_SZ, wksp_tag );
+  if( FD_UNLIKELY( !runner->bundle_overlay_buf ) ) goto bail2;
   runner->runtime->accounts.executable_cnt = 0UL;
   runner->runtime->accounts.account_cnt    = 0UL;
   runner->runtime->sysvar_bank_seq         = 0UL;
+  fd_memset( &runner->runtime->bundle, 0, sizeof(runner->runtime->bundle) );
+  fd_runtime_set_bundle_overlay( runner->runtime, runner->bundle_overlay_buf, FD_BUNDLE_OVERLAY_BUF_SZ );
   runner->runtime_stack = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(), fd_runtime_stack_footprint( 2048UL, 2048UL, 2048UL ), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime_stack ) ) goto bail2;
   if( FD_UNLIKELY( !fd_runtime_stack_join( fd_runtime_stack_new( runner->runtime_stack, 2048UL, 2048UL, 2048UL, 999UL ) ) ) ) goto bail2;
@@ -190,6 +194,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
 bail2:
   fd_wksp_free_laddr( runner->runtime_stack );
+  fd_wksp_free_laddr( runner->bundle_overlay_buf );
   fd_wksp_free_laddr( runner->runtime );
   if( runner->spad ) fd_spad_delete( fd_spad_leave( runner->spad ) );
   if( shpcache     ) fd_progcache_shmem_delete( shpcache );
@@ -225,6 +230,7 @@ fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
   FD_TEST( !close( runner->accdb_fd ) );
   fd_wksp_free_laddr( fd_spad_delete( fd_spad_leave( runner->spad ) ) );
   FD_TEST( !close( runner->stake_delegations_fd ) );
+  if( runner->bundle_overlay_buf ) fd_wksp_free_laddr( runner->bundle_overlay_buf );
   fd_wksp_free_laddr( runner->banks );
   fd_wksp_free_laddr( runner );
 }

@@ -740,6 +740,7 @@ struct fd_topo_tile {
       ulong progcache_obj_id;
       ulong accdb_obj_id;
       int   report_runtime_diffs;
+      int   bundle_enabled;
     } execle;
 
     struct {

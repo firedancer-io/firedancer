@@ -32,6 +32,7 @@ struct fd_solfuzz_runner {
   int             stake_delegations_fd;
   fd_bank_t *     bank;
   fd_runtime_t *  runtime;
+  uchar *         bundle_overlay_buf;
 
   fd_progcache_t       progcache[1];
 

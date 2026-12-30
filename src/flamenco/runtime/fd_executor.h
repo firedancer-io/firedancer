@@ -114,11 +114,6 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
                                     fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out );
 
-void
-fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
-                                           fd_txn_in_t const * txn_in,
-                                           fd_txn_out_t *      txn_out );
-
 int
 fd_executor_setup_txn_alut_account_keys( fd_runtime_t *      runtime,
                                          fd_bank_t *         bank,
