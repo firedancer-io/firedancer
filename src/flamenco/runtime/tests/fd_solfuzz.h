@@ -23,6 +23,8 @@
    lifetime.  Multiple solfuzz runner objects can share a workspace with
    each other (or any other allocations) just fine. */
 
+struct fd_bundle_overlay;
+
 struct fd_solfuzz_runner {
   fd_wksp_t *     wksp;
   ulong           wksp_tag;
@@ -32,7 +34,7 @@ struct fd_solfuzz_runner {
   int             stake_delegations_fd;
   fd_bank_t *     bank;
   fd_runtime_t *  runtime;
-  uchar *         bundle_overlay_buf;
+  struct fd_bundle_overlay * bundle_overlay;
 
   fd_progcache_t       progcache[1];
 

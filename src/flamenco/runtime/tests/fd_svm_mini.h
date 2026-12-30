@@ -33,7 +33,7 @@ struct fd_svm_mini {
   fd_wksp_t *           wksp;
   fd_banks_t *          banks;
   fd_runtime_t *        runtime;
-  uchar *               bundle_overlay_buf;
+  fd_bundle_overlay_t * bundle_overlay;
   fd_runtime_stack_t *  runtime_stack;
   fd_txncache_shmem_t * txncache_shmem;
   fd_txncache_t *       txncache;

@@ -24,40 +24,56 @@ FD_STATIC_ASSERT( FD_EVENT_RUNTIME_TXN_READONLY_ACCOUNTS_MAX==MAX_TX_ACCOUNT_LOC
     fd_event_tl = _tl;                                                \
   } while(0)
 
-ulong
+void
+fd_event_runtime_txn_diff_append( fd_event_runtime_txn_account_diffs_t * out_diffs,
+                                  ulong *                                diff_cnt,
+                                  fd_txn_out_t const *                   txn_out,
+                                  ulong                                  acct_idx,
+                                  ulong                                  prev_lamports,
+                                  int                                    prev_executable,
+                                  ulong                                  prev_data_len,
+                                  uchar const *                          prev_owner,
+                                  uchar const *                          prev_data ) {
+  if( *diff_cnt>=FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX ) return;
+  fd_acc_t const * acc = txn_out->accounts.account[ acct_idx ];
+  if( FD_UNLIKELY( !acc ) ) return;
+
+  int changed = ( prev_lamports   != acc->lamports   ) ||
+                ( prev_executable != acc->executable ) ||
+                ( prev_data_len   != acc->data_len   ) ||
+                ( memcmp( prev_owner, acc->owner, 32UL )!=0 );
+  if( !changed && acc->data_len && prev_data && acc->data &&
+      memcmp( prev_data, acc->data, acc->data_len )!=0 ) {
+    changed = 1;
+  }
+  if( !changed ) return;
+
+  fd_event_runtime_txn_account_diffs_t * d = &out_diffs[ (*diff_cnt)++ ];
+  fd_memcpy( d->pubkey,     txn_out->accounts.keys[ acct_idx ].uc, 32UL );
+  fd_memcpy( d->owner,      acc->owner,                            32UL );
+  fd_memcpy( d->prev_owner, prev_owner,                            32UL );
+  d->lamports        = acc->lamports;
+  d->prev_lamports   = prev_lamports;
+  d->data_sz         = acc->data_len;
+  d->prev_data_sz    = prev_data_len;
+  d->is_executable   = !!acc->executable;
+  d->is_stake_update = !!txn_out->accounts.stake_update[ acct_idx ];
+  d->is_vote_update  = !!txn_out->accounts.vote_update [ acct_idx ];
+  d->is_new_vote     = !!txn_out->accounts.new_vote    [ acct_idx ];
+  d->is_rm_vote      = !!txn_out->accounts.rm_vote     [ acct_idx ];
+}
+
+static ulong
 fd_event_runtime_txn_capture_diffs( fd_txn_out_t const *                   txn_out,
                                     fd_event_runtime_txn_account_diffs_t * out_diffs ) {
   ulong acct_cnt = txn_out->accounts.is_setup ? txn_out->accounts.cnt : 0UL;
   ulong diff_cnt = 0UL;
   for( ulong i=0UL; i<acct_cnt; i++ ) {
-    if( diff_cnt>=FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX ) break;
     fd_acc_t const * acc = txn_out->accounts.account[ i ];
-    if( FD_UNLIKELY( !acc ) ) continue;
-    if( !txn_out->accounts.is_writable[ i ] ) continue;
-
-    int changed = ( acc->prior_lamports   != acc->lamports   ) ||
-                  ( acc->prior_executable != acc->executable ) ||
-                  ( acc->prior_data_len   != acc->data_len   ) ||
-                  ( memcmp( acc->prior_owner, acc->owner, 32UL )!=0 );
-    if( !changed && acc->prior_data && acc->data &&
-        memcmp( acc->prior_data, acc->data, acc->data_len )!=0 ) {
-      changed = 1;
-    }
-    if( !changed ) continue;
-
-    fd_event_runtime_txn_account_diffs_t * d = &out_diffs[ diff_cnt++ ];
-    fd_memcpy( d->pubkey,     txn_out->accounts.keys[ i ].uc, 32UL );
-    fd_memcpy( d->owner,      acc->owner,                     32UL );
-    fd_memcpy( d->prev_owner, acc->prior_owner,               32UL );
-    d->lamports      = acc->lamports;
-    d->prev_lamports = acc->prior_lamports;
-    d->data_sz       = acc->data_len;
-    d->prev_data_sz  = acc->prior_data_len;
-    d->is_executable   = !!acc->executable;
-    d->is_stake_update = !!txn_out->accounts.stake_update[ i ];
-    d->is_vote_update  = !!txn_out->accounts.vote_update [ i ];
-    d->is_new_vote     = !!txn_out->accounts.new_vote    [ i ];
-    d->is_rm_vote      = !!txn_out->accounts.rm_vote     [ i ];
+    if( FD_UNLIKELY( !acc ) || !txn_out->accounts.is_writable[ i ] ) continue;
+    fd_event_runtime_txn_diff_append( out_diffs, &diff_cnt, txn_out, i,
+                                      acc->prior_lamports, acc->prior_executable,
+                                      acc->prior_data_len, acc->prior_owner, acc->prior_data );
   }
   return diff_cnt;
 }

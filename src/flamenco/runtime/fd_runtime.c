@@ -1171,11 +1171,22 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
 }
 
 static void
+fd_runtime_release_accounts_uncommitted( fd_runtime_t * runtime ) {
+  if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
+    for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
+    fd_accdb_release_ab( runtime->accdb,
+                         runtime->accounts.account_cnt, runtime->accounts.account,
+                         runtime->accounts.executable_cnt, runtime->accounts.executable );
+    runtime->accounts.account_cnt    = 0UL;
+    runtime->accounts.executable_cnt = 0UL;
+  }
+}
+
+static void
 fd_runtime_bundle_flush_overlay( fd_runtime_t * runtime,
                                  fd_bank_t *    bank ) {
-  if( FD_UNLIKELY( runtime->bundle.flushed ) ) return;
-  runtime->bundle.flushed = 1;
-  if( FD_UNLIKELY( !runtime->bundle.cnt ) ) return;
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  if( FD_UNLIKELY( !bundle->cnt ) ) return;
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
   fd_bundle_overlay_entry_t * chunk_ent[ MAX_TX_ACCOUNT_LOCKS ];
@@ -1183,10 +1194,10 @@ fd_runtime_bundle_flush_overlay( fd_runtime_t * runtime,
   int                         chunk_wr [ MAX_TX_ACCOUNT_LOCKS ];
 
   ulong idx = 0UL;
-  while( idx<runtime->bundle.cnt ) {
-    ulong n = fd_ulong_min( runtime->bundle.cnt - idx, MAX_TX_ACCOUNT_LOCKS );
+  while( idx<bundle->cnt ) {
+    ulong n = fd_ulong_min( bundle->cnt - idx, MAX_TX_ACCOUNT_LOCKS );
     for( ulong k=0UL; k<n; k++ ) {
-      fd_bundle_overlay_entry_t * ent = &runtime->bundle.entries[ idx++ ];
+      fd_bundle_overlay_entry_t * ent = &bundle->entries[ idx++ ];
       chunk_ent[ k ] = ent;
       chunk_pks[ k ] = ent->pubkey.uc;
       chunk_wr [ k ] = FD_ACCDB_ACQUIRE_WRITE_LAZY;
@@ -1197,24 +1208,21 @@ fd_runtime_bundle_flush_overlay( fd_runtime_t * runtime,
       fd_bundle_overlay_entry_t * ent = chunk_ent[ k ];
       fd_acc_t *                  acc = &runtime->accounts.account[ k ];
       acc->lamports   = ent->lamports;
-      acc->executable = ent->lamports ? ent->executable : 0;
+      acc->executable = ent->executable;
       acc->pd_write   = ent->pd_write;
-      acc->data_len   = ent->lamports ? ent->data_len : 0UL;
-      if( ent->lamports ) {
-        fd_memcpy( acc->owner, ent->owner, 32UL );
-        if( ent->data_len ) {
-          uchar * dst = fd_accdb_acc_data_mut( acc, 0UL );
-          fd_memcpy( dst, runtime->bundle.buf + ent->data_off, ent->data_len );
-        }
-      } else {
-        fd_memset( acc->owner, 0, 32UL );
+      acc->data_len   = ent->data_len;
+      fd_memcpy( acc->owner, ent->owner, 32UL );
+      if( ent->data_len ) {
+        uchar * dst = fd_accdb_acc_data_mut( acc, 0UL );
+        fd_memcpy( dst, bundle->buf + ent->data_off, ent->data_len );
       }
       acc->commit = 1;
 
       if( FD_UNLIKELY( ent->stake_update ) ) {
         fd_stake_history_t stake_history[1];
         fd_stakes_update_stake_delegation( &ent->pubkey, acc, bank,
-            fd_sysvar_cache_stake_history_view( runtime->sysvar_cache, stake_history ), ent->owner_txn_in );
+            fd_sysvar_cache_stake_history_view( runtime->sysvar_cache, stake_history ),
+            bundle->commit_txn_ins[ ent->last_writer_idx ] );
       }
       if( ent->vote_update ) {
         int is_valid = acc->lamports &&
@@ -1229,68 +1237,99 @@ fd_runtime_bundle_flush_overlay( fd_runtime_t * runtime,
 
 static void
 fd_runtime_bundle_capture_and_release( fd_runtime_t * runtime ) {
-  fd_txn_out_t * last = runtime->bundle.last_txn_out;
-  runtime->bundle.last_txn_out = NULL;
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
+  fd_txn_out_t * last = bundle->last_txn_out;
+  bundle->last_txn_out = NULL;
   if( FD_LIKELY( last && last->err.is_committable && !last->err.txn_err ) ) {
+    ulong member_idx = (ulong)( last - bundle->txn_outs );
+    FD_TEST( member_idx<bundle->prepared_cnt );
+    int report_diffs = bundle->bank && fd_bank_report_runtime_diffs( bundle->bank );
+    fd_event_runtime_txn_account_diffs_t * out_diffs = report_diffs ? bundle->diffs[ member_idx ] : NULL;
+    ulong                                  diff_cnt  = 0UL;
+
     for( ushort i=0; i<last->accounts.cnt; i++ ) {
       if( FD_UNLIKELY( !last->accounts.is_writable[ i ] ) ) continue;
       if( FD_UNLIKELY( !last->accounts.touched[ i ] ) ) continue;
       fd_acc_t * acc = last->accounts.account[ i ];
       if( FD_UNLIKELY( !acc ) ) continue;
 
+      /* Normalize drained accounts once before diff capture and overlay
+         storage so both match the committed tombstone state. */
+      if( FD_UNLIKELY( !acc->lamports ) ) {
+        acc->data_len   = 0UL;
+        acc->executable = 0;
+        fd_memset( acc->owner, 0, 32UL );
+      }
+
       fd_pubkey_t const * pk = &last->accounts.keys[ i ];
-      if( FD_UNLIKELY( !runtime->bundle.cnt ) ) {
-        runtime->bundle.map_seed = (ulong)fd_tickcount();
-        fd_memset( runtime->bundle.map, 0xFF, sizeof(runtime->bundle.map) );
+      if( FD_UNLIKELY( !bundle->cnt ) ) {
+        bundle->map_seed = (ulong)fd_tickcount();
+        fd_memset( bundle->map, 0xFF, sizeof(bundle->map) );
       }
       ulong mask = FD_BUNDLE_OVERLAY_MAP_CNT - 1UL;
-      ulong slot = fd_hash32( pk->uc, runtime->bundle.map_seed ) & mask;
+      ulong slot = fd_hash32( pk->uc, bundle->map_seed ) & mask;
       fd_bundle_overlay_entry_t * ent = NULL;
-      for(;;) {
-        ushort idx = runtime->bundle.map[ slot ];
+      int existed = 0;
+      for( ulong probe=0UL; probe<FD_BUNDLE_OVERLAY_MAP_CNT; probe++ ) {
+        ushort idx = bundle->map[ slot ];
         if( idx==FD_BUNDLE_OVERLAY_MAP_EMPTY ) {
-          FD_TEST( runtime->bundle.cnt<FD_BUNDLE_OVERLAY_ACCT_MAX );
-          ushort new_idx = (ushort)runtime->bundle.cnt++;
-          runtime->bundle.map[ slot ] = new_idx;
-          ent = &runtime->bundle.entries[ new_idx ];
+          FD_TEST( bundle->cnt<FD_BUNDLE_OVERLAY_ACCT_MAX );
+          ushort new_idx = (ushort)bundle->cnt++;
+          bundle->map[ slot ] = new_idx;
+          ent = &bundle->entries[ new_idx ];
           fd_memset( ent, 0, sizeof(*ent) );
           ent->pubkey = *pk;
           break;
         }
-        ent = &runtime->bundle.entries[ idx ];
-        if( FD_LIKELY( fd_pubkey_eq( &ent->pubkey, pk ) ) ) break;
+        fd_bundle_overlay_entry_t * cand = &bundle->entries[ idx ];
+        if( FD_LIKELY( fd_pubkey_eq( &cand->pubkey, pk ) ) ) {
+          ent     = cand;
+          existed = 1;
+          break;
+        }
         slot = (slot + 1UL) & mask;
       }
+      FD_TEST( ent );
 
-      ulong dlen = acc->lamports ? acc->data_len : 0UL;
-      ent->lamports   = acc->lamports;
-      ent->executable = acc->lamports ? acc->executable : 0;
-      ent->pd_write  |= acc->pd_write;
-      ent->data_len   = dlen;
-      if( acc->lamports ) fd_memcpy( ent->owner, acc->owner, 32UL );
-      else                fd_memset( ent->owner, 0, 32UL );
-
-      if( dlen ) {
-        FD_TEST( runtime->bundle.buf );
-        ulong need = fd_ulong_align_up( dlen, 64UL );
-        if( need>ent->data_cap ) {
-          FD_TEST( runtime->bundle.buf_used+need<=runtime->bundle.buf_sz );
-          ent->data_off = runtime->bundle.buf_used;
-          ent->data_cap = need;
-          runtime->bundle.buf_used += need;
-        }
-        fd_memcpy( runtime->bundle.buf + ent->data_off, acc->data, dlen );
+      /* Capture per-member diff against this member's starting state
+         (prior overlay entry if an earlier bundle member touched pk,
+         otherwise acc->prior_*) before overwriting ent. */
+      if( FD_UNLIKELY( report_diffs ) ) {
+        fd_event_runtime_txn_diff_append(
+            out_diffs, &diff_cnt, last, i,
+            existed ? ent->lamports   : acc->prior_lamports,
+            existed ? ent->executable : acc->prior_executable,
+            existed ? ent->data_len   : acc->prior_data_len,
+            existed ? ent->owner      : acc->prior_owner,
+            existed ? ( ent->data_len ? (bundle->buf + ent->data_off) : NULL )
+                    : acc->prior_data );
       }
 
-      ent->stake_update  |= last->accounts.stake_update[ i ];
-      ent->vote_update   |= last->accounts.vote_update[ i ];
-      ent->owner_txn_out  = last;
+      ulong dlen = acc->data_len;
+      ent->lamports        = acc->lamports;
+      ent->executable      = acc->executable;
+      ent->pd_write       |= acc->pd_write;
+      ent->data_len        = dlen;
+      fd_memcpy( ent->owner, acc->owner, 32UL );
+
+      if( dlen ) {
+        ulong need = fd_ulong_align_up( dlen, 64UL );
+        if( need>ent->data_cap ) {
+          FD_TEST( bundle->buf_used+need<=sizeof(bundle->buf) );
+          ent->data_off = bundle->buf_used;
+          ent->data_cap = need;
+          bundle->buf_used += need;
+        }
+        fd_memcpy( bundle->buf + ent->data_off, acc->data, dlen );
+      }
+
+      ent->stake_update   |= last->accounts.stake_update[ i ];
+      ent->vote_update    |= last->accounts.vote_update[ i ];
+      ent->last_writer_idx = (uchar)member_idx;
     }
-    if( FD_UNLIKELY( runtime->bundle.bank && fd_bank_report_runtime_diffs( runtime->bundle.bank ) ) ) {
-      ulong slot = runtime->bundle.diff_rec_cnt++;
-      FD_TEST( slot<FD_PACK_MAX_TXN_PER_BUNDLE );
-      runtime->bundle.diff_txn_out[ slot ] = last;
-      runtime->bundle.diff_cnt    [ slot ] = fd_event_runtime_txn_capture_diffs( last, runtime->bundle.diffs[ slot ] );
+    if( FD_UNLIKELY( report_diffs ) ) {
+      bundle->diff_cnt[ member_idx ] = diff_cnt;
     }
   }
   if( FD_LIKELY( last ) ) {
@@ -1298,14 +1337,7 @@ fd_runtime_bundle_capture_and_release( fd_runtime_t * runtime ) {
     for( ushort i=0; i<last->accounts.executable_cnt; i++ ) last->accounts.executable[ i ] = NULL;
   }
 
-  if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
-    for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
-    fd_accdb_release_ab( runtime->accdb,
-                         runtime->accounts.account_cnt, runtime->accounts.account,
-                         runtime->accounts.executable_cnt, runtime->accounts.executable );
-    runtime->accounts.account_cnt    = 0UL;
-    runtime->accounts.executable_cnt = 0UL;
-  }
+  fd_runtime_release_accounts_uncommitted( runtime );
 }
 
 /* fd_runtime_commit_txn is a helper used by the transaction executor to
@@ -1323,23 +1355,19 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
   txn_out->details.commit_start_ticks = fd_tickcount();
 
   if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
-    /* Bundles are all-or-nothing: every prepared member must have
-       executed and succeeded before any member may be committed. */
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    FD_TEST( bundle && bundle->prepared_cnt );
     FD_TEST( !txn_out->err.txn_err );
-    FD_TEST( runtime->bundle.prepared_cnt );
-    FD_TEST( runtime->bundle.executed_cnt   ==runtime->bundle.prepared_cnt );
-    FD_TEST( runtime->bundle.committable_cnt==runtime->bundle.prepared_cnt );
+    FD_TEST( !bundle->failed );
+    FD_TEST( bundle->ok_cnt    ==bundle->prepared_cnt );
+    FD_TEST( bundle->commit_cnt< bundle->prepared_cnt );
+    FD_TEST( txn_out           ==&bundle->txn_outs[ bundle->commit_cnt ] );
+    FD_TEST( bank              ==bundle->bank );
 
-    if( FD_UNLIKELY( !runtime->bundle.captured_final ) ) {
+    if( FD_UNLIKELY( bundle->last_txn_out ) ) {
       fd_runtime_bundle_capture_and_release( runtime );
-      runtime->bundle.captured_final = 1;
     }
-    runtime->bundle.bank = bank;
-    for( ulong i=0UL; i<runtime->bundle.cnt; i++ ) {
-      if( runtime->bundle.entries[ i ].owner_txn_out==txn_out ) {
-        runtime->bundle.entries[ i ].owner_txn_in = txn_in;
-      }
-    }
+    bundle->commit_txn_ins[ bundle->commit_cnt ] = txn_in;
     if( FD_UNLIKELY( txn_out->details.tips ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, txn_out->details.tips );
   } else if( FD_UNLIKELY( !txn_out->err.txn_err ) ) {
     fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
@@ -1455,24 +1483,19 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
 
   if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) {
     if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
-      fd_event_runtime_txn_account_diffs_t const * diffs = NULL;
-      ulong                                        dcnt  = 0UL;
-      for( ulong d=0UL; d<runtime->bundle.diff_rec_cnt; d++ ) {
-        if( runtime->bundle.diff_txn_out[ d ]==txn_out ) {
-          diffs = runtime->bundle.diffs[ d ];
-          dcnt  = runtime->bundle.diff_cnt[ d ];
-          break;
-        }
-      }
-      fd_event_runtime_txn_emit_with_diffs( txn_in, txn_out, bank, diffs, dcnt );
+      fd_bundle_overlay_t const * bundle = runtime->bundle;
+      fd_event_runtime_txn_emit_with_diffs( txn_in, txn_out, bank,
+                                            bundle->diffs   [ bundle->commit_cnt ],
+                                            bundle->diff_cnt[ bundle->commit_cnt ] );
     } else {
       fd_event_runtime_txn_emit( txn_in, txn_out, bank );
     }
   }
 
   if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
-    runtime->bundle.commit_cnt++;
-    if( FD_UNLIKELY( runtime->bundle.commit_cnt==runtime->bundle.prepared_cnt ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    bundle->commit_cnt++;
+    if( FD_UNLIKELY( bundle->commit_cnt==bundle->prepared_cnt ) ) {
       fd_runtime_bundle_flush_overlay( runtime, bank );
     }
   } else {
@@ -1491,9 +1514,16 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
                        fd_txn_out_t *      txn_out ) {
   FD_TEST( !txn_out->err.is_committable );
 
+  /* Dropped bundles intentionally do not emit runtime_txn events and
+     release their accdb references via fd_runtime_fini_bundle. */
+  if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+    if( runtime->bundle ) runtime->bundle->failed = 1;
+    return;
+  }
+
   if( FD_UNLIKELY( bank && fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_txn_emit( txn_in, txn_out, bank );
 
-  if( FD_UNLIKELY( !txn_out->accounts.is_setup || txn_out->accounts.is_bundle ) ) return;
+  if( FD_UNLIKELY( !txn_out->accounts.is_setup ) ) return;
 
   fd_accdb_release_ab( runtime->accdb,
                        runtime->accounts.account_cnt, runtime->accounts.account,
@@ -1504,27 +1534,12 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
 
 void
 fd_runtime_fini_bundle( fd_runtime_t * runtime ) {
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
   /* A bundle must either be committed in full or cancelled in full. */
-  FD_TEST( !runtime->bundle.commit_cnt || runtime->bundle.flushed );
-  if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
-    for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
-    fd_accdb_release_ab( runtime->accdb,
-                         runtime->accounts.account_cnt, runtime->accounts.account,
-                         runtime->accounts.executable_cnt, runtime->accounts.executable );
-    runtime->accounts.account_cnt    = 0UL;
-    runtime->accounts.executable_cnt = 0UL;
-  }
-  runtime->bundle.captured_final  = 0;
-  runtime->bundle.flushed         = 0;
-  runtime->bundle.prepared_cnt    = 0UL;
-  runtime->bundle.executed_cnt    = 0UL;
-  runtime->bundle.cnt             = 0UL;
-  runtime->bundle.committable_cnt = 0UL;
-  runtime->bundle.commit_cnt      = 0UL;
-  runtime->bundle.diff_rec_cnt    = 0UL;
-  runtime->bundle.buf_used        = 0UL;
-  runtime->bundle.bank            = NULL;
-  runtime->bundle.last_txn_out    = NULL;
+  FD_TEST( !bundle->commit_cnt || bundle->commit_cnt==bundle->prepared_cnt );
+  fd_runtime_release_accounts_uncommitted( runtime );
+  fd_memset( bundle, 0, offsetof(fd_bundle_overlay_t, map) );
 }
 
 static inline void
@@ -1605,6 +1620,12 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
                                     fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out ) {
   if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    FD_TEST( bundle && bundle->prepared_cnt );
+    FD_TEST( bank==bundle->bank );
+    FD_TEST( !bundle->failed && !bundle->commit_cnt );
+    FD_TEST( bundle->ok_cnt<bundle->prepared_cnt );
+    FD_TEST( txn_out==&bundle->txn_outs[ bundle->ok_cnt ] );
     fd_runtime_bundle_capture_and_release( runtime );
   }
   fd_runtime_reset_runtime( runtime );
@@ -1654,10 +1675,12 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
   runtime->metrics.cu_cum += fd_ulong_sat_sub( cu_before, cu_after );
 
   if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
-    runtime->bundle.last_txn_out = txn_out;
-    runtime->bundle.executed_cnt++;
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    bundle->last_txn_out = txn_out;
     if( FD_LIKELY( txn_out->err.is_committable && !txn_out->err.txn_err ) ) {
-      runtime->bundle.committable_cnt++;
+      bundle->ok_cnt++;
+    } else {
+      bundle->failed = 1;
     }
   }
 
@@ -2242,29 +2265,19 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
                                     fd_txn_out_t *      txn_outs,
                                     ulong               txn_cnt ) {
   FD_TEST( txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE );
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
 
   runtime->accounts.account_cnt    = 0UL;
   runtime->accounts.executable_cnt = 0UL;
 
-  runtime->bundle.captured_final  = 0;
-  runtime->bundle.flushed         = 0;
-  runtime->bundle.prepared_cnt    = txn_cnt;
-  runtime->bundle.executed_cnt    = 0UL;
-  runtime->bundle.cnt             = 0UL;
-  runtime->bundle.committable_cnt = 0UL;
-  runtime->bundle.commit_cnt      = 0UL;
-  runtime->bundle.diff_rec_cnt    = 0UL;
-  runtime->bundle.buf_used        = 0UL;
-  runtime->bundle.bank            = bank;
-  runtime->bundle.last_txn_out    = NULL;
+  fd_memset( bundle, 0, offsetof(fd_bundle_overlay_t, map) );
+  bundle->prepared_cnt = txn_cnt;
+  bundle->bank         = bank;
+  bundle->txn_outs     = txn_outs;
 
   fd_runtime_sysvar_cache_refresh( runtime, bank );
 
-  /* Validate static + ALUT account keys and lock counts for every
-     bundle member up front without acquiring from accdb.  Each member
-     acquires <=MAX_TX_ACCOUNT_LOCKS accounts individually when it runs,
-     reading/writing uncommitted cross-member state through the leader
-     bundle overlay. */
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_in_t const * txn_in  = &txn_ins [ i ];
     fd_txn_out_t *      txn_out = &txn_outs[ i ];
@@ -2284,8 +2297,9 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     }
     if( FD_LIKELY( err==FD_RUNTIME_EXECUTE_SUCCESS ) ) err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
     if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
-      txn_out->err.txn_err         = err;
-      runtime->bundle.prepared_cnt = 0UL;
+      txn_out->err.txn_err = err;
+      bundle->prepared_cnt = 0UL;
+      bundle->txn_outs     = NULL;
       return err;
     }
   }

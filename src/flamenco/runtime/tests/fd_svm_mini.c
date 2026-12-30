@@ -159,7 +159,7 @@ fd_svm_mini_wksp_data_max( fd_svm_mini_limits_t const * limits ) {
   sz += WKSP_ALLOC( fd_txncache_align(),        txncache_sz                      );
   sz += WKSP_ALLOC( fd_banks_align(),           banks_sz                         );
   sz += WKSP_ALLOC( alignof(fd_runtime_t),      sizeof(fd_runtime_t)             );
-  sz += WKSP_ALLOC( 64UL,                       FD_BUNDLE_OVERLAY_BUF_SZ         );
+  sz += WKSP_ALLOC( alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t)      );
   sz += WKSP_ALLOC( fd_runtime_stack_align(),   runtime_stack_sz                 );
   sz += WKSP_ALLOC( fd_vm_align(),              fd_vm_footprint()                );
   sz += WKSP_ALLOC( 16UL,                       limits->wksp_addl_sz             );
@@ -200,7 +200,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   void *          txncache_mem;   FD_TEST( (txncache_mem   = fd_wksp_alloc_laddr( wksp, fd_txncache_align(),       txncache_sz,                    wksp_tag )) );
   void *          banks_mem;     FD_TEST( (banks_mem      = fd_wksp_alloc_laddr( wksp, fd_banks_align(),           banks_sz,                       wksp_tag )) );
   fd_runtime_t *  runtime;       FD_TEST( (runtime        = fd_wksp_alloc_laddr( wksp, alignof(fd_runtime_t),      sizeof(fd_runtime_t),           wksp_tag )) );
-  uchar *         bundle_buf;    FD_TEST( (bundle_buf     = fd_wksp_alloc_laddr( wksp, 64UL,                       FD_BUNDLE_OVERLAY_BUF_SZ,       wksp_tag )) );
+  fd_bundle_overlay_t * bundle_overlay; FD_TEST( (bundle_overlay = fd_wksp_alloc_laddr( wksp, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t), wksp_tag )) );
   void *          rstack_mem;    FD_TEST( (rstack_mem     = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(),   runtime_stack_sz,               wksp_tag )) );
   void *          vm_mem;        FD_TEST( (vm_mem         = fd_wksp_alloc_laddr( wksp, fd_vm_align(),              fd_vm_footprint(),              wksp_tag )) );
 
@@ -246,8 +246,8 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
                                limits->max_vote_accounts, 0, 8888UL ) );
   FD_TEST( mini->banks );
 
-  mini->runtime            = runtime;
-  mini->bundle_overlay_buf = bundle_buf;
+  mini->runtime        = runtime;
+  mini->bundle_overlay = bundle_overlay;
 
   runtime->accdb        = accdb;
   runtime->status_cache = mini->txncache;
@@ -259,8 +259,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   runtime->instr.current_idx       = 0;
   runtime->accounts.executable_cnt = 0;
   runtime->accounts.account_cnt    = 0;
-  fd_memset( &runtime->bundle, 0, sizeof(runtime->bundle) );
-  fd_runtime_set_bundle_overlay( runtime, bundle_buf, FD_BUNDLE_OVERLAY_BUF_SZ );
+  fd_runtime_set_bundle_overlay( runtime, bundle_overlay );
   fd_memset( &runtime->log,     0, sizeof(runtime->log)     );
   fd_memset( &runtime->metrics, 0, sizeof(runtime->metrics) );
   fd_memset( &runtime->fuzz,    0, sizeof(runtime->fuzz)    );
@@ -291,7 +290,7 @@ fd_svm_mini_destroy( fd_svm_mini_t * mini ) {
 
   if( mini->vm ) fd_wksp_free_laddr( fd_vm_delete( fd_vm_leave( mini->vm ) ) );
   if( mini->runtime_stack ) fd_wksp_free_laddr( mini->runtime_stack );
-  if( mini->bundle_overlay_buf ) fd_wksp_free_laddr( mini->bundle_overlay_buf );
+  if( mini->bundle_overlay ) fd_wksp_free_laddr( mini->bundle_overlay );
   if( mini->runtime ) fd_wksp_free_laddr( mini->runtime );
   if( mini->banks ) fd_wksp_free_laddr( mini->banks );
 

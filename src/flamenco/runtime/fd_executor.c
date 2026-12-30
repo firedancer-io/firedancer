@@ -1228,7 +1228,7 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
 
   /* Overlay uncommitted balances and data lengths from earlier bundle
      members so fee-payer and loaded-data checks see intra-bundle state. */
-  if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle.cnt ) ) {
+  if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
     for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
       fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &txn_out->accounts.keys[ i ] );
       if( FD_UNLIKELY( ent ) ) {
@@ -1263,30 +1263,20 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
 }
 
 static inline void
-apply_bundle_overlay( fd_runtime_t const *              runtime,
+apply_bundle_overlay( fd_bundle_overlay_t const *       bundle,
                       fd_bundle_overlay_entry_t const * ent,
                       fd_acc_t *                        acc,
                       int                               writable ) {
-  acc->pd_write = ent->pd_write;
-  if( FD_UNLIKELY( !ent->lamports ) ) {
-    if( writable ) fd_accdb_acc_data_mut( acc, 0UL );
-    else           acc->data = NULL;
-    acc->lamports   = 0UL;
-    acc->data_len   = 0UL;
-    acc->executable = 0;
-    fd_memset( acc->owner, 0, 32UL );
-    return;
-  }
-
   acc->lamports   = ent->lamports;
   acc->data_len   = ent->data_len;
   acc->executable = ent->executable;
+  acc->pd_write   = ent->pd_write;
   fd_memcpy( acc->owner, ent->owner, 32UL );
   if( writable ) {
     uchar * dst = fd_accdb_acc_data_mut( acc, 0UL );
-    if( ent->data_len ) fd_memcpy( dst, runtime->bundle.buf + ent->data_off, ent->data_len );
+    if( ent->data_len ) fd_memcpy( dst, bundle->buf + ent->data_off, ent->data_len );
   } else {
-    acc->data = ent->data_len ? (runtime->bundle.buf + ent->data_off) : NULL;
+    acc->data = ent->data_len ? (uchar *)(bundle->buf + ent->data_off) : NULL;
   }
 }
 
@@ -1335,7 +1325,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     runtime->accounts.refcnt[ i ]           = 0UL;
     if( FD_UNLIKELY( will_fail && i!=FD_FEE_PAYER_TXN_IDX && i!=nonce_idx ) ) continue;
 
-    FD_TEST( runtime->accounts.account_cnt+acquire_cnt<=MAX_TX_ACCOUNT_LOCKS );
+    FD_TEST( runtime->accounts.account_cnt+acquire_cnt<MAX_TX_ACCOUNT_LOCKS );
     acquire_idx[ acquire_cnt ]      = i;
     acquire_pubkeys[ acquire_cnt ]  = txn_out->accounts.keys[ i ].uc;
     acquire_writable[ acquire_cnt ] = txn_out->accounts.is_writable[ i ] ? FD_ACCDB_ACQUIRE_WRITE_LAZY : FD_ACCDB_ACQUIRE_READ;
@@ -1366,10 +1356,10 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     for( ulong i=0UL; i<acquire_cnt; i++ ) {
       ulong      txn_idx = acquire_idx[ i ];
       fd_acc_t * acc     = &acquire_base[ i ];
-      if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle.cnt ) ) {
+      if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
         fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &txn_out->accounts.keys[ txn_idx ] );
         if( FD_UNLIKELY( ent ) ) {
-          apply_bundle_overlay( runtime, ent, acc, txn_out->accounts.is_writable[ txn_idx ] );
+          apply_bundle_overlay( runtime->bundle, ent, acc, txn_out->accounts.is_writable[ txn_idx ] );
         }
       }
       txn_out->accounts.account[ txn_idx ]           = acc;
@@ -1411,7 +1401,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
 
     FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
     if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
-      fd_bundle_overlay_entry_t * ent = ( txn_in->bundle.is_bundle && runtime->bundle.cnt )
+      fd_bundle_overlay_entry_t * ent = ( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt )
                                       ? fd_runtime_bundle_overlay_find( runtime, programdata_key ) : NULL;
       if( FD_UNLIKELY( ent ) ) {
         if( ent->lamports ) {
@@ -1452,7 +1442,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     ulong pd_lamports[ MAX_TX_ACCOUNT_LOCKS ];
     uint  pd_data_len[ MAX_TX_ACCOUNT_LOCKS ];
     fd_accdb_read_batch_meta( runtime->accdb, bank->accdb_fork_id, executable_acquire_cnt, programdata_keys, pd_lamports, pd_data_len );
-    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle.cnt ) ) {
+    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
       for( ushort i=0; i<executable_acquire_cnt; i++ ) {
         fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &programdata_keys[ i ] );
         if( FD_UNLIKELY( ent ) ) {
@@ -1494,11 +1484,11 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     ulong len = ULONG_MAX;
     ulong lamports = 0UL;
     fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, pubkeys[ i ], &pd, &len, &lamports );
-    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle.cnt ) ) {
+    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
       fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &programdata_keys[ i ] );
       if( FD_UNLIKELY( ent ) ) {
         fd_acc_t * pd_acc = &acquire_base[ i ];
-        apply_bundle_overlay( runtime, ent, pd_acc, 0 );
+        apply_bundle_overlay( runtime->bundle, ent, pd_acc, 0 );
         txn_out->accounts.executable_from_parent[ exe_idx ] = 0;
         pd      |= ent->pd_write;
         len      = pd_acc->data_len;

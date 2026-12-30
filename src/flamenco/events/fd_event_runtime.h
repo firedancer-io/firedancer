@@ -128,14 +128,20 @@ fd_event_exec_err_kind_from_exec_err_kind( int kind ) {
   }
 }
 
-/* Capture per-account diffs for writable accounts modified by txn_out
-   into out_diffs (capacity FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX).
-   Returns the number of diffs written.  Used by bundle execution to
-   snapshot per-member diffs before releasing accdb references. */
+/* Append a single writable-account diff to out_diffs[*diff_cnt] if the
+   account's post-state in txn_out->accounts.account[ acct_idx ] differs
+   from the supplied pre-state. */
 
-ulong
-fd_event_runtime_txn_capture_diffs( fd_txn_out_t const *                   txn_out,
-                                    fd_event_runtime_txn_account_diffs_t * out_diffs );
+void
+fd_event_runtime_txn_diff_append( fd_event_runtime_txn_account_diffs_t * out_diffs,
+                                  ulong *                                diff_cnt,
+                                  fd_txn_out_t const *                   txn_out,
+                                  ulong                                  acct_idx,
+                                  ulong                                  prev_lamports,
+                                  int                                    prev_executable,
+                                  ulong                                  prev_data_len,
+                                  uchar const *                          prev_owner,
+                                  uchar const *                          prev_data );
 
 /* Build a runtime_txn event from (txn_in, txn_out, bank) and publish
    it on the calling tile's event link.  No-op when the tile has no
