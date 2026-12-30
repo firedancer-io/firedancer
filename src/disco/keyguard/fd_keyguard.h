@@ -83,7 +83,8 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 (2)  /* ed25519_sign(pubkey-data) */
 #define FD_KEYGUARD_SIGN_TYPE_BLS                   (3)  /* bls_sign(vote) */
 #define FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY            (4)  /* ulong authority index -> 48-byte public key, no signing */
-#define FD_KEYGUARD_SIGN_TYPE_CNT                   (5)  /* number of sign types */
+#define FD_KEYGUARD_SIGN_TYPE_MLDSA44               (5)  /* mldsa44_sign */
+#define FD_KEYGUARD_SIGN_TYPE_CNT                   (6)  /* number of sign types */
 
 /* Type confusion/ambiguity checks ************************************/
 

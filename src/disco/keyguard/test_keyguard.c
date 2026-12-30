@@ -192,6 +192,16 @@ test_ag_vote_authorize( void ) {
 }
 
 static void
+test_pqf_vote_authorize( void ) {
+  fd_keyguard_authority_t authority = {0};
+  uchar vote[ 41 ] = {0};
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, vote, 40UL, FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_MLDSA44 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, vote, 39UL, FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_MLDSA44 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, vote, 41UL, FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_MLDSA44 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, vote, 40UL, FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_MLDSA44 ) );
+}
+
+static void
 test_bls_pubkey_authorize( void ) {
   fd_keyguard_authority_t authority = {0};
   uchar query[ sizeof(ulong)+1UL ] = {0}; /* authority index */
@@ -299,6 +309,7 @@ main( int     argc,
   fd_log_private_boot( &argc, &argv );
   test_txn_v1_match();
   test_ag_vote_authorize();
+  test_pqf_vote_authorize();
   test_bls_pubkey_authorize();
   test_vote_history_authorize();
   test_failov_message();

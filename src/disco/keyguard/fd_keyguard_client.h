@@ -97,8 +97,9 @@ fd_keyguard_client_delete( void * shclient ) { return shclient; }
 
     The response is written into the signature buffer, which must be at
     least FD_BLS_SIG_SZ (192) bytes for FD_KEYGUARD_SIGN_TYPE_BLS,
-    FD_BLS_PUB_COMPRESSED_SZ (48) bytes for FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY,
-    or 64 bytes for every other type.
+    FD_BLS_PUB_COMPRESSED_SZ (48) bytes for
+    FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY, FD_MLDSA44_SIG_SZ (2420) bytes for
+    FD_KEYGUARD_SIGN_TYPE_MLDSA44, or 64 bytes for every other type.
 
     sign_type is in FD_KEYGUARD_SIGN_TYPE_{...}. */
 
