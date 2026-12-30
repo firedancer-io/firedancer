@@ -1,7 +1,7 @@
 /* https://docs.solana.com/developing/programming-model/transactions#anatomy-of-a-transaction */
 
 #include "fd_txn.h"
-#include "fd_txn_v1.h"
+#include "fd_txn_config.h"
 #include "fd_compact_u16.h"
 
 ulong
@@ -92,15 +92,15 @@ fd_txn_parse_core( uchar const             * payload,
      High bit 1 = V1
      High bit 0 = Legacy/V0 */
   CHECK( original_payload_sz ); ulong payload_msb = payload[ 0UL ];
-  int is_v1 = payload_msb&0x80;
+  int is_legacy_or_v0 = !(payload_msb&0x80);
 
-  /* For V1 transactions, the payload size can be up to FD_TXN_MTU.
-     For V0/legacy transactions, the maximum payload size is limited
-     to FD_TXN_MTU_V0. */
-  ulong maximum_payload_sz = is_v1 ? FD_TXN_MTU : FD_TXN_MTU_V0;
+  /* The payload size can be up to FD_TXN_MTU.  For V0/legacy
+     transactions, the maximum payload size is limited to
+     FD_TXN_MTU_V0. */
+  ulong maximum_payload_sz = is_legacy_or_v0 ? FD_TXN_MTU_V0 : FD_TXN_MTU;
   ulong payload_sz         = fd_ulong_min( original_payload_sz, maximum_payload_sz );
 
-  if( is_v1 ) {
+  if( !is_legacy_or_v0 ) {
     /* ------------------------------ V1 transaction parser ------------------------------ */
 
     /* Check that the version byte is correct
@@ -147,9 +147,9 @@ fd_txn_parse_core( uchar const             * payload,
        https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/transaction_limits.rs#L96-L104 */
     if( (config_mask>>4)&1U ) {
       uint requested_heap = fd_uint_load_4( payload + config_values_off + 4UL*(num_config_values-1UL) );
-      CHECK( (requested_heap>=FD_TXN_V1_MIN_HEAP_SZ          ) &
-             (requested_heap<=FD_TXN_V1_MAX_HEAP_SZ          ) &
-             ((requested_heap%FD_TXN_V1_HEAP_GRANULARITY)==0U) );
+      CHECK( (requested_heap>=FD_TXN_MIN_HEAP_SZ          ) &
+             (requested_heap<=FD_TXN_MAX_HEAP_SZ          ) &
+             ((requested_heap%FD_TXN_HEAP_GRANULARITY)==0U) );
     }
 
     fd_txn_t * parsed = (fd_txn_t *)out_buf;
@@ -206,7 +206,7 @@ fd_txn_parse_core( uchar const             * payload,
     parsed->addr_table_adtl_writable_cnt = (uchar)0;
     parsed->addr_table_adtl_cnt          = (uchar)0;
     parsed->_padding_reserved_1          = (uchar)0;
-    parsed->v1_txn_config_values_off     = (ushort)config_values_off;
+    parsed->config_values_off            = (ushort)config_values_off;
     parsed->instr_cnt                    = (ushort)instr_cnt;
 
     /* Check for leftover bytes if payload_sz_opt not specified. */
@@ -279,8 +279,8 @@ fd_txn_parse_core( uchar const             * payload,
   parsed->acct_addr_off                 = (ushort)acct_addr_off;
   parsed->recent_blockhash_off          = (ushort)recent_blockhash_off;
   parsed->_padding_reserved_1           = (uchar)0;
-  /* v1_txn_config_values_off is a V1-specific field */
-  parsed->v1_txn_config_values_off      = (ushort)0;
+  /* Legacy and V0 transactions have no config values */
+  parsed->config_values_off             = (ushort)0;
   /* Need to assign addr_table_lookup_cnt,
      addr_table_adtl_writable_cnt, addr_table_adtl_cnt later */
   parsed->instr_cnt                     = instr_cnt;

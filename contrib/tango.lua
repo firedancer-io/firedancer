@@ -294,7 +294,7 @@ f.recent_blockhash_off = ProtoField.uint16("fd_txn.recent_blockhash_off", "Recen
 f.addr_table_lookup_cnt = ProtoField.uint8("fd_txn.addr_table_lookup_cnt", "Address Table Lookup Count", base.DEC)
 f.addr_table_adtl_writable_cnt = ProtoField.uint8("fd_txn.addr_table_adtl_writable_cnt", "Additional Writable Count", base.DEC)
 f.addr_table_adtl_cnt = ProtoField.uint8("fd_txn.addr_table_adtl_cnt", "Additional Address Count", base.DEC)
-f.v1_txn_config_values_off = ProtoField.uint16("fd_txn.v1_txn_config_values_off", "V1 Config Values Offset", base.DEC)
+f.config_values_off = ProtoField.uint16("fd_txn.config_values_off", "Config Values Offset", base.DEC)
 f.instr_cnt = ProtoField.uint16("fd_txn.instr_cnt", "Instruction Count", base.DEC)
 
 f.instrs = ProtoField.none("fd_txn.instr", "Instructions")
@@ -335,7 +335,7 @@ function p_fd_txn.dissector(buffer, pinfo, tree)
   subtree:add_le(f.addr_table_lookup_cnt, buffer(offset, 1)); offset = offset + 1
   subtree:add_le(f.addr_table_adtl_writable_cnt, buffer(offset, 1)); offset = offset + 1
   subtree:add_le(f.addr_table_adtl_cnt, buffer(offset, 1)); offset = offset + 2
-  subtree:add_le(f.v1_txn_config_values_off, buffer(offset, 2)); offset = offset + 2
+  subtree:add_le(f.config_values_off, buffer(offset, 2)); offset = offset + 2
   local instr_cnt = buffer(offset,2):le_uint()
   subtree:add_le(f.instr_cnt, buffer(offset, 2)); offset = offset + 2
 

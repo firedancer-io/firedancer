@@ -1417,10 +1417,10 @@ validate_transaction( fd_pack_t               * pack,
   /*           ... that are so big they'll never run */
   if( FD_UNLIKELY( ord->compute_est >= pack->lim->max_cost_per_block       ) ) return FD_PACK_INSERT_REJECT_TOO_LARGE;
   /*           ... that load too many accounts */
-  ulong acct_lock_limit = fd_ulong_if( txn->transaction_version==FD_TXN_V1, pack->lim->max_v1_account_locks, MAX_TX_ACCOUNT_LOCKS_V0 );
+  ulong acct_lock_limit = fd_ulong_if( txn->transaction_version==FD_TXN_V1, pack->lim->max_account_locks, MAX_TX_ACCOUNT_LOCKS_V0 );
   if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>acct_lock_limit ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
   /*           ... that are larger than the current size limit */
-  if( FD_UNLIKELY( (ulong)ord->txn->payload_sz>pack->lim->max_v1_txn_sz    ) ) return FD_PACK_INSERT_REJECT_TXN_SZ;
+  if( FD_UNLIKELY( (ulong)ord->txn->payload_sz>pack->lim->max_txn_sz    ) ) return FD_PACK_INSERT_REJECT_TXN_SZ;
   /*           ... that duplicate an account address */
   if( FD_UNLIKELY( fd_chkdup_check( chkdup, accts, imm_cnt, alt, alt_cnt ) ) ) return FD_PACK_INSERT_REJECT_DUPLICATE_ACCT;
   /*           ... that try to write to a sysvar */
@@ -3132,18 +3132,18 @@ void
 fd_pack_set_block_limits( fd_pack_t * pack, fd_pack_limits_t const * limits ) {
   FD_TEST( limits->max_cost_per_block      >= FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      );
   FD_TEST( limits->max_write_cost_per_acct >= FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND );
-  FD_TEST( limits->max_v1_account_locks    >= MAX_TX_ACCOUNT_LOCKS_V0                     );
-  FD_TEST( limits->max_v1_account_locks    <= MAX_TX_ACCOUNT_LOCKS                         );
-  FD_TEST( limits->max_v1_txn_sz           >= FD_TXN_MTU_V1_4K                            );
-  FD_TEST( limits->max_v1_txn_sz           <= FD_TXN_MTU                                  );
+  FD_TEST( limits->max_account_locks       >= MAX_TX_ACCOUNT_LOCKS_V0                     );
+  FD_TEST( limits->max_account_locks       <= MAX_TX_ACCOUNT_LOCKS                        );
+  FD_TEST( limits->max_txn_sz              >= FD_TXN_MTU_4K                               );
+  FD_TEST( limits->max_txn_sz              <= FD_TXN_MTU                                  );
 
   pack->lim->max_microblocks_per_block    = limits->max_microblocks_per_block;
   pack->lim->max_data_bytes_per_block     = limits->max_data_bytes_per_block;
   pack->lim->max_cost_per_block           = limits->max_cost_per_block;
   pack->lim->max_write_cost_per_acct      = limits->max_write_cost_per_acct;
   pack->lim->max_allocated_data_per_block = limits->max_allocated_data_per_block;
-  pack->lim->max_v1_account_locks         = limits->max_v1_account_locks;
-  pack->lim->max_v1_txn_sz                = limits->max_v1_txn_sz;
+  pack->lim->max_account_locks            = limits->max_account_locks;
+  pack->lim->max_txn_sz                   = limits->max_txn_sz;
 }
 
 void

@@ -19,7 +19,7 @@
 #include "../log_collector/fd_log_collector.h"
 
 #include "../../disco/pack/fd_pack_tip_prog_blacklist.h"
-#include "../../ballet/txn/fd_txn_v1.h"
+#include "../../ballet/txn/fd_txn_config.h"
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/rent_calculator.rs#L20-L30 */
 struct fd_rent_state {
@@ -377,7 +377,7 @@ static inline ulong
 get_transaction_account_lock_limit( fd_bank_t *      bank,
                                     fd_txn_t const * txn ) {
   if( txn->transaction_version!=FD_TXN_V1 ) return MAX_TX_ACCOUNT_LOCKS_V0;
-  return fd_runtime_v1_account_lock_limit( bank );
+  return fd_runtime_account_lock_limit( bank );
 }
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L118-L166 */
@@ -405,19 +405,19 @@ fd_executor_check_transactions( fd_runtime_t *      runtime,
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/transaction_meta.rs#L140-L155
    https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/transaction_meta.rs#L191-L211 */
 int
-fd_executor_sanitize_txn_v1_config( fd_txn_in_t const * txn_in,
-                                    fd_txn_out_t *      txn_out ) {
+fd_executor_sanitize_txn_config( fd_txn_in_t const * txn_in,
+                                 fd_txn_out_t *      txn_out ) {
   fd_compute_budget_details_t * details = &txn_out->details.compute_budget;
   fd_txn_t const *              txn     = TXN( txn_in->txn );
 
   ulong priority_fee, cu_limit, loaded, heap;
   uint config_mask = fd_uint_load_4( (uchar const *)txn_in->txn->payload + 4 );
-  fd_txn_parse_v1_config( config_mask,
-                          (uchar const *)txn_in->txn->payload + txn->v1_txn_config_values_off,
-                          &priority_fee, &cu_limit, &loaded, &heap );
+  fd_txn_parse_config( config_mask,
+                       (uchar const *)txn_in->txn->payload + txn->config_values_off,
+                       &priority_fee, &cu_limit, &loaded, &heap );
 
 
-  details->is_v1                                      = 1;
+  details->is_legacy_or_v0                            = 0;
   details->priority_fee_lamports                      = priority_fee;
   details->has_compute_units_limit_update             = 1;
   details->compute_unit_limit                         = cu_limit;
@@ -444,14 +444,14 @@ fd_executor_verify_transaction( fd_bank_t const *   bank,
   }
 
   if( FD_UNLIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 &&
-                   txn_in->txn->payload_sz>fd_runtime_v1_txn_sz_limit( bank ) ) ) {
+                   txn_in->txn->payload_sz>fd_runtime_txn_sz_limit( bank ) ) ) {
     return FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE;
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/runtime_transaction/transaction_view.rs#L108-L111 */
   if( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 ) {
     fd_compute_budget_count_instrs( bank, txn_in, &txn_out->details.compute_budget ); /* telemetry only, v1 sets the CU limit */
-    err = fd_executor_sanitize_txn_v1_config( txn_in, txn_out );
+    err = fd_executor_sanitize_txn_config( txn_in, txn_out );
   } else {
     err = fd_executor_compute_budget_program_execute_instructions( bank, txn_in, txn_out );
   }
@@ -789,7 +789,7 @@ fd_executor_validate_account_locks( fd_bank_t *          bank,
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/compute-budget/src/compute_budget_limits.rs#L61-L69 */
 static ulong
 fd_get_prioritization_fee( fd_compute_budget_details_t const * compute_budget_details ) {
-  if( compute_budget_details->is_v1 ) {
+  if( !compute_budget_details->is_legacy_or_v0 ) {
     return compute_budget_details->priority_fee_lamports;
   }
   uint128 micro_lamport_fee = fd_uint128_sat_mul( compute_budget_details->compute_unit_price, compute_budget_details->compute_unit_limit );

@@ -6,7 +6,7 @@
 #include "fd_compute_budget_program.h"
 #include "../../flamenco/runtime/fd_system_ids_pp.h"
 #include "../../ballet/txn/fd_txn.h"
-#include "../../ballet/txn/fd_txn_v1.h"
+#include "../../ballet/txn/fd_txn_config.h"
 
 /* Transaction cost estimates sum signature, write-lock, instruction
    data, execution and loaded-account data costs.  Execution and loaded
@@ -396,13 +396,13 @@ fd_pack_compute_cost( fd_txn_t const * txn,
   /* V1 transactions use the config mask, and silently ignore compute
      budget program instructions. */
   if( txn->transaction_version==FD_TXN_V1 ) {
-    ulong v1_priority_fee, v1_cu_limit, v1_loaded, v1_heap;
-    uint v1_config_mask = fd_uint_load_4( payload+4 );
-    fd_txn_parse_v1_config( v1_config_mask, payload+txn->v1_txn_config_values_off,
-                            &v1_priority_fee, &v1_cu_limit, &v1_loaded, &v1_heap );
-    *fee            = v1_priority_fee;
-    *execution_cost = (uint)fd_ulong_min( v1_cu_limit, FD_COMPUTE_BUDGET_MAX_CU_LIMIT );
-    v1_loaded       = fd_ulong_min( v1_loaded, FD_COMPUTE_BUDGET_MAX_LOADED_DATA_SZ );
+    ulong priority_fee, cu_limit, loaded, heap;
+    uint config_mask = fd_uint_load_4( payload+4 );
+    fd_txn_parse_config( config_mask, payload+txn->config_values_off,
+                         &priority_fee, &cu_limit, &loaded, &heap );
+    *fee            = priority_fee;
+    *execution_cost = (uint)fd_ulong_min( cu_limit, FD_COMPUTE_BUDGET_MAX_CU_LIMIT );
+    loaded          = fd_ulong_min( loaded, FD_COMPUTE_BUDGET_MAX_LOADED_DATA_SZ );
 
     /* V1 transactions which request a loaded accounts data size limit
        of 0, or do not explicitly set this limit, are not thrown out.
@@ -423,7 +423,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
        Agave's cost tracker behaviour.
        https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/cost_model.rs#L185-L200 */
     *loaded_account_data_cost = FD_COMPUTE_BUDGET_HEAP_COST *
-        ( ( v1_loaded + FD_COMPUTE_BUDGET_ACCOUNT_DATA_COST_PAGE_SIZE - 1UL )
+        ( ( loaded + FD_COMPUTE_BUDGET_ACCOUNT_DATA_COST_PAGE_SIZE - 1UL )
           / FD_COMPUTE_BUDGET_ACCOUNT_DATA_COST_PAGE_SIZE );
   } else {
     fd_compute_budget_program_finalize( cbp, txn->instr_cnt, txn->instr_cnt-non_builtin_cnt, fee, execution_cost, loaded_account_data_cost );

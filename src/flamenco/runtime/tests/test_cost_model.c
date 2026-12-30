@@ -286,7 +286,7 @@ run_v1_heap_case( fd_bank_t * bank, uint config_mask, uint heap_val ) {
   txn->transaction_version      = FD_TXN_V1;
   txn->instr_cnt                = 0;
   txn->signature_cnt            = 0;
-  txn->v1_txn_config_values_off = 64;
+  txn->config_values_off = 64;
   fd_memcpy( txnp.payload + 4UL, &config_mask, sizeof(uint) );
   /* With only bit 4 (heap) set, the heap word is the first ConfigValues
      word, i.e. at values_off + 0. */

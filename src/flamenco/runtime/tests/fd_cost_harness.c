@@ -45,7 +45,7 @@ fd_solfuzz_pb_cost_run( fd_solfuzz_runner_t * runner,
 
   int err;
   if( TXN( txn_p )->transaction_version==FD_TXN_V1 ) {
-    err = fd_executor_sanitize_txn_v1_config( &txn_in, txn_out );
+    err = fd_executor_sanitize_txn_config( &txn_in, txn_out );
   } else {
     err = fd_executor_compute_budget_program_execute_instructions( runner->bank, &txn_in, txn_out );
   }

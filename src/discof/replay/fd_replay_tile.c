@@ -1796,8 +1796,8 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   msg->limits.slot_max_write_cost_per_acct      = cost_tracker->account_cost_limit;
   msg->limits.slot_max_allocated_data_per_block = cost_tracker->data_size_limit;
   msg->limits.slot_max_data_shreds              = bank->f.slot_params.max_shred_idx;
-  msg->limits.slot_max_v1_account_locks         = fd_runtime_v1_account_lock_limit( bank );
-  msg->limits.slot_max_v1_txn_sz                = fd_runtime_v1_txn_sz_limit( bank );
+  msg->limits.slot_max_account_locks         = fd_runtime_account_lock_limit( bank );
+  msg->limits.slot_max_txn_sz                = fd_runtime_txn_sz_limit( bank );
 
   return bank;
 }

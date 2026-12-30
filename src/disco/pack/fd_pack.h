@@ -103,25 +103,25 @@ struct fd_pack_limits {
      conservative estimate when packing to ensure we never hit it. */
   ulong max_allocated_data_per_block; /* in [1, 100,000,000 ] */
 
-  /* max_v1_account_locks is a consensus-critical limit on the number
-     of accounts a V1 transaction may lock.  This is increased from 64
+  /* max_account_locks is a consensus-critical limit on the number
+     of accounts a transaction may lock.  This is increased from 64
      to 96 when increase_tx_v1_account_lock_limit_96 is activated, and
      from 96 to 128 when increase_tx_v1_account_lock_limit_128 is also
      activated.
      Before the feature activation, pack must not pack transactions
      with more than 64 accounts.  Legacy and v0 transactions are always
      limited to MAX_TX_ACCOUNT_LOCKS_V0. */
-  ulong max_v1_account_locks;        /* in [MAX_TX_ACCOUNT_LOCKS_V0, MAX_TX_ACCOUNT_LOCKS] */
+  ulong max_account_locks;           /* in [MAX_TX_ACCOUNT_LOCKS_V0, MAX_TX_ACCOUNT_LOCKS] */
 
-  /* max_v1_txn_sz is a consensus-critical limit on the serialized size
-     of a V1 transaction.  This is increased from 4096 to 8192 when
+  /* max_txn_sz is a consensus-critical limit on the serialized size
+     of a transaction.  This is increased from 4096 to 8192 when
      tx_v1_8k_size_limit_enabled is activated.  Before the feature
      activation, pack must not pack larger transactions.  Legacy and v0
      transactions are always limited to FD_TXN_MTU_V0.
 
      Pack needs to know this so it doesn't reserve block space for
      transactions bigger than can land yet. */
-  ulong max_v1_txn_sz;               /* in [FD_TXN_MTU_V1_4K, FD_TXN_MTU] */
+  ulong max_txn_sz;                  /* in [FD_TXN_MTU_4K, FD_TXN_MTU] */
 };
 typedef struct fd_pack_limits fd_pack_limits_t;
 

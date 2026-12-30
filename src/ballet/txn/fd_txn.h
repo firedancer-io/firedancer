@@ -138,16 +138,16 @@
    transaction, across all transaction version formats. */
 #define FD_TXN_MTU                  (8192UL)
 
-/* FD_TXN_MTU_V1_4K: The maximum size (in bytes, inclusive) of a
-   serialized V1 transaction before tx_v1_8k_size_limit_enabled is
+/* FD_TXN_MTU_4K: The maximum size (in bytes, inclusive) of a
+   serialized transaction before tx_v1_8k_size_limit_enabled is
    activated. */
-#define FD_TXN_MTU_V1_4K            (4096UL)
+#define FD_TXN_MTU_4K               (4096UL)
 
 /* FD_TXN_MTU_V0: The maximum size (in bytes, inclusive) of a serialized
    legacy or V0 transaction.
 
-   Any transaction that has an MTU larger than this is required to
-   use the transaction V1 format. */
+   Any transaction that has an MTU larger than this can not be a
+   legacy or V0 transaction. */
 #define FD_TXN_MTU_V0               (1232UL)
 
 /* FD_TXN_MIN_SERIALIZED_SZ: The minimum size (in bytes) of a serialized
@@ -162,10 +162,10 @@
 
 /* Maximum number of accounts that a transaction may lock. */
 #define MAX_TX_ACCOUNT_LOCKS         (128UL)
-/* Maximum number of accounts that a v1 transaction may lock after
+/* Maximum number of accounts that a transaction may lock after
    increase_tx_v1_account_lock_limit_96 is activated and before
    increase_tx_v1_account_lock_limit_128 is activated. */
-#define MAX_TX_ACCOUNT_LOCKS_V1_96   (96UL)
+#define MAX_TX_ACCOUNT_LOCKS_96      (96UL)
 /* Maximum number of accounts that a v0 or legacy transaction may
    lock. */
 #define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)
@@ -345,15 +345,15 @@ struct fd_txn {
   uchar      _padding_reserved_1; /* explicit padding the compiler would have
                                      inserted anyways */
 
-  /* v1_txn_config_values_off: The offset relative to the start of the
+  /* config_values_off: The offset relative to the start of the
      transaction of the config values region.  The config values region
-     contains the fields which the V1 config mask indicates are
+     contains the fields which the config mask indicates are
      present, packed together.  Fields which are not present are not
      included, not set to zero.
 
      Legacy/V0 transactions have no config mask, so this field is 0
      for legacy/v0 transactions. */
-  ushort     v1_txn_config_values_off;
+  ushort     config_values_off;
 
   /* From the address table lookups, we can add the following to the above table
                                                 Index Range                                         |   Signer?    |  Writeable?

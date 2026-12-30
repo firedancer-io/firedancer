@@ -379,7 +379,7 @@ void txn_v1_correctness( void ) {
     ulong out_sz = fd_txn_parse( v1_buf, sz, out_buf, &counters );
     FD_TEST( out_sz );
     /* config values region = 5 words * 4 bytes, located after the addresses */
-    FD_TEST( parsed->v1_txn_config_values_off == 8UL+32UL+1UL+1UL+2UL*32UL );
+    FD_TEST( parsed->config_values_off == 8UL+32UL+1UL+1UL+2UL*32UL );
   }
 
   /* --- V1 heap size (bit 4) sanitization: the value must be a multiple of
@@ -389,7 +389,7 @@ void txn_v1_correctness( void ) {
     ulong sz = build_v1( v1_buf, 1, 0, 1, /*mask*/0x10u, 2, ix, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) ); /* build_v1 wrote a valid 64 KiB heap */
-    ulong heap_off = parsed->v1_txn_config_values_off; /* the only config word is the heap */
+    ulong heap_off = parsed->config_values_off; /* the only config word is the heap */
 
     uint accept[] = { 32U*1024U, 64U*1024U, 256U*1024U };
     for( ulong t=0UL; t<sizeof(accept)/sizeof(accept[0]); t++ ) {
@@ -470,14 +470,14 @@ void txn_v1_correctness( void ) {
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
     FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==FD_TXN_ACCT_ADDR_MAX_V0+1UL );
 
-    sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)(MAX_TX_ACCOUNT_LOCKS_V1_96+1UL), ix1, 1 );
+    sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)(MAX_TX_ACCOUNT_LOCKS_96+1UL), ix1, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
-    FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==MAX_TX_ACCOUNT_LOCKS_V1_96+1UL );
+    FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==MAX_TX_ACCOUNT_LOCKS_96+1UL );
   }
 
   /* every num_addr up to FD_TXN_ACCT_ADDR_MAX fits in FD_TXN_MTU, but
-     only 124 fit in FD_TXN_MTU_V1_4K */
+     only 124 fit in FD_TXN_MTU_4K */
   {
     ulong fit = 0UL;
     for( ulong num_addr=1UL; num_addr<=FD_TXN_ACCT_ADDR_MAX; num_addr++ ) {
@@ -486,13 +486,13 @@ void txn_v1_correctness( void ) {
       counters = (fd_txn_parse_counters_t){0};
       FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
       FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==num_addr );
-      if( sz<=FD_TXN_MTU_V1_4K ) fit = num_addr;
+      if( sz<=FD_TXN_MTU_4K ) fit = num_addr;
     }
     FD_TEST( fit==124UL );
   }
 
   /* every num_addr from 97 to 128 is valid */
-  for( ulong num_addr=MAX_TX_ACCOUNT_LOCKS_V1_96+1UL; num_addr<=FD_TXN_ACCT_ADDR_MAX; num_addr++ ) {
+  for( ulong num_addr=MAX_TX_ACCOUNT_LOCKS_96+1UL; num_addr<=FD_TXN_ACCT_ADDR_MAX; num_addr++ ) {
     ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)num_addr, ix1, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
@@ -519,7 +519,7 @@ void txn_v1_correctness( void ) {
   /* 12 signatures and 128 addresses fit */
   {
     ulong sz = build_v1( v1_buf, 12, 0, 1, 0u, 128, ix1, 1 );
-    FD_TEST( (sz>FD_TXN_MTU_V1_4K) & (sz<=FD_TXN_MTU) );
+    FD_TEST( (sz>FD_TXN_MTU_4K) & (sz<=FD_TXN_MTU) );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
     FD_TEST( parsed->acct_addr_cnt==128 );
@@ -530,7 +530,7 @@ void txn_v1_correctness( void ) {
   {
     v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=0, .data_sz=0, .accts={0} } };
     ulong sz0 = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix, 1 );
-    ulong const target[4] = { FD_TXN_MTU_V1_4K, FD_TXN_MTU_V1_4K+1UL, FD_TXN_MTU, FD_TXN_MTU+1UL };
+    ulong const target[4] = { FD_TXN_MTU_4K, FD_TXN_MTU_4K+1UL, FD_TXN_MTU, FD_TXN_MTU+1UL };
     for( ulong t=0UL; t<4UL; t++ ) {
       ix[0].data_sz = (ushort)( target[t]-sz0 );
       ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix, 1 );

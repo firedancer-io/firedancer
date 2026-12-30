@@ -1692,10 +1692,10 @@ test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
     { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
     { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
     { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96,     FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      0UL,                 TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_96,     FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_96+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
     { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS,           FD_RUNTIME_EXECUTE_SUCCESS                },
     { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,       FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
     { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
@@ -1903,7 +1903,7 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
   create_test_account( env->mini->runtime->accdb, env->fork_id, &keys[0], 1000000000UL, 0UL, NULL, &system );
 
   /* 123 is the most accounts that fit beside the transfer in
-     FD_TXN_MTU_V1_4K bytes. */
+     FD_TXN_MTU_4K bytes. */
   struct {
     ulong cnt;
     ulong pad;
@@ -1938,7 +1938,7 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
   for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
     env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
     env->bank->f.features.tx_v1_8k_size_limit_enabled           = cases[c].feature_8k;
-    FD_TEST( fd_runtime_v1_account_lock_limit( env->bank )==( cases[c].feature_128==FD_FEATURE_DISABLED ? MAX_TX_ACCOUNT_LOCKS_V1_96 : MAX_TX_ACCOUNT_LOCKS ) );
+    FD_TEST( fd_runtime_account_lock_limit( env->bank )==( cases[c].feature_128==FD_FEATURE_DISABLED ? MAX_TX_ACCOUNT_LOCKS_96 : MAX_TX_ACCOUNT_LOCKS ) );
 
     fd_memset( txnp, 0, sizeof(txnp) );
     ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports, cases[c].pad, c+1UL );
