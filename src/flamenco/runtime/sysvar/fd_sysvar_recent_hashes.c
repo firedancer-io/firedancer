@@ -6,7 +6,7 @@ static void
 encode_rbh_from_blockhash_queue( fd_bank_t * bank,
                                  uchar       out_mem[ static FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ] ) {
   fd_blockhash_queues_t *  bhqs = fd_bank_blockhash_queues( bank );
-  fd_blockhashes_t const * bhq  = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  fd_blockhashes_t const * bhq  = fd_blockhash_queues_pin( bhqs, bank->blockhash_queues_fork_id );
   FD_TEST( bhq );
 
   ulong queue_sz = fd_blockhash_deq_cnt( bhq->d.deque );
@@ -28,7 +28,7 @@ encode_rbh_from_blockhash_queue( fd_bank_t * bank,
     enc += 40;
   }
 
-  fd_blockhash_queues_query_fini( bhqs );
+  fd_blockhash_queues_unpin( bhqs, bank->blockhash_queues_fork_id );
 }
 
 void

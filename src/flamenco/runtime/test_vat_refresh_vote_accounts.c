@@ -511,6 +511,8 @@ step_slot( test_env_t * env, ulong prep_epoch ) {
     recreate_i_pending = -1L;
   }
 
+  fd_hash_t dummy_hash = { .ul = { slot } };
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( new_bank ), new_bank->blockhash_queues_fork_id, &dummy_hash, 0UL );
   fd_banks_mark_bank_frozen( new_bank );
   uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
   fd_stake_history_t stake_history_[1];

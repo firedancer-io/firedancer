@@ -272,7 +272,10 @@ setup_account_initialize_txn( test_env_t * env ) {
      status-cache query/insert during execution can find it) */
   fd_hash_t blockhash[1];
   fd_hex_decode( blockhash, "f6166aa252c9331dc67ac8629abd45483ff31b6a53a8f89704cfd391ee02ba17", 32 );
-  fd_blockhash_queues_insert( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id, blockhash, 0UL );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( env->bank );
+  fd_blockhash_queues_insert( bhqs, env->bank->blockhash_queues_fork_id, blockhash, 0UL );
+  fd_blockhash_queues_pin( bhqs, env->bank->blockhash_queues_fork_id );
+  fd_blockhash_queues_unpin( bhqs, env->bank->blockhash_queues_fork_id );
   fd_svm_mini_register_blockhash( env->mini, env->bank->idx, blockhash );
 
   /* add the signer to the accdb with 1 SOL */
@@ -337,7 +340,10 @@ setup_account_initialize_v2_txn( test_env_t * env ) {
      status-cache query/insert during execution can find it) */
   fd_hash_t blockhash[1];
   fd_hex_decode( blockhash, "f6166aa252c9331dc67ac8629abd45483ff31b6a53a8f89704cfd391ee02ba17", 32 );
-  fd_blockhash_queues_insert( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id, blockhash, 0UL );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( env->bank );
+  fd_blockhash_queues_insert( bhqs, env->bank->blockhash_queues_fork_id, blockhash, 0UL );
+  fd_blockhash_queues_pin( bhqs, env->bank->blockhash_queues_fork_id );
+  fd_blockhash_queues_unpin( bhqs, env->bank->blockhash_queues_fork_id );
   fd_svm_mini_register_blockhash( env->mini, env->bank->idx, blockhash );
 
   /* add the signer to the accdb with 1 SOL */
