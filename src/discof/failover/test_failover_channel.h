@@ -24,7 +24,7 @@ sign_fn( void *      ctx,
 }
 
 static void
-proof_fn( void * ctx, uchar sig[ FD_FAILOVER_ADMISSION_SIG_SZ ], uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] ) {
+proof_fn( void * ctx, uchar sig[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ ], uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] ) {
   uchar const * key = ctx;
   proof_cnt++;
   fd_ed25519_sign( sig, msg, FD_KEYGUARD_FAILOVER_PROOF_SZ, key+32UL, key, sha );

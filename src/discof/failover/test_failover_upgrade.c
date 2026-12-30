@@ -72,6 +72,7 @@ test_pair( char const * local, char const * remote, ushort expected ) {
     struct candidate const * inbound = &listener->candidates[ listener->paired_idx ];
     FD_TEST( inbound->offer.start.hello.version==FD_FAILOVER_ADMISSION_VERSION_V1 );
     FD_TEST( inbound->challenge.hello.version==expected );
+    FD_TEST( inbound->auth==FD_FAILOVER_AUTH_ED25519 && inbound->proof_sz==FD_ED25519_SIG_SZ );
     FD_TEST( listener->peer_hello.version==expected && dialer->peer_hello.version==expected );
     FD_TEST( fd_failover_start_hello_check( &inbound->local_hello, &listener->peer_hello )==FD_FAILOVER_HELLO_ERR_VERSION );
     struct session * outbound = &dialer->sessions[ dialer->candidates[ dialer->paired_idx ].session ];

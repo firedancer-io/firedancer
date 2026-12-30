@@ -347,7 +347,7 @@ sign_ed25519( void *      signer_ctx,
 /* Pre-admission proof */
 static void
 sign_proof( void *      signer_ctx,
-            uchar       sig[ FD_FAILOVER_ADMISSION_SIG_SZ  ],
+            uchar       sig[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ  ],
             uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] ) {
   fd_failover_tile_ctx_t * ctx = signer_ctx;
   fd_keyguard_client_sign( ctx->keyguard_client, sig, msg, FD_KEYGUARD_FAILOVER_PROOF_SZ, FD_KEYGUARD_SIGN_TYPE_ED25519 );

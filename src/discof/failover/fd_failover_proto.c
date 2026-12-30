@@ -49,16 +49,17 @@ fd_failover_admission_hash( fd_failover_admission_start_t const *     start,
 
 void
 fd_failover_response_hash( uchar const   transcript[ FD_FAILOVER_TRANSCRIPT_SZ ],
-                           uchar const   client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ],
+                           uchar const * client_proof,
+                           ulong         client_proof_sz,
                            uchar const * server_flight,
                            ushort        server_flight_sz,
                            uchar         out[ FD_FAILOVER_TRANSCRIPT_SZ ] ) {
   fd_sha256_t sha[1];
   fd_sha256_init( sha );
-  fd_sha256_append( sha, transcript,        FD_FAILOVER_TRANSCRIPT_SZ    );
-  fd_sha256_append( sha, client_proof,      FD_FAILOVER_ADMISSION_SIG_SZ );
-  fd_sha256_append( sha, &server_flight_sz, sizeof(server_flight_sz)     );
-  fd_sha256_append( sha, server_flight,     server_flight_sz             );
+  fd_sha256_append( sha, transcript,        FD_FAILOVER_TRANSCRIPT_SZ );
+  fd_sha256_append( sha, client_proof,      client_proof_sz           );
+  fd_sha256_append( sha, &server_flight_sz, sizeof(server_flight_sz)  );
+  fd_sha256_append( sha, server_flight,     server_flight_sz          );
   fd_sha256_fini( sha, out );
 }
 
