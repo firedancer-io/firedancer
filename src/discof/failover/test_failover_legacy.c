@@ -144,7 +144,7 @@ legacy_admit( fd_failover_tls_t * tls, int dial, fd_failover_hello_t const * hol
     response.server_flight_sz = (ushort)tls->sock.tx_sz;
     fd_memcpy( flight, tls->sock.tx_buf, tls->sock.tx_sz );
     tls->sock.tx_sz = 0UL;
-    fd_failover_response_hash( transcript, proof, flight, response.server_flight_sz, transcript );
+    fd_failover_response_hash( transcript, proof, sizeof(proof), flight, response.server_flight_sz, transcript );
     fd_failover_proof_msg( msg, 1, transcript );
     proof_sign( NULL, response.proof, msg );
   }
@@ -152,7 +152,7 @@ legacy_admit( fd_failover_tls_t * tls, int dial, fd_failover_hello_t const * hol
   FD_TEST( response.server_flight_sz && response.server_flight_sz<=sizeof(flight) );
   legacy_io( tls, !dial, flight, response.server_flight_sz );
   if( dial ) {
-    fd_failover_response_hash( transcript, proof, flight, response.server_flight_sz, transcript );
+    fd_failover_response_hash( transcript, proof, sizeof(proof), flight, response.server_flight_sz, transcript );
     fd_failover_proof_msg( msg, 1, transcript );
     FD_TEST( fd_ed25519_verify( msg, sizeof(msg), response.proof, key+32UL, sha )==FD_ED25519_SUCCESS );
     FD_TEST( !fd_failover_tls_accept_flight( tls, flight, response.server_flight_sz ) );

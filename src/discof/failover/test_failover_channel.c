@@ -280,7 +280,7 @@ test_rejected( enum fault fault,
     break;
   case BAD_CLIENT_PROOF:
     while( outbound->phase!=PHASE_REQUEST_SEND ) poll_handshake( listener, dialer, until );
-    outbound->client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ-1UL ] ^= 1U;
+    outbound->client_proof[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ-1UL ] ^= 1U;
     break;
   case BAD_SERVER_PROOF:
   case BAD_FLIGHT_SIZE:

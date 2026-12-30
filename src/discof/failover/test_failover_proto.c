@@ -73,10 +73,16 @@ test_admission_v1( void ) {
   fd_failover_proof_msg( msg, 0, transcript );
   FD_TEST( fd_memeq( msg, "FD_FAILOVER_CLI1", 16UL ) && fd_memeq( msg+16, expected, sizeof(expected) ) );
 
-  uchar proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
+  FD_TEST( fd_failover_proof_sz( FD_FAILOVER_AUTH_ED25519 )==64UL );
+  FD_TEST( !fd_failover_proof_sz( 0U ) && !fd_failover_proof_sz( USHORT_MAX ) );
+  uchar proof[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ ];
   fd_memset( proof, 0xA5, sizeof(proof) );
+  uchar shorter[ FD_FAILOVER_TRANSCRIPT_SZ ];
+  FD_TEST( fd_hex_decode( expected, "b0acc7ff8021d7d8bef6c7adf4ad6d77acb1260831d92a382ebd7b3f49e4857c", sizeof(expected) )==sizeof(expected) );
+  fd_failover_response_hash( transcript, proof, sizeof(proof)-1UL, (uchar const *)"xyz", 3U, shorter );
+  FD_TEST( fd_memeq( shorter, expected, sizeof(shorter) ) );
   FD_TEST( fd_hex_decode( expected, "5f22b1246e8107d2e9db9492eb66e401ad72f91610f517d64ac0b61552d62e62", sizeof(expected) )==sizeof(expected) );
-  fd_failover_response_hash( transcript, proof, (uchar const *)"xyz", 3U, transcript );
+  fd_failover_response_hash( transcript, proof, sizeof(proof), (uchar const *)"xyz", 3U, transcript );
   fd_failover_proof_msg( msg, 1, transcript );
   FD_TEST( fd_memeq( msg, "FD_FAILOVER_SRV1", 16UL ) && fd_memeq( msg+16, expected, sizeof(expected) ) );
 }

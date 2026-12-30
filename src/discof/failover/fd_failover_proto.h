@@ -108,7 +108,7 @@ FD_STATIC_ASSERT( sizeof(fd_failover_hello_t)==64UL, wire_layout );
 #define FD_FAILOVER_ADMISSION_MAX    (2048UL)
 #define FD_FAILOVER_CLIENT_HELLO_MAX (1792UL)
 #define FD_FAILOVER_TRANSCRIPT_SZ    FD_SHA256_HASH_SZ
-#define FD_FAILOVER_ADMISSION_SIG_SZ (64UL)
+#define FD_FAILOVER_ADMISSION_ED25519_SIG_SZ (64UL)
 
 struct __attribute__((packed)) fd_failover_admission_start {
   ulong               magic;
@@ -127,14 +127,22 @@ struct __attribute__((packed)) fd_failover_admission_challenge {
 typedef struct fd_failover_admission_challenge fd_failover_admission_challenge_t;
 FD_STATIC_ASSERT( sizeof(fd_failover_admission_challenge_t)==104UL, admission_challenge_layout );
 
+/* Ed25519 admission response header only.  The general wire header is
+   server_flight_sz followed by fd_failover_proof_sz(auth) proof bytes. */
 struct __attribute__((packed)) fd_failover_admission_response {
   ushort server_flight_sz;
-  uchar  proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
+  uchar  proof[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ ];
 };
 typedef struct fd_failover_admission_response fd_failover_admission_response_t;
 FD_STATIC_ASSERT( sizeof(fd_failover_admission_response_t)==66UL, admission_response_layout );
 
-#define FD_FAILOVER_SERVER_FLIGHT_MAX (FD_FAILOVER_ADMISSION_MAX-sizeof(fd_failover_admission_response_t))
+static inline ulong
+fd_failover_proof_sz( ushort auth ) {
+  switch( auth ) {
+  case FD_FAILOVER_AUTH_ED25519: return FD_FAILOVER_ADMISSION_ED25519_SIG_SZ;
+  default: return 0UL;
+  }
+}
 
 struct __attribute__((packed)) fd_failover_demoted {
   ulong  handoff_id;     /* the handoff id from the HANDOFF_REQUEST */
@@ -215,7 +223,8 @@ fd_failover_admission_hash( fd_failover_admission_start_t const *     start,
 
 void
 fd_failover_response_hash( uchar const   transcript[ FD_FAILOVER_TRANSCRIPT_SZ ],
-                           uchar const   client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ],
+                           uchar const * client_proof,
+                           ulong         client_proof_sz,
                            uchar const * server_flight,
                            ushort        server_flight_sz,
                            uchar         out[ FD_FAILOVER_TRANSCRIPT_SZ ] );
