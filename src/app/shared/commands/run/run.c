@@ -779,9 +779,10 @@ clone_firedancer( config_t const * config,
 static void
 workspace_path( config_t const *       config,
                 fd_topo_wksp_t const * wksp,
+                ulong                  page_sz,
                 char                   out[ PATH_MAX ] ) {
   char const * mount_path;
-  switch( wksp->page_sz ) {
+  switch( page_sz ) {
     case FD_SHMEM_HUGE_PAGE_SZ:
       mount_path = config->hugetlbfs.huge_page_mount_path;
       break;
@@ -792,10 +793,13 @@ workspace_path( config_t const *       config,
       mount_path = config->hugetlbfs.normal_page_mount_path;
       break;
     default:
-      FD_LOG_ERR(( "invalid page size %lu", wksp->page_sz ));
+      FD_LOG_ERR(( "invalid page size %lu", page_sz ));
   }
 
-  FD_TEST( fd_cstr_printf_check( out, PATH_MAX, NULL, "%s/%s_%s.wksp", mount_path, config->name, wksp->name ) );
+  char name[ FD_SHMEM_NAME_MAX ];
+  FD_TEST( fd_cstr_printf_check( name, sizeof(name), NULL, "%s_%s.wksp", config->name, wksp->name ) );
+  FD_TEST( fd_shmem_name_len( name ) );
+  FD_TEST( fd_cstr_printf_check( out, PATH_MAX, NULL, "%s/%s", mount_path, name ) );
 }
 
 static void
@@ -835,7 +839,7 @@ warn_unknown_files( config_t const * config,
       fd_topo_wksp_t const * wksp = &config->topo.workspaces[ i ];
 
       char expected_path[ PATH_MAX ];
-      workspace_path( config, wksp, expected_path );
+      workspace_path( config, wksp, wksp->page_sz, expected_path );
 
       if( !strcmp( entry_path, expected_path ) ) {
         known_file = 1;
@@ -875,11 +879,26 @@ initialize_workspaces( config_t * config ) {
   if( FD_LIKELY( uid!=config->uid && -1==seteuid( config->uid ) ) )
     FD_LOG_ERR(( "seteuid() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 
+  /* Remove any stale same-name workspaces left in the opposite mount
+     from a prior run with different page-size selection (e.g. .gigantic
+     -> .huge on upgrade), since fd_shmem_join probes .gigantic before
+     .huge and would otherwise attach the stale file.  Run before
+     creating workspaces so freed pages are available immediately. */
+  for( ulong i=0UL; i<config->topo.wksp_cnt; i++ ) {
+    fd_topo_wksp_t const * wksp = &config->topo.workspaces[ i ];
+    ulong alt_page_sz = wksp->page_sz==FD_SHMEM_HUGE_PAGE_SZ ? FD_SHMEM_GIGANTIC_PAGE_SZ : FD_SHMEM_HUGE_PAGE_SZ;
+    char alt_path[ PATH_MAX ];
+    workspace_path( config, wksp, alt_page_sz, alt_path );
+    if( FD_UNLIKELY( -1==unlink( alt_path ) && errno!=ENOENT ) ) {
+      FD_LOG_ERR(( "unlink() failed when removing stale workspace `%s` (%i-%s)", alt_path, errno, fd_io_strerror( errno ) ));
+    }
+  }
+
   for( ulong i=0UL; i<config->topo.wksp_cnt; i++ ) {
     fd_topo_wksp_t * wksp = &config->topo.workspaces[ i ];
 
     char path[ PATH_MAX ];
-    workspace_path( config, wksp, path );
+    workspace_path( config, wksp, wksp->page_sz, path );
 
     struct stat st;
     int result = stat( path, &st );
@@ -914,7 +933,7 @@ initialize_workspaces( config_t * config ) {
       warn_unknown_files( config, wksp->page_sz!=FD_SHMEM_HUGE_PAGE_SZ );
 
       char path[ PATH_MAX ];
-      workspace_path( config, wksp, path );
+      workspace_path( config, wksp, wksp->page_sz, path );
       FD_LOG_ERR(( "ENOMEM-Out of memory when trying to create workspace `%s` at `%s` "
                    "with %lu %s pages. Firedancer reserves enough memory for all of its workspaces "
                    "during the `hugetlbfs` configure step, so it is likely you have unknown files "
