@@ -44,10 +44,10 @@ fd_solfuzz_pb_cost_run( fd_solfuzz_runner_t * runner,
   txn_out->details.loaded_accounts_data_size = txn_out->details.compute_budget.loaded_accounts_data_size_limit;
 
   int err;
-  if( TXN( txn_p )->transaction_version==FD_TXN_V1 ) {
-    err = fd_executor_sanitize_txn_config( &txn_in, txn_out );
-  } else {
+  if( fd_txn_is_legacy_or_v0( TXN( txn_p ) ) ) {
     err = fd_executor_compute_budget_program_execute_instructions( runner->bank, &txn_in, txn_out );
+  } else {
+    err = fd_executor_sanitize_txn_config( &txn_in, txn_out );
   }
   if( FD_LIKELY( !err ) ) err = fd_sanitize_compute_unit_limits( txn_out );
   if( FD_UNLIKELY( err && input->mode==FD_EXEC_TEST_TXN_COST_MODE_ACTUAL ) ) return 0UL;

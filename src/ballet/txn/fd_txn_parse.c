@@ -106,7 +106,8 @@ fd_txn_parse_core( uchar const             * payload,
     /* Check that the version byte is correct
        https://github.com/anza-xyz/agave-sdk/blob/agave-transaction-view%40v10.1.0/transaction-view/src/message_frame.rs#L114-L119 */
     CHECK_LEFT( 1UL                             );   uchar version_byte   = payload[ i ];     i++;
-    CHECK( (version_byte&0x7FU)==FD_TXN_V1 );
+    uchar version = (uchar)(version_byte&0x7FU);
+    CHECK( (version==FD_TXN_V1) | (version==FD_TXN_V2) );
 
     /* Must have at least 1 signer (the fee payer) and no more than FD_TXN_SIG_MAX */
     CHECK_LEFT( 1UL                             );   uchar signature_cnt  = payload[ i ];     i++;
@@ -188,9 +189,20 @@ fd_txn_parse_core( uchar const             * payload,
       parsed->instr[ j ].data_off            = (ushort)data_off;
     }
 
-    CHECK_LEFT( FD_TXN_SIGNATURE_SZ*signature_cnt ); ulong signature_off  =          i  ;     i+=FD_TXN_SIGNATURE_SZ*signature_cnt;
+    ulong signature_off = i;
+    if( version==FD_TXN_V1 ) {
+      CHECK_LEFT( FD_TXN_SIGNATURE_SZ*signature_cnt );                                        i+=FD_TXN_SIGNATURE_SZ*signature_cnt;
+    } else {
+      /* Typed signatures: scheme || bump || public key || signature */
+      for( ulong j=0UL; j<signature_cnt; j++ ) {
+        CHECK_LEFT( 1UL                         );   uchar scheme = payload[ i ];
+        CHECK( (scheme==FD_TXN_SIG_SCHEME_ED25519) | (scheme==FD_TXN_SIG_SCHEME_MLDSA44) );
+        ulong typed_sig_sz = fd_ulong_if( scheme==FD_TXN_SIG_SCHEME_ED25519, FD_TXN_TYPED_SIG_SZ_ED25519, FD_TXN_TYPED_SIG_SZ_MLDSA44 );
+        CHECK_LEFT( typed_sig_sz                );                                            i+=typed_sig_sz;
+      }
+    }
 
-    parsed->transaction_version          = FD_TXN_V1;
+    parsed->transaction_version          = version;
     parsed->signature_cnt                = signature_cnt;
     /* In V1, the message is at the front of the packet and the
        signatures are at the end. So message_off = 0. */

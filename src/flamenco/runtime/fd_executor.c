@@ -20,6 +20,7 @@
 
 #include "../../disco/pack/fd_pack_tip_prog_blacklist.h"
 #include "../../ballet/txn/fd_txn_config.h"
+#include "../../ballet/txn/fd_txn_v2.h"
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/rent_calculator.rs#L20-L30 */
 struct fd_rent_state {
@@ -376,7 +377,7 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
 static inline ulong
 get_transaction_account_lock_limit( fd_bank_t *      bank,
                                     fd_txn_t const * txn ) {
-  if( txn->transaction_version!=FD_TXN_V1 ) return MAX_TX_ACCOUNT_LOCKS_V0;
+  if( fd_txn_is_legacy_or_v0( txn ) ) return MAX_TX_ACCOUNT_LOCKS_V0;
   return fd_runtime_account_lock_limit( bank );
 }
 
@@ -443,17 +444,22 @@ fd_executor_verify_transaction( fd_bank_t const *   bank,
     return FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION;
   }
 
-  if( FD_UNLIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 &&
+  if( FD_UNLIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V2 &&
+                   !FD_FEATURE_ACTIVE_BANK( bank, enable_tx_v2 ) ) ) {
+    return FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION;
+  }
+
+  if( FD_UNLIKELY( !fd_txn_is_legacy_or_v0( TXN( txn_in->txn ) ) &&
                    txn_in->txn->payload_sz>fd_runtime_txn_sz_limit( bank ) ) ) {
     return FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE;
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/runtime_transaction/transaction_view.rs#L108-L111 */
-  if( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 ) {
+  if( fd_txn_is_legacy_or_v0( TXN( txn_in->txn ) ) ) {
+    err = fd_executor_compute_budget_program_execute_instructions( bank, txn_in, txn_out );
+  } else {
     fd_compute_budget_count_instrs( bank, txn_in, &txn_out->details.compute_budget ); /* telemetry only, v1 sets the CU limit */
     err = fd_executor_sanitize_txn_config( txn_in, txn_out );
-  } else {
-    err = fd_executor_compute_budget_program_execute_instructions( bank, txn_in, txn_out );
   }
   if( FD_UNLIKELY( err ) ) return err;
 
@@ -1534,15 +1540,23 @@ fd_executor_txn_verify( fd_ed25519_verifier_t *  verifier,
     uchar const *      msg   = txn_p->payload + txn->message_off;
     ulong              msg_sz = fd_txn_msg_sz( txn, txn_p->payload_sz );
     FD_TEST( sig_cnt+txn->signature_cnt<=FD_ED25519_VERIFIER_SIG_MAX );
+    uchar const * cur = txn_p->payload + txn->signature_off;
     for( ulong j=0UL; j<txn->signature_cnt; j++ ) {
+      fd_txn_sig_t  sig[1];
+      uchar const * addr = txn_p->payload + txn->acct_addr_off + 32UL*j;
+      cur = fd_txn_sig_next( txn, cur, sig );
+      if( FD_UNLIKELY( sig->scheme!=FD_TXN_SIG_SCHEME_ED25519 ) ) {
+        if( FD_UNLIKELY( !fd_txn_v2_sig_verify( sig, addr, msg, msg_sz ) ) ) return FD_RUNTIME_TXN_ERR_SIGNATURE_FAILURE;
+        continue;
+      }
       msgs       [ sig_cnt ] = msg;
       msg_szs    [ sig_cnt ] = msg_sz;
-      sigs       [ sig_cnt ] = txn_p->payload + txn->signature_off + 64UL*j;
-      public_keys[ sig_cnt ] = txn_p->payload + txn->acct_addr_off + 32UL*j;
+      sigs       [ sig_cnt ] = sig->sig;
+      public_keys[ sig_cnt ] = addr;
       sig_cnt++;
     }
   }
-  FD_TEST( sig_cnt );
+  if( FD_UNLIKELY( !sig_cnt ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
 
   fd_ed25519_verifier_verify_sigs( verifier, msgs, msg_szs, sigs, public_keys, results, sig_cnt );
   for( ulong k=0UL; k<sig_cnt; k++ ) {

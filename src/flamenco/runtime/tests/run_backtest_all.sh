@@ -28,3 +28,4 @@ src/flamenco/runtime/tests/run_ledger_backtest.sh -l reject-unregistered-static-
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l increase-tx-v1-account-lock-limit-128-0373c8d0 -m 2000000 -e 3145
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l invoke-signed-v2-f38fae58 -m 2000000 -e 677
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l tx-v1-8k-size-limit-enabled-6f54b247 -m 2000000 -e 2117
+src/flamenco/runtime/tests/run_ledger_backtest.sh -l enable-tx-v2-6f54b247 -m 2000000 -e 3165

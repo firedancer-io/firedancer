@@ -1048,6 +1048,131 @@ test_bundles( void ) {
 # undef OK
 }
 
+/* Builds a V2 transaction with no instructions.  Signer i is the
+   Ed25519 test key i where schemes[i] is Ed25519 and the ML-DSA public
+   key {0x10+i}*1312 at its largest off curve bump otherwise.  tag makes
+   the message unique. */
+static ulong
+txn_build_v2( uchar *       buf,
+              uchar const * schemes,
+              ulong         signer_cnt,
+              uchar         tag ) {
+  static uchar mldsa_public_key[ FD_MLDSA44_PUBKEY_SZ ];
+  uchar bump[ FD_TXN_SIG_MAX ] = {0};
+  uchar * p = buf;
+  *p++ = (uchar)0x82;
+  *p++ = (uchar)signer_cnt;
+  *p++ = (uchar)0;
+  *p++ = (uchar)1;
+  FD_STORE( uint, p, 0U );  p += 4UL;
+  memset( p, tag, 32UL );   p += 32UL;
+  *p++ = (uchar)0;
+  *p++ = (uchar)(signer_cnt+1UL);
+  for( ulong i=0UL; i<signer_cnt; i++ ) {
+    if( schemes[ i ]==FD_TXN_SIG_SCHEME_ED25519 ) {
+      memcpy( p, test_public_key[ i ], 32UL );
+    } else {
+      memset( mldsa_public_key, (int)(0x10UL+i), FD_MLDSA44_PUBKEY_SZ );
+      bump[ i ] = 255;
+      while( !fd_txn_v2_signer_addr( FD_TXN_SIG_SCHEME_MLDSA44, bump[ i ], mldsa_public_key, FD_MLDSA44_PUBKEY_SZ, p ) ) bump[ i ]--;
+    }
+    p += 32UL;
+  }
+  memset( p, 0, 32UL );     p += 32UL;
+  ulong msg_sz = (ulong)(p-buf);
+  for( ulong i=0UL; i<signer_cnt; i++ ) {
+    *p++ = schemes[ i ];
+    if( schemes[ i ]==FD_TXN_SIG_SCHEME_ED25519 ) {
+      fd_ed25519_sign( p, buf, msg_sz, test_public_key[ i ], test_private_key[ i ], test_sha );
+      p += 64UL;
+    } else {
+      *p++ = bump[ i ];
+      memset( p, (int)(0x10UL+i), FD_MLDSA44_PUBKEY_SZ ); p += FD_MLDSA44_PUBKEY_SZ;
+      memset( p, (int)((0x60UL+i)^tag), FD_MLDSA44_SIG_SZ ); p += FD_MLDSA44_SIG_SZ;
+    }
+  }
+  return (ulong)(p-buf);
+}
+
+static void
+check_frag_v2( test_env_t const * env,
+               ulong              seq,
+               uchar const *      payload,
+               ulong              payload_sz ) {
+  fd_frag_meta_t const * meta = env->out_mcache + fd_mcache_line_idx( seq, OUT_DEPTH );
+  FD_TEST( meta->seq==seq );
+  fd_txn_m_t const * m = fd_chunk_to_laddr_const( env->ctx->out_mem, meta->chunk );
+  FD_TEST( m->payload_sz==payload_sz );
+  FD_TEST( !memcmp( fd_txn_m_payload_const( m ), payload, payload_sz ) );
+  FD_TEST( m->txn_t_sz );
+  FD_TEST( fd_txn_m_txn_t_const( m )->transaction_version==FD_TXN_V2 );
+}
+
+/* V2 transactions: Ed25519 typed signatures are batched like any
+   other, the rest are verified on arrival */
+static void
+test_v2( void ) {
+  test_env_t env[1]; test_env_init( env );
+  uchar const E = FD_TXN_SIG_SCHEME_ED25519;
+  uchar const M = FD_TXN_SIG_SCHEME_MLDSA44;
+  static uchar a[ FD_TPU_MTU ], b[ FD_TPU_MTU ], c[ FD_TPU_MTU ], d[ FD_TPU_MTU ], e[ FD_TPU_MTU ], f[ FD_TPU_MTU ];
+  int charge_busy = 0;
+
+  /* ML-DSA only: nothing to batch, published at once */
+  uchar s_mm[2] = { M, M };
+  ulong a_sz = txn_build_v2( a, s_mm, 2UL, 1 );
+  feed( env, IN_IDX_QUIC, a, a_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && !env->ctx->batch.txn_cnt && !PENDING( env ) );
+  check_frag_v2( env, 0UL, a, a_sz );
+
+  /* and deduplicated by its first signature */
+  feed( env, IN_IDX_QUIC, a, a_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && result_cnt( env, RES_DUP )==1UL );
+
+  /* Ed25519 only: two lanes wait for the flush */
+  uchar s_ee[2] = { E, E };
+  ulong b_sz = txn_build_v2( b, s_ee, 2UL, 2 );
+  feed( env, IN_IDX_QUIC, b, b_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==2UL );
+
+  /* Mixed: one lane, queued behind */
+  uchar s_me[2] = { M, E };
+  ulong c_sz = txn_build_v2( c, s_me, 2UL, 3 );
+  feed( env, IN_IDX_QUIC, c, c_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==3UL && env->ctx->batch.txn_cnt==2UL );
+
+  /* ML-DSA only behind pending transactions keeps arrival order */
+  ulong d_sz = txn_build_v2( d, s_mm, 2UL, 4 );
+  feed( env, IN_IDX_QUIC, d, d_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==3UL && env->ctx->batch.txn_cnt==3UL );
+
+  /* A bad Ed25519 typed signature fails in the batch */
+  uchar s_em[2] = { E, M };
+  ulong e_sz = txn_build_v2( e, s_em, 2UL, 5 );
+  e[ e_sz-3734UL-64UL ] ^= (uchar)1;
+  feed( env, IN_IDX_QUIC, e, e_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==4UL && env->ctx->batch.txn_cnt==4UL );
+
+  /* A typed signer whose address does not derive from its key is
+     dropped on arrival */
+  ulong f_sz = txn_build_v2( f, s_em, 2UL, 6 );
+  f[ f_sz-3734UL+2UL ] ^= (uchar)1;
+  feed( env, IN_IDX_QUIC, f, f_sz, 0UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==4UL && env->ctx->batch.txn_cnt==4UL );
+  FD_TEST( result_cnt( env, RES_SIGFAIL )==1UL );
+
+  after_credit( env->ctx, env->stem, NULL, &charge_busy );
+  FD_TEST( pub_cnt( env )==4UL && !env->ctx->batch.txn_cnt && charge_busy );
+  check_frag_v2( env, 1UL, b, b_sz );
+  check_frag_v2( env, 2UL, c, c_sz );
+  check_frag_v2( env, 3UL, d, d_sz );
+  FD_TEST( result_cnt( env, RES_SUCCESS )==4UL && result_cnt( env, RES_SIGFAIL )==2UL && result_cnt( env, RES_DUP )==1UL );
+
+  /* Truncated typed signature */
+  feed( env, IN_IDX_QUIC, c, c_sz-1UL, 0UL );
+  FD_TEST( pub_cnt( env )==4UL && result_cnt( env, RES_PARSEFAIL )==1UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1073,6 +1198,7 @@ main( int     argc,
   test_stalled_consumer();
   test_batch_positions();
   test_burst();
+  test_v2();
   test_wire_vectors_batched();
   test_bundles();
   test_free_all();
