@@ -13,6 +13,7 @@
 #include "../accdb/fd_accdb.h"
 #include "../../util/fd_hash32.h"
 #include "../alpenglow/fd_alpenglow.h"
+#include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/pack/fd_microblock.h"
 
 /* The general structure for executing transactions in Firedancer can
@@ -84,6 +85,11 @@
 FD_STATIC_ASSERT( FD_BUNDLE_OVERLAY_MAP_CNT>FD_BUNDLE_OVERLAY_ACCT_MAX &&
                   !(FD_BUNDLE_OVERLAY_MAP_CNT & (FD_BUNDLE_OVERLAY_MAP_CNT-1UL)),
                   bundle_overlay_map_pow2 );
+FD_STATIC_ASSERT( FD_BUNDLE_OVERLAY_BUF_SZ>=FD_PACK_MAX_TXN_PER_BUNDLE *
+                  ( FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT +
+                    FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN +
+                    MAX_TX_ACCOUNT_LOCKS * 64UL ),
+                  bundle_overlay_buf_sz );
 
 struct fd_bundle_overlay_entry {
   fd_pubkey_t          pubkey;
@@ -146,19 +152,25 @@ struct fd_runtime {
   /* Leader-only bundle execution overlay (populated only while a bundle
      is active; buf is NULL on non-bundle tiles such as execrp). */
   struct {
-    int                       captured_final;
-    int                       flushed;
-    ulong                     cnt;
-    ulong                     committable_cnt;
-    ulong                     commit_cnt;
-    uchar *                   buf;
-    ulong                     buf_sz;
-    ulong                     buf_used;
-    fd_bank_t *               bank;
-    fd_txn_out_t *            last_txn_out;
-    ulong                     map_seed;
-    ushort                    map[ FD_BUNDLE_OVERLAY_MAP_CNT ];
-    fd_bundle_overlay_entry_t entries[ FD_BUNDLE_OVERLAY_ACCT_MAX ];
+    int                                  captured_final;
+    int                                  flushed;
+    ulong                                prepared_cnt;
+    ulong                                executed_cnt;
+    ulong                                cnt;
+    ulong                                committable_cnt;
+    ulong                                commit_cnt;
+    uchar *                              buf;
+    ulong                                buf_sz;
+    ulong                                buf_used;
+    fd_bank_t *                          bank;
+    fd_txn_out_t *                       last_txn_out;
+    ulong                                map_seed;
+    ushort                               map[ FD_BUNDLE_OVERLAY_MAP_CNT ];
+    fd_bundle_overlay_entry_t            entries[ FD_BUNDLE_OVERLAY_ACCT_MAX ];
+    ulong                                diff_rec_cnt;
+    fd_txn_out_t const *                 diff_txn_out[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+    ulong                                diff_cnt    [ FD_PACK_MAX_TXN_PER_BUNDLE ];
+    fd_event_runtime_txn_account_diffs_t diffs       [ FD_PACK_MAX_TXN_PER_BUNDLE ][ MAX_TX_ACCOUNT_LOCKS ];
   } bundle;
 
   struct {
@@ -321,11 +333,10 @@ struct fd_txn_out {
        acquired for the transaction and 0 if they have not.  If the flag
        has been set, memory resources must be released. */
     int         is_setup;
-    /* is_bundle is set to 1 if this txn is part of a bundle.  For bundle
-       txns the accounts are acquired once for the whole bundle (see
-       fd_runtime_prepare_bundle_accounts) and released once via
-       fd_runtime_fini_bundle, so commit/cancel must NOT release
-       per-txn. */
+    /* is_bundle is set to 1 if this txn is part of a bundle.  Bundle
+       members acquire/release per-txn against accdb via the leader
+       overlay, which flushes on all-success commit or discards on
+       abort (fd_runtime_fini_bundle). */
     int         is_bundle;
     ulong       cnt;
     fd_pubkey_t keys[ MAX_TX_ACCOUNT_LOCKS ];

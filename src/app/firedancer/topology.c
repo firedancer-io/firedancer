@@ -1960,9 +1960,13 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->execle.txncache_obj_id    = fd_pod_query_ulong( config->topo.props, "txncache",  ULONG_MAX ); FD_TEST( tile->execle.txncache_obj_id !=ULONG_MAX );
     tile->execle.progcache_obj_id   = fd_pod_query_ulong( config->topo.props, "progcache", ULONG_MAX ); FD_TEST( tile->execle.progcache_obj_id!=ULONG_MAX );
     tile->execle.accdb_obj_id       = fd_pod_query_ulong( config->topo.props, "accdb",     ULONG_MAX ); FD_TEST( tile->execle.accdb_obj_id    !=ULONG_MAX );
-    tile->execle.max_live_slots     = config->firedancer.runtime.max_live_slots;
+    tile->execle.max_live_slots       = config->firedancer.runtime.max_live_slots;
     tile->execle.report_runtime_diffs = config->development.event.report_runtime_diffs;
-    tile->execle.bundle_enabled     = config->tiles.bundle.enabled;
+    /* Under BALANCED, pack only schedules bundles on execle:0 (see
+       fd_pack_tile.c); PERF and AUCTION can dispatch bundles to any
+       execle tile. */
+    tile->execle.bundle_enabled       = config->tiles.bundle.enabled &&
+        ( strcmp( config->tiles.pack.schedule_strategy, "balanced" ) || tile->kind_id==0UL );
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "motor" ) ) ) {
     fd_cstr_ncpy( tile->motor.identity_key_path, identity_key_path, sizeof(tile->motor.identity_key_path) );

@@ -1286,6 +1286,12 @@ fd_runtime_bundle_capture_and_release( fd_runtime_t * runtime ) {
       ent->vote_update   |= last->accounts.vote_update[ i ];
       ent->owner_txn_out  = last;
     }
+    if( FD_UNLIKELY( runtime->bundle.bank && fd_bank_report_runtime_diffs( runtime->bundle.bank ) ) ) {
+      ulong slot = runtime->bundle.diff_rec_cnt++;
+      FD_TEST( slot<FD_PACK_MAX_TXN_PER_BUNDLE );
+      runtime->bundle.diff_txn_out[ slot ] = last;
+      runtime->bundle.diff_cnt    [ slot ] = fd_event_runtime_txn_capture_diffs( last, runtime->bundle.diffs[ slot ] );
+    }
   }
   if( FD_LIKELY( last ) ) {
     for( ushort i=0; i<last->accounts.cnt; i++ )            last->accounts.account[ i ]    = NULL;
@@ -1317,19 +1323,24 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
   txn_out->details.commit_start_ticks = fd_tickcount();
 
   if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+    /* Bundles are all-or-nothing: every prepared member must have
+       executed and succeeded before any member may be committed. */
+    FD_TEST( !txn_out->err.txn_err );
+    FD_TEST( runtime->bundle.prepared_cnt );
+    FD_TEST( runtime->bundle.executed_cnt   ==runtime->bundle.prepared_cnt );
+    FD_TEST( runtime->bundle.committable_cnt==runtime->bundle.prepared_cnt );
+
     if( FD_UNLIKELY( !runtime->bundle.captured_final ) ) {
       fd_runtime_bundle_capture_and_release( runtime );
       runtime->bundle.captured_final = 1;
     }
     runtime->bundle.bank = bank;
-    if( FD_LIKELY( !txn_out->err.txn_err ) ) {
-      for( ulong i=0UL; i<runtime->bundle.cnt; i++ ) {
-        if( runtime->bundle.entries[ i ].owner_txn_out==txn_out ) {
-          runtime->bundle.entries[ i ].owner_txn_in = txn_in;
-        }
+    for( ulong i=0UL; i<runtime->bundle.cnt; i++ ) {
+      if( runtime->bundle.entries[ i ].owner_txn_out==txn_out ) {
+        runtime->bundle.entries[ i ].owner_txn_in = txn_in;
       }
-      if( FD_UNLIKELY( txn_out->details.tips ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, txn_out->details.tips );
     }
+    if( FD_UNLIKELY( txn_out->details.tips ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, txn_out->details.tips );
   } else if( FD_UNLIKELY( !txn_out->err.txn_err ) ) {
     fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
     for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
@@ -1442,11 +1453,26 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
     }
   }
 
-  if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_txn_emit( txn_in, txn_out, bank );
+  if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) {
+    if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+      fd_event_runtime_txn_account_diffs_t const * diffs = NULL;
+      ulong                                        dcnt  = 0UL;
+      for( ulong d=0UL; d<runtime->bundle.diff_rec_cnt; d++ ) {
+        if( runtime->bundle.diff_txn_out[ d ]==txn_out ) {
+          diffs = runtime->bundle.diffs[ d ];
+          dcnt  = runtime->bundle.diff_cnt[ d ];
+          break;
+        }
+      }
+      fd_event_runtime_txn_emit_with_diffs( txn_in, txn_out, bank, diffs, dcnt );
+    } else {
+      fd_event_runtime_txn_emit( txn_in, txn_out, bank );
+    }
+  }
 
   if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
     runtime->bundle.commit_cnt++;
-    if( FD_UNLIKELY( runtime->bundle.commit_cnt>=runtime->bundle.committable_cnt ) ) {
+    if( FD_UNLIKELY( runtime->bundle.commit_cnt==runtime->bundle.prepared_cnt ) ) {
       fd_runtime_bundle_flush_overlay( runtime, bank );
     }
   } else {
@@ -1478,13 +1504,8 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
 
 void
 fd_runtime_fini_bundle( fd_runtime_t * runtime ) {
-  if( FD_UNLIKELY( runtime->bundle.commit_cnt && !runtime->bundle.flushed && runtime->bundle.bank ) ) {
-    if( !runtime->bundle.captured_final ) {
-      fd_runtime_bundle_capture_and_release( runtime );
-      runtime->bundle.captured_final = 1;
-    }
-    fd_runtime_bundle_flush_overlay( runtime, runtime->bundle.bank );
-  }
+  /* A bundle must either be committed in full or cancelled in full. */
+  FD_TEST( !runtime->bundle.commit_cnt || runtime->bundle.flushed );
   if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
     for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
     fd_accdb_release_ab( runtime->accdb,
@@ -1495,9 +1516,12 @@ fd_runtime_fini_bundle( fd_runtime_t * runtime ) {
   }
   runtime->bundle.captured_final  = 0;
   runtime->bundle.flushed         = 0;
+  runtime->bundle.prepared_cnt    = 0UL;
+  runtime->bundle.executed_cnt    = 0UL;
   runtime->bundle.cnt             = 0UL;
   runtime->bundle.committable_cnt = 0UL;
   runtime->bundle.commit_cnt      = 0UL;
+  runtime->bundle.diff_rec_cnt    = 0UL;
   runtime->bundle.buf_used        = 0UL;
   runtime->bundle.bank            = NULL;
   runtime->bundle.last_txn_out    = NULL;
@@ -1631,6 +1655,7 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
 
   if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
     runtime->bundle.last_txn_out = txn_out;
+    runtime->bundle.executed_cnt++;
     if( FD_LIKELY( txn_out->err.is_committable && !txn_out->err.txn_err ) ) {
       runtime->bundle.committable_cnt++;
     }
@@ -2223,9 +2248,12 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
 
   runtime->bundle.captured_final  = 0;
   runtime->bundle.flushed         = 0;
+  runtime->bundle.prepared_cnt    = txn_cnt;
+  runtime->bundle.executed_cnt    = 0UL;
   runtime->bundle.cnt             = 0UL;
   runtime->bundle.committable_cnt = 0UL;
   runtime->bundle.commit_cnt      = 0UL;
+  runtime->bundle.diff_rec_cnt    = 0UL;
   runtime->bundle.buf_used        = 0UL;
   runtime->bundle.bank            = bank;
   runtime->bundle.last_txn_out    = NULL;
@@ -2256,7 +2284,8 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     }
     if( FD_LIKELY( err==FD_RUNTIME_EXECUTE_SUCCESS ) ) err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
     if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
-      txn_out->err.txn_err = err;
+      txn_out->err.txn_err         = err;
+      runtime->bundle.prepared_cnt = 0UL;
       return err;
     }
   }
