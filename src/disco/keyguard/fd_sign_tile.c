@@ -12,6 +12,7 @@
 #include "../../ballet/base58/fd_base58.h"
 #include "../metrics/fd_metrics.h"
 #include "../../ballet/bls/fd_bls.h"
+#include "../../ballet/mldsa44/fd_mldsa44.h"
 
 #include "../../util/hist/fd_histf.h"
 
@@ -68,6 +69,8 @@ typedef struct {
 
   fd_keyguard_bls_key_t * bls_keys;
 
+  uchar *           mldsa44_private_key;   /* derived from the identity */
+
   uchar tip_payment_program     [32];
   uchar tip_distribution_program[32];
 
@@ -103,6 +106,18 @@ derive_fields( fd_sign_ctx_t * ctx ) {
   ctx->concat[ ctx->public_key_base58_sz ] = '-';
 
   fd_keyguard_bls_key_derive( &ctx->bls_keys[ 0 ], ctx->public_key, ctx->private_key, ctx->sha512 );
+
+  /* Like the BLS key, the ML-DSA-44 key is derived from the ed25519
+     signature of a fixed string. */
+
+  uchar ikm [ FD_ED25519_SIG_SZ    ];
+  uchar seed[ FD_MLDSA44_SEED_SZ   ];
+  uchar pub [ FD_MLDSA44_PUBKEY_SZ ];
+  fd_ed25519_sign( ikm, (uchar const *)"mldsa44-key-derive-alpenglow", 28UL, ctx->public_key, ctx->private_key, ctx->sha512 );
+  fd_sha256_hash( ikm, sizeof(ikm), seed );
+  fd_mldsa44_keygen( pub, ctx->mldsa44_private_key, seed );
+  fd_memzero_explicit( ikm,  sizeof(ikm)  );
+  fd_memzero_explicit( seed, sizeof(seed) );
 }
 
 /* A failover switch passes only a public key, we copy the junk key or
@@ -370,6 +385,12 @@ after_frag_sensitive( void *              _ctx,
     out_sz = FD_BLS_PUB_COMPRESSED_SZ;
     break;
   }
+  case FD_KEYGUARD_SIGN_TYPE_MLDSA44: {
+    uchar const rnd[ FD_MLDSA44_RND_SZ ] = {0}; /* deterministic variant */
+    fd_mldsa44_sign( dst, ctx->_data, sz, ctx->mldsa44_private_key, (uchar const *)"ALPENGLOW_PQF", 13UL, rnd );
+    out_sz = FD_MLDSA44_SIG_SZ;
+    break;
+  }
   default:
     FD_LOG_EMERG(( "invalid sign type: %d", sign_type ));
   }
@@ -435,6 +456,7 @@ load_keys( fd_sign_ctx_t *        ctx,
   ctx->public_key  = identity_key + 32UL;
 
   ctx->bls_keys                      = fd_keyload_alloc_protected_pages( 1UL, 2UL );
+  ctx->mldsa44_private_key           = fd_keyload_alloc_protected_pages( 1UL, 2UL );
   ctx->authorized_voter_private_keys = fd_keyload_alloc_protected_pages( 1UL, 2UL );
 
   FD_TEST( tile->sign.authorized_voter_paths_cnt<FD_KEYGUARD_BLS_KEY_MAX );
@@ -569,7 +591,7 @@ unprivileged_init_sensitive( fd_topo_t const *      topo,
       ctx->in[ i ].role = FD_KEYGUARD_ROLE_VOTOR;
       FD_TEST( !strcmp( out_link->name, "sign_votor" ) );
       FD_TEST( in_link->mtu==FD_KEYGUARD_SIGN_REQ_MTU );
-      FD_TEST( out_link->mtu==FD_BLS_SIG_SZ );
+      FD_TEST( out_link->mtu==FD_MLDSA44_SIG_SZ );
     } else if( !strcmp(in_link->name, "failov_sign" ) ) {
       ctx->in[ i ].role = FD_KEYGUARD_ROLE_FAILOV;
       FD_TEST( !strcmp( out_link->name, "sign_failov" ) );

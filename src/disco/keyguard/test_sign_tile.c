@@ -11,12 +11,13 @@
 static uchar request_mcache_mem [ FD_MCACHE_FOOTPRINT( TEST_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
 static uchar response_mcache_mem[ FD_MCACHE_FOOTPRINT( TEST_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
 static uchar request_data [ FD_KEYGUARD_SIGN_REQ_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
-static uchar response_data[ FD_BLS_SIG_SZ            ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static uchar response_data[ FD_MLDSA44_SIG_SZ        ] __attribute__((aligned(FD_CHUNK_ALIGN)));
 
 static fd_sign_ctx_t         ctx;
 static fd_keyguard_client_t  client;
 static fd_keyguard_bls_key_t  keys[ FD_KEYGUARD_BLS_KEY_MAX ];
 static uchar                av_private_keys[ FD_KEYGUARD_AUTH_VOTERS_MAX ][ 32UL ];
+static uchar                mldsa44_key[ FD_MLDSA44_PRIVKEY_SZ ];
 static fd_stem_context_t     stem;
 static uchar                identity_key[ 64 ];
 static ulong                response_seq;
@@ -37,6 +38,7 @@ setup( void ) {
   ctx.public_key  = identity_key+32UL;
   ctx.bls_keys    = keys;
   ctx.authorized_voter_private_keys = av_private_keys;
+  ctx.mldsa44_private_key = mldsa44_key;
   derive_fields( &ctx );
   FD_TEST( fd_histf_join( fd_metrics_histf_new_ns( ctx.sign_duration, FD_MHIST_EDGES_NS( SIGN, SIGN_DURATION_NANOS ) ) ) );
 
@@ -48,7 +50,7 @@ setup( void ) {
   client.request_mem    = (fd_wksp_t *)request_data;
   client.response_mem   = (fd_wksp_t *)response_data;
   client.request_mtu    = FD_KEYGUARD_SIGN_REQ_MTU;
-  client.response_mtu   = FD_BLS_SIG_SZ;
+  client.response_mtu   = FD_MLDSA44_SIG_SZ;
   ctx.in[0].role        = FD_KEYGUARD_ROLE_VOTOR;
   ctx.in[0].mem         = client.request_mem;
   ctx.in[0].mtu         = client.request_mtu;
@@ -293,6 +295,22 @@ test_bls_request_rejected( void ) {
   FD_TEST( bls_request_exit_status( FD_KEYGUARD_SIGN_TYPE_BLS,           11UL )==0 );
   FD_TEST( bls_request_exit_status( FD_KEYGUARD_SIGN_TYPE_BLS,           10UL )==1 );
   FD_TEST( bls_request_exit_status( FD_KEYGUARD_SIGN_TYPE_BLS|(1UL<<32), 11UL )==1 ); /* authorized voter 0, none loaded */
+}
+
+static void
+test_mldsa44_request_signing( void ) {
+  setup();
+  uchar vote     [ 40                     ] = { 0 }; /* slot, block id */
+  uchar signature[ FD_MLDSA44_SIG_SZ+16UL ];
+  memset( signature, 0xA5, sizeof(signature) );
+  ulong     request_cnt = 1UL;
+  pthread_t signer;
+  FD_TEST( !pthread_create( &signer, NULL, sign_requests, &request_cnt ) );
+  fd_keyguard_client_sign( &client, signature, vote, sizeof(vote), FD_KEYGUARD_SIGN_TYPE_MLDSA44 );
+  FD_TEST( !pthread_join( signer, NULL ) );
+  FD_TEST( client.response[ fd_mcache_line_idx( 0UL, TEST_DEPTH ) ].sz==FD_MLDSA44_SIG_SZ );
+  FD_TEST( !memcmp( signature, response_data, FD_MLDSA44_SIG_SZ ) );
+  for( ulong i=FD_MLDSA44_SIG_SZ; i<sizeof(signature); i++ ) FD_TEST( signature[i]==0xA5 );
 }
 
 /* With failover, the sign tile switches by public key between the junk
@@ -570,6 +588,7 @@ main( int     argc,
   test_bls_pubkey_last_authority();
   test_bls_pubkey_request_rejected();
   test_bls_request_rejected();
+  test_mldsa44_request_signing();
   test_identity_switch_without_failover();
   test_failover_keys();
   test_failover_target_key();

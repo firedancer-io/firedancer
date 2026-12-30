@@ -277,6 +277,12 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
     return 0;
   }
 
+
+
+  if( FD_UNLIKELY( sign_type==FD_KEYGUARD_SIGN_TYPE_MLDSA44 ) ) {
+    return role==FD_KEYGUARD_ROLE_VOTOR && sz==40UL; /* post-quantum finalization vote: u64 slot, 32-byte block id */
+  }
+
   /* Identify payload type */
 
   ulong payload_mask = fd_keyguard_payload_match( data, sz, sign_type );
