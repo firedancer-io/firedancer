@@ -5,6 +5,7 @@
 
 #define FD_TILE_TEST 1
 #include "fd_mlx5_tile.c"
+#include "../test_net_tile_common.c"
 #include "../fd_net_tile.h"
 #include "../../../disco/topo/fd_topob.h"
 #include "../../../util/net/fd_net_headers.h"
@@ -231,51 +232,6 @@ test_rx_routes( void ) {
 #define IF_IDX_LO   1U
 #define IF_IDX_ETH0 7U
 #define IF_IDX_ETH1 8U
-
-/* Mock net.sock ops.  mock_sock records the most recent sendto call.
-   If short_write is set, sendto reports one byte fewer than requested
-   to simulate a failed send. */
-
-#define MOCK_SOCK_FD (3)
-
-static struct {
-  ulong              sendto_cnt;
-  void const *       buf;
-  ulong              len;
-  int                flags;
-  struct sockaddr_in addr;
-  int                short_write;
-} mock_sock;
-
-static int
-mock_socket( int domain,
-             int type,
-             int protocol ) {
-  (void)domain; (void)type; (void)protocol;
-  return MOCK_SOCK_FD;
-}
-
-static long
-mock_sendto( int                     sock,
-             void const *            buf,
-             ulong                   len,
-             int                     flags,
-             struct sockaddr const * addr,
-             socklen_t               addr_len ) {
-  FD_TEST( sock==MOCK_SOCK_FD );
-  FD_TEST( addr_len==sizeof(struct sockaddr_in) );
-  mock_sock.sendto_cnt++;
-  mock_sock.buf   = buf;
-  mock_sock.len   = len;
-  mock_sock.flags = flags;
-  memcpy( &mock_sock.addr, addr, sizeof(struct sockaddr_in) );
-  return mock_sock.short_write ? (long)len-1L : (long)len;
-}
-
-static fd_net_sock_ops_t const mock_sock_ops = {
-  .socket = mock_socket,
-  .sendto = mock_sendto
-};
 
 struct fd_mlx5_tile_mock {
   uint rq_nic_cons;
@@ -778,90 +734,91 @@ add_netdev( fd_netdev_tbl_join_t * tbl,
   tbl->hdr->dev_cnt = (ushort)(idx+1U);
 }
 
-/* send_fallback_pkt sends one UDP packet to dst_ip through before_frag,
-   during_frag and after_frag, using the TX input link position *tx_seq
-   / *tx_chunk (both advanced on return).  dst_ip must fail userland
-   routing.  If send_fail is non-zero, the mock sendto reports a short
-   write.  Asserts the behavior common to a successful and a failed
-   send: one sendto from the IPv4 header in the SQ buffer to dst_ip
-   with source address exp_src_ip, no WQE submitted to the SQ, and the
-   buffer left in the SQ slot.  Returns the size of the packet sent. */
+static fd_mlx5_tile_t      test_tile;
+static fd_mlx5_tile_mock_t test_mock;
 
-static ulong
-send_fallback_pkt( fd_mlx5_tile_t *            tile,
-                   fd_mlx5_tile_mock_t const * mock,
-                   fd_stem_context_t *         stem,
-                   ulong *                     tx_seq,
-                   ulong *                     tx_chunk,
-                   uint                        dst_ip,
-                   uint                        exp_src_ip,
-                   int                         send_fail ) {
-  struct __attribute__((packed)) {
-    fd_eth_hdr_t eth;
-    fd_ip4_hdr_t ip4;
-    fd_udp_hdr_t udp;
-    uchar        data[3];
-  } pkt = {
-    .eth = {
-      .net_type = fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ),
-    },
-    .ip4 = {
-      .verihl      = FD_IP4_VERIHL( 4, 5 ),
-      .protocol    = FD_IP4_HDR_PROTOCOL_UDP,
-      .net_tot_len = fd_ushort_bswap( 31 ),
-      .daddr       = dst_ip
-    },
-    .udp = {
-      .net_len   = fd_ushort_bswap( 11 ),
-      .net_dport = fd_ushort_bswap( SHRED_PORT )
-    },
-    .data = {0xAA, 0xBB, (uchar)send_fail}
-  };
-  ulong const pkt_sz = sizeof(pkt);
+static uchar const *
+test_net_rx( fd_stem_context_t * stem,
+             void const *        pkt,
+             ulong               sz ) {
+  fd_mlx5_rwq_t * rwq = &test_tile.mlx5_ifs[0].rwq;
+  uint const cons = rwq->rq_cons;
+  uint const prod = rwq->rq_prod;
+  uint const mask = rwq->depth-1U;
+  FD_TEST( prod==cons+1U );
+  ulong const chunk = rx_comp_one( &test_mock, &test_tile, FD_MLX5_CQE_OP_RX_OK, sz );
+  uchar * frame = fd_chunk_to_laddr( test_tile.net.pkt_buf_wksp_base, chunk );
+  fd_memcpy( frame, pkt, sz );
 
-  uint const sq_prod_before = tile->mlx5_ifs[ 0 ].tx_qp.sq_prod;
-  uint const wq_cnt_before  = test_sq_cnt( mock, tile );
-  uint const chunk_before   = fd_mlx5_tile_tx_chunk( tile, sq_prod_before );
+  ulong const seq = stem->seqs[0];
+  ulong const old = stem->mcaches[0][ fd_mcache_line_idx( seq, stem->depths[0] ) ].chunk;
+  int busy = 0;
+  int poll_in = 1;
+  after_credit( &test_tile, stem, &poll_in, &busy );
+  FD_TEST( busy && rwq->rq_cons==cons+1U && rwq->rq_prod==prod+1U );
+  FD_TEST( rwq->rx_cq.cons_idx==cons+1U );
+  ulong const recycled = stem->seqs[0]==seq ? chunk : old;
+  FD_TEST( rwq->rq_wqe_buf_chunk[ prod & mask ]==recycled );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, rwq->rq[ prod & mask ].bytes+8 ) )==recycled<<FD_CHUNK_LG_SZ );
+  return frame;
+}
 
-  memset( &mock_sock, 0, sizeof(mock_sock) );
-  mock_sock.short_write = send_fail;
+static uchar const *
+test_net_tx( fd_stem_context_t * stem,
+             ulong               sig,
+             ulong               in_chunk,
+             ulong               sz,
+             ulong *             posted_sz ) {
+  fd_mlx5_tx_qp_t * qp = &test_tile.mlx5_ifs[0].tx_qp;
+  uint const prod = qp->sq_prod;
+  *posted_sz = 0UL;
+  if( before_frag( &test_tile, 0UL, prod, sig ) ) {
+    FD_TEST( qp->sq_prod==prod );
+    return NULL;
+  }
+  ulong const chunk = fd_mlx5_tile_tx_chunk( &test_tile, prod );
+  during_frag( &test_tile, 0UL, prod, sig, in_chunk, sz, 0UL );
+  after_frag( &test_tile, 0UL, prod, sig, sz, 0UL, 0UL, stem );
+  FD_TEST( fd_mlx5_tile_tx_chunk( &test_tile, prod )==chunk );
+  FD_TEST( qp->sq_prod==qp->sq_posted );
+  if( qp->sq_prod!=prod ) {
+    FD_TEST( qp->sq_prod==prod+1U && qp->sq_cons==prod );
+    fd_mlx5_sq_wqe_t const * wqe = qp->sq+(prod & (qp->depth-1U));
+    FD_TEST( wqe->bytes[11]==FD_MLX5_SQ_REQUEST_CQE );
+    fd_mlx5_hw_wqe_data_seg_t const * data = (fd_mlx5_hw_wqe_data_seg_t const *)(wqe->bytes+32);
+    FD_TEST( fd_ulong_bswap( data->addr )==chunk<<FD_CHUNK_LG_SZ );
+    *posted_sz = fd_uint_bswap( data->byte_cnt );
+    tx_comp_batch( &test_mock, &test_tile, FD_MLX5_CQE_OP_TX_OK );
+    int busy = 0;
+    before_credit( &test_tile, stem, &busy );
+    FD_TEST( busy && qp->sq_cons==qp->sq_prod && qp->tx_cq.cons_idx==prod+1U );
+  }
+  return fd_chunk_to_laddr_const( test_tile.net.pkt_buf_wksp_base, chunk );
+}
 
-  ulong sig = fd_disco_netmux_sig( 0, SHRED_PORT, dst_ip, DST_PROTO_OUTGOING, pkt_sz );
-  FD_TEST( before_frag( tile, 0UL, *tx_seq, sig )==0 );
-  FD_TEST( tile->net.tx_route.routing_failure );
-  FD_TEST( tile->net.tx_route.src_ip==exp_src_ip );
-  uchar * frame = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, chunk_before );
+static void
+test_packets( void ) {
+  ulong const sz = fd_mlx5_queue_footprint( TEST_NET_DEPTH, TEST_NET_DEPTH );
+  void * mem = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( mem!=MAP_FAILED );
+  fd_memset( &test_tile, 0, sizeof(test_tile) );
+  fd_memset( &test_mock, 0, sizeof(test_mock) );
+  test_tile.if_cnt = 1UL;
+  test_tile.batch_size = 1U;
+  fd_mlx5_tile_if_t * iface = &test_tile.mlx5_ifs[0];
+  FD_TEST( fd_mlx5_hw_init_queues( iface, mem, TEST_NET_DEPTH, TEST_NET_DEPTH ) );
+  uint chunks[ TEST_NET_DEPTH ];
+  for( uint i=0U; i<TEST_NET_DEPTH; i++ ) chunks[i] = (uint)(TEST_NET_TX+i*TEST_NET_CHUNKS);
+  iface->tx_qp.sq_wqe_buf_chunk = chunks;
+  iface->tx_qp.sq_doorbell      = (volatile uchar *)&test_mock.sq_doorbell;
+  iface->rwq.rq_pending_chunk[0] = TEST_NET_RX;
+  FD_TEST( !fd_mlx5_hw_rq_enqueue( iface, 1U ) );
 
-  fd_memcpy( fd_chunk_to_laddr( tile->net.in_dcache_ctx[ 0 ].wksp_base, *tx_chunk ), &pkt, pkt_sz );
-  during_frag( tile, 0UL, *tx_seq, sig, *tx_chunk, pkt_sz, 0UL );
-  after_frag ( tile, 0UL, *tx_seq, sig, pkt_sz, 0UL, 0UL, stem );
-
-  /* Sent once, from the IPv4 header in the SQ buffer */
-  FD_TEST( mock_sock.sendto_cnt==1UL );
-  FD_TEST( mock_sock.buf==frame+sizeof(fd_eth_hdr_t) );
-  FD_TEST( mock_sock.len==pkt_sz-sizeof(fd_eth_hdr_t) );
-  FD_TEST( mock_sock.flags==MSG_DONTWAIT );
-  FD_TEST( mock_sock.addr.sin_family==AF_INET );
-  FD_TEST( mock_sock.addr.sin_addr.s_addr==dst_ip );
-
-  /* fd_net_tx_pkt_prep filled the source address and checksum */
-  fd_ip4_hdr_t const * sent_ip4 = (fd_ip4_hdr_t const *)mock_sock.buf;
-  FD_TEST( sent_ip4->saddr==exp_src_ip );
-  FD_TEST( fd_ip4_hdr_check( sent_ip4 )==0 );
-
-  /* Nothing was submitted to the SQ */
-  FD_TEST( tile->mlx5_ifs[ 0 ].tx_qp.sq_prod==sq_prod_before );
-  FD_TEST( test_sq_cnt( mock, tile )==wq_cnt_before );
-
-  /* The buffer stays in the SQ slot */
-  FD_TEST( fd_mlx5_tile_tx_chunk( tile, tile->mlx5_ifs[ 0 ].tx_qp.sq_prod )==chunk_before );
-
-  mock_sock.short_write = 0;
-  (*tx_seq)++;
-  *tx_chunk = fd_dcache_compact_next( *tx_chunk, pkt_sz,
-                                      tile->net.in_dcache_ctx[ 0 ].chunk0,
-                                      tile->net.in_dcache_ctx[ 0 ].wmark );
-  return pkt_sz;
+  test_net_run( &test_tile.net, NULL, /* tx_loopback_fallback */ 0 );
+  metrics_write( &test_tile );
+  TEST_NET_METRICS( MLX5, &test_tile.net );
+  FD_TEST( FD_MCNT_GET( MLX5, PKT_TX_COMPLETED_BYTES )==test_tile.net.metrics.tx_bytes_total );
+  FD_TEST( !munmap( mem, sz ) );
 }
 
 /* Multi-shred RX steering test.  An mlx5 tile with three shred tiles
@@ -891,7 +848,6 @@ static uchar steer_umem[ (STEER_FRAME_CNT+1UL)*FD_NET_MTU ] __attribute__((align
 static uchar steer_mcache_mem[ STEER_OUT_CNT ][ FD_MCACHE_FOOTPRINT( STEER_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
 
 static struct {
-  fd_mlx5_tile_t    tile;
   fd_frag_meta_t *  mcache    [ STEER_OUT_CNT ];
   ulong             seqs      [ STEER_OUT_CNT ];
   ulong             depths    [ STEER_OUT_CNT ];
@@ -899,8 +855,6 @@ static struct {
   int               reliable  [ STEER_OUT_CNT ];
   ulong             line_chunk[ STEER_OUT_CNT ][ STEER_DEPTH ]; /* expected mcache line chunks */
   fd_stem_context_t stem;
-  uint              rq_nic_cons;
-  uint              rx_cq_prod;
   ulong             pkt_cnt;
 } steer;
 
@@ -975,18 +929,18 @@ steer_rx( ushort dport,
           uint   shred_idx,
           ulong  dgram_sz,
           ulong  exp_out ) {
-  fd_mlx5_tile_t *    tile      = &steer.tile;
+  fd_mlx5_tile_t *    tile      = &test_tile;
   fd_mlx5_tile_if_t * mlx5_if   = &tile->mlx5_ifs[ 0 ];
   fd_mlx5_rwq_t *     rwq       = &mlx5_if->rwq;
   ulong const         exp_proto = dport==SHRED_PORT ? DST_PROTO_SHRED : dport==REPAIR_PORT ? DST_PROTO_REPAIR : DST_PROTO_GOSSIP;
 
   /* NIC fills the next posted RQ buffer and completes it */
-  uint const wqe_counter = steer.rq_nic_cons++;
+  uint const wqe_counter = test_mock.rq_nic_cons;
   FD_TEST( wqe_counter!=rwq->rq_prod );
   ulong const pkt_chunk = rwq->rq_wqe_buf_chunk[ wqe_counter & (STEER_RING-1U) ];
   ulong const pkt_sz    = steer_write_pkt( fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, pkt_chunk ),
                                            dport, slot, fec_set_idx, shred_idx, dgram_sz );
-  test_cqe_push( &rwq->rx_cq, steer.rx_cq_prod++, FD_MLX5_CQE_OP_RX_OK, wqe_counter, (uint)pkt_sz );
+  FD_TEST( rx_comp_one( &test_mock, tile, FD_MLX5_CQE_OP_RX_OK, pkt_sz )==pkt_chunk );
 
   ulong seqs_before[ STEER_OUT_CNT ];
   fd_memcpy( seqs_before, steer.seqs, sizeof(seqs_before) );
@@ -1022,7 +976,9 @@ steer_rx( ushort dport,
 static void
 test_rx_shred_steer( void ) {
   memset( &steer, 0, sizeof(steer) );
-  fd_mlx5_tile_t * tile         = &steer.tile;
+  fd_memset( &test_tile, 0, sizeof(test_tile) );
+  fd_memset( &test_mock, 0, sizeof(test_mock) );
+  fd_mlx5_tile_t * tile         = &test_tile;
   ulong const      frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
   ulong const      chunk0       = frame_chunks; /* frame 0 is unused so no chunk is 0 */
 
@@ -1164,6 +1120,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
   test_queue_footprint();
   test_rx_routes();
+  test_packets();
   test_rx_shred_steer();
   test_if_polling();
   test_rx_cqe_normal();
@@ -1313,7 +1270,6 @@ main( int     argc,
   uint const gw_ip4_addr         = FD_IP4_ADDR( 192,168,1,1 );  /* gateway */
   uint const gre_inner_src_ip    = FD_IP4_ADDR( 10,0,0,1 );
   uint const gre_outer_src_ip    = FD_IP4_ADDR( 203,0,113,88 );
-  uint const gre_outer_dst_ip    = FD_IP4_ADDR( 198,51,100,9 );
 
   /* Neighbor table */
   add_neighbor( neigh4_hmap, neigh2_ip4_addr, 0x01,0x23,0x45,0x67,0x89,0xab );
@@ -1347,7 +1303,6 @@ main( int     argc,
   /* Initialize tile state (assigns frames) */
   fd_net_rx_protos_init( &tile->net, topo, topo_tile );
   unprivileged_init( topo, topo_tile );
-  FD_TEST( fd_net_sock_init_ops( &tile->net.sock, &mock_sock_ops )==&tile->net.sock );
   ulong const rx_fill_cnt = rxq_depth-batch_size;
 
   /* Housekeeping copies the netdev table only after a published
@@ -1503,244 +1458,6 @@ main( int     argc,
   FD_TEST( fd_seq_eq( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
   FD_TEST( fd_disco_netmux_sig_proto( rx_link->mcache[ fd_mcache_line_idx( rx_seq, link_depth ) ].sig )==DST_PROTO_GOSSIP );
   rx_seq++;
-
-  /* GRE RX keeps the receive buffer and moves only the Ethernet header. */
-  struct {
-    fd_eth_hdr_t eth;
-    fd_ip4_hdr_t outer_ip4;
-    fd_gre_hdr_t gre;
-    fd_ip4_hdr_t inner_ip4;
-    fd_udp_hdr_t udp;
-  } const rx_gre_pkt_templ = {
-    .eth = { .net_type=fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) },
-    .outer_ip4 = {
-      .verihl=FD_IP4_VERIHL( 4,5 ), .net_tot_len=fd_ushort_bswap( 52U ),
-      .protocol=FD_IP4_HDR_PROTOCOL_GRE, .saddr=gre_outer_dst_ip, .daddr=gre_outer_src_ip
-    },
-    .gre = {
-      .flags_version=FD_GRE_HDR_FLG_VER_BASIC,
-      .protocol=fd_ushort_bswap( FD_ETH_HDR_TYPE_IP )
-    },
-    .inner_ip4 = {
-      .verihl=FD_IP4_VERIHL( 4,5 ), .net_tot_len=fd_ushort_bswap( 28U ),
-      .protocol=FD_IP4_HDR_PROTOCOL_UDP, .saddr=FD_IP4_ADDR( 198,51,100,2 ),
-      .daddr=gre_inner_src_ip
-    },
-    .udp = {
-      .net_len=fd_ushort_bswap( 8U ), .net_sport=fd_ushort_bswap( 4322U ),
-      .net_dport=fd_ushort_bswap( SHRED_PORT )
-    }
-  };
-  tile->net.gre_tunnel_ip[0] = gre_outer_dst_ip;
-  tile->net.bind_address    = gre_inner_src_ip;
-  FD_TEST( rx_gre_pkt_templ.outer_ip4.daddr!=tile->net.bind_address );
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_gre_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_gre_pkt_templ, sizeof(rx_gre_pkt_templ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  fd_frag_meta_t const * gre_mline = rx_link->mcache+fd_mcache_line_idx( rx_seq, link_depth );
-  FD_TEST( fd_seq_eq( gre_mline->seq, rx_seq ) );
-  FD_TEST( gre_mline->chunk==rx_chunk );
-  FD_TEST( gre_mline->ctl==sizeof(fd_ip4_hdr_t)+sizeof(fd_gre_hdr_t) );
-  FD_TEST( gre_mline->sz==sizeof(rx_pkt_templ) );
-  ulong const expected_gre_sig = fd_disco_netmux_sig( rx_gre_pkt_templ.inner_ip4.saddr, 4322U,
-                                                       rx_gre_pkt_templ.inner_ip4.saddr, DST_PROTO_SHRED,
-                                                       sizeof(rx_pkt_templ) );
-  FD_TEST( gre_mline->sig==expected_gre_sig );
-  uchar const * gre_frame = (uchar const *)fd_chunk_to_laddr_const( tile->net.pkt_buf_wksp_base, gre_mline->chunk )+gre_mline->ctl;
-  FD_TEST( !memcmp( gre_frame, &rx_gre_pkt_templ.eth, sizeof(fd_eth_hdr_t) ) );
-  FD_TEST( !memcmp( gre_frame+sizeof(fd_eth_hdr_t), &rx_gre_pkt_templ.inner_ip4,
-                    sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) ) );
-  FD_TEST( tile->net.metrics.rx_gre_cnt==1UL );
-  rx_seq++;
-
-  /* GRE RX bind address rejects a different inner IPv4 destination. */
-  ulong const rx_gre_route_fail_before = tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_DST_IP_MISMATCH_IDX ];
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_gre_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_gre_pkt_templ, sizeof(rx_gre_pkt_templ) );
-  FD_STORE( uint, rx_packet+offsetof( __typeof__(rx_gre_pkt_templ), inner_ip4.daddr ), site_ip4_addr );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_DST_IP_MISMATCH_IDX ]==rx_gre_route_fail_before+1UL );
-  tile->net.bind_address = 0U;
-
-  /* GRE RX rejects an unknown tunnel peer. */
-  ulong const rx_gre_invalid_before = tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_GRE_INVALID_IDX ];
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_gre_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_gre_pkt_templ, sizeof(rx_gre_pkt_templ) );
-  ((fd_ip4_hdr_t *)(rx_packet+sizeof(fd_eth_hdr_t)))->saddr = FD_IP4_ADDR( 198,51,100,10 );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_GRE_INVALID_IDX ]==rx_gre_invalid_before+1UL );
-
-  /* GRE RX rejects a non-IPv4 GRE payload. */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_gre_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_gre_pkt_templ, sizeof(rx_gre_pkt_templ) );
-  ((fd_gre_hdr_t *)(rx_packet+sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)))->protocol =
-      fd_ushort_bswap( FD_ETH_HDR_TYPE_ARP );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_GRE_INVALID_IDX ]==rx_gre_invalid_before+2UL );
-
-  /* GRE RX ignores GRE when no tunnel is configured. */
-  tile->net.gre_tunnel_ip[0] = 0U;
-  ulong const rx_gre_ignored_before = tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_GRE_UNCONFIGURED_IDX ];
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_gre_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_gre_pkt_templ, sizeof(rx_gre_pkt_templ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_GRE_UNCONFIGURED_IDX ]==rx_gre_ignored_before+1UL );
-
-  /* RX packet with unknown dst port */
-  ulong const rx_route_fail_before = tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_DST_PORT_UNBOUND_IDX ];
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( ushort, rx_packet+offsetof( __typeof__(rx_pkt_templ), udp.net_dport ),
-            fd_ushort_bswap( 9998 ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_DST_PORT_UNBOUND_IDX ]==rx_route_fail_before+1UL );
-
-  /* RX packet with a port rule that cannot be routed to an output */
-  ulong const shred_out_idx = tile->net.rx_out_link_idx[ 0 ];
-  tile->net.rx_out_link_idx[ 0 ] = ULONG_MAX;
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  tile->net.rx_out_link_idx[ 0 ] = shred_out_idx;
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_DST_PORT_UNBOUND_IDX ]==rx_route_fail_before+2UL );
-
-  /* RX packet with unsupported IP version */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( uchar, rx_packet+offsetof( __typeof__(rx_pkt_templ), ip4.verihl ),
-            FD_IP4_VERIHL( 6,5 ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+2UL );
-
-  /* RX packet with a UDP length smaller than the UDP header */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( ushort, rx_packet+offsetof( __typeof__(rx_pkt_templ), udp.net_len ), fd_ushort_bswap( 7U ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+3UL );
-
-  /* RX packet with a UDP length extending beyond the frame */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( ushort, rx_packet+offsetof( __typeof__(rx_pkt_templ), udp.net_len ), fd_ushort_bswap( 9U ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+4UL );
-
-  /* RX packet whose IPv4 total length is shorter than its UDP datagram */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( ushort, rx_packet+offsetof( __typeof__(rx_pkt_templ), ip4.net_tot_len ), fd_ushort_bswap( 27U ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+5UL );
-
-  /* RX packet whose IPv4 total length extends beyond the frame */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( ushort, rx_packet+offsetof( __typeof__(rx_pkt_templ), ip4.net_tot_len ), fd_ushort_bswap( 29U ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+6UL );
-
-  /* RX packet with a multicast source address */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_pkt_templ, sizeof(rx_pkt_templ) );
-  FD_STORE( uint, rx_packet+offsetof( __typeof__(rx_pkt_templ), ip4.saddr ), FD_IP4_ADDR( 224,0,0,1 ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+7UL );
-
-  /* An otherwise valid packet with IPv4 options must be rejected.  Keep
-     the UDP header after the options and both lengths consistent so the
-     pre-options-policy parser would accept this packet. */
-  struct {
-    fd_eth_hdr_t eth;
-    fd_ip4_hdr_t ip4;
-    uchar        options[4];
-    fd_udp_hdr_t udp;
-  } rx_options_pkt = {
-    .eth     = rx_pkt_templ.eth,
-    .ip4     = rx_pkt_templ.ip4,
-    .options = { 1U, 1U, 1U, 1U }, /* NOP options */
-    .udp     = rx_pkt_templ.udp
-  };
-  rx_options_pkt.ip4.verihl      = FD_IP4_VERIHL( 4,6 );
-  rx_options_pkt.ip4.net_tot_len = fd_ushort_bswap( sizeof(rx_options_pkt)-sizeof(fd_eth_hdr_t) );
-  rx_options_pkt.ip4.check       = fd_ip4_hdr_check( &rx_options_pkt.ip4 );
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_options_pkt) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_options_pkt, sizeof(rx_options_pkt) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+8UL );
-
-  /* RX packet with invalid Ethertype */
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, 64UL ) );
-  fd_memset( rx_packet, 0, FD_NET_MTU );
-  fd_eth_hdr_t eth_hdr = { .net_type = fd_ushort_bswap( FD_ETH_HDR_TYPE_ARP ) };
-  FD_STORE( fd_eth_hdr_t, rx_packet, eth_hdr );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+9UL );
-
-  /* VLAN RX strips the tag in place in software.  The NIC does not
-     strip VLAN tags, so every tagged frame takes this path. */
-  struct __attribute__((packed)) {
-    fd_eth_hdr_t  eth;
-    fd_vlan_tag_t vlan;
-    fd_ip4_hdr_t  ip4;
-    fd_udp_hdr_t  udp;
-  } const rx_vlan_pkt_templ = {
-    .eth  = { .net_type=fd_ushort_bswap( FD_ETH_HDR_TYPE_VLAN ) },
-    .vlan = { .net_vid=fd_ushort_bswap( 100 ), .net_type=fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) },
-    .ip4  = rx_pkt_templ.ip4,
-    .udp  = rx_pkt_templ.udp
-  };
-  ulong const rx_vlan_before = tile->net.metrics.rx_vlan_cnt;
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_vlan_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_vlan_pkt_templ, sizeof(rx_vlan_pkt_templ) );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  fd_frag_meta_t const * vlan_mline = rx_link->mcache+fd_mcache_line_idx( rx_seq, link_depth );
-  FD_TEST( fd_seq_eq( vlan_mline->seq, rx_seq ) );
-  FD_TEST( vlan_mline->chunk==rx_chunk );
-  FD_TEST( vlan_mline->ctl==sizeof(fd_vlan_tag_t) );
-  FD_TEST( vlan_mline->sz==sizeof(rx_pkt_templ) );
-  uchar const * vlan_frame = (uchar const *)fd_chunk_to_laddr_const( tile->net.pkt_buf_wksp_base, vlan_mline->chunk )+vlan_mline->ctl;
-  FD_TEST( !memcmp( vlan_frame, &rx_pkt_templ, sizeof(rx_pkt_templ) ) );
-  FD_TEST( tile->net.metrics.rx_vlan_cnt==rx_vlan_before+1UL );
-  rx_seq++;
-
-  /* VLAN RX drops a tag carrying a non-IPv4 Ethertype. */
-  rx_chunk  = rx_comp_one( mock, tile, FD_MLX5_CQE_OP_RX_OK, sizeof(rx_vlan_pkt_templ) );
-  rx_packet = fd_chunk_to_laddr( tile->net.pkt_buf_wksp_base, rx_chunk );
-  fd_memcpy( rx_packet, &rx_vlan_pkt_templ, sizeof(rx_vlan_pkt_templ) );
-  ((fd_vlan_tag_t *)(rx_packet+sizeof(fd_eth_hdr_t)))->net_type = fd_ushort_bswap( FD_ETH_HDR_TYPE_ARP );
-  after_credit( tile, stem, &poll_in, &charge_busy );
-  FD_TEST( fd_seq_ne( fd_frag_meta_seq_query( rx_link->mcache+rx_seq ), rx_seq ) );
-  FD_TEST( tile->net.metrics.rx_drop_cnt[ FD_METRICS_ENUM_PKT_RX_DROP_REASON_V_MALFORMED_IDX ]==rx_malformed_before+10UL );
-  FD_TEST( tile->net.metrics.rx_vlan_cnt==rx_vlan_before+1UL );
-
-  metrics_write( tile );
-  FD_TEST( FD_MCNT_GET( MLX5, VLAN_PKT_RX )==tile->net.metrics.rx_vlan_cnt );
 
   /* Leave the first completion after the poll budget queued for the next poll. */
   for( ulong i=0UL; i<(ulong)batch_size+1UL; i++ )
@@ -2002,51 +1719,6 @@ main( int     argc,
   FD_TEST( tile->net.metrics.tx_pkt_cnt==tx_pkt_before+(ulong)batch_size+1UL );
   FD_TEST( tile->net.metrics.tx_bytes_total==tx_bytes_before+sizeof(tx_pkt_templ)+expected_tx_bytes );
 
-  /* GRE TX preserves the inner packet and prepends the outer IPv4 and GRE headers. */
-  eth1->dev_type   = ARPHRD_IPGRE;
-  eth1->gre_src_ip = gre_outer_src_ip;
-  eth1->gre_dst_ip = gre_outer_dst_ip;
-  ulong const gre_tx_sig = fd_disco_netmux_sig( 0U, 0U, path2_ip4_addr, DST_PROTO_OUTGOING, 0UL );
-  FD_TEST( before_frag( tile, 0UL, tx_seq, gre_tx_sig )==0 );
-  fd_memcpy( tx_packet, &tx_pkt_templ, sizeof(tx_pkt_templ) );
-  ((fd_ip4_hdr_t *)(tx_packet+sizeof(fd_eth_hdr_t)))->daddr = path2_ip4_addr;
-  ulong const tx_gre_before = tile->net.metrics.tx_gre_cnt;
-
-  /* Reject an inner IPv4 length that does not match the frame. */
-  ulong const gre_invalid_before = tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_INVALID_IDX ];
-  uint const gre_sq_prod_before = tile->mlx5_ifs[ 0 ].tx_qp.sq_prod;
-  ((fd_ip4_hdr_t *)(tx_packet+sizeof(fd_eth_hdr_t)))->net_tot_len = fd_ushort_bswap( 31U );
-  during_frag( tile, 0UL, tx_seq, gre_tx_sig, tx_chunk, sizeof(tx_pkt_templ), 0UL );
-  after_frag( tile, 0UL, tx_seq, gre_tx_sig, sizeof(tx_pkt_templ), 0UL, 0UL, stem );
-  FD_TEST( tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_INVALID_IDX ]==gre_invalid_before+1UL );
-  FD_TEST( tile->mlx5_ifs[ 0 ].tx_qp.sq_prod==gre_sq_prod_before );
-  ((fd_ip4_hdr_t *)(tx_packet+sizeof(fd_eth_hdr_t)))->net_tot_len = tx_pkt_templ.ip4.net_tot_len;
-
-  during_frag( tile, 0UL, tx_seq, gre_tx_sig, tx_chunk, sizeof(tx_pkt_templ), 0UL );
-  after_frag( tile, 0UL, tx_seq, gre_tx_sig, sizeof(tx_pkt_templ), 0UL, 0UL, stem );
-  FD_TEST( tile->net.metrics.tx_gre_cnt==tx_gre_before+1UL );
-  fd_mlx5_tile_sq_flush( &tile->mlx5_ifs[ tile->tx_if_idx ] );
-  FD_TEST( test_sq_cnt( mock, tile )==1U );
-
-  uint const gre_wqe_counter = tile->mlx5_ifs[ 0 ].tx_qp.sq_prod-1U;
-  uint const gre_tx_chunk = fd_mlx5_tile_tx_chunk( tile, gre_wqe_counter );
-  uchar const * gre_tx_frame = fd_chunk_to_laddr_const( tile->net.pkt_buf_wksp_base, gre_tx_chunk );
-  fd_eth_hdr_t const * gre_tx_eth = (fd_eth_hdr_t const *)gre_tx_frame;
-  fd_ip4_hdr_t const * gre_tx_outer = (fd_ip4_hdr_t const *)(gre_tx_eth+1);
-  fd_gre_hdr_t const * gre_tx_hdr = (fd_gre_hdr_t const *)(gre_tx_outer+1);
-  fd_ip4_hdr_t const * gre_tx_inner = (fd_ip4_hdr_t const *)(gre_tx_hdr+1);
-  FD_TEST( !memcmp( gre_tx_eth->dst, "\xff\x23\x45\x67\x89\xab", 6UL ) );
-  FD_TEST( gre_tx_outer->protocol==FD_IP4_HDR_PROTOCOL_GRE );
-  FD_TEST( gre_tx_outer->saddr==gre_outer_src_ip && gre_tx_outer->daddr==gre_outer_dst_ip );
-  FD_TEST( gre_tx_hdr->flags_version==FD_GRE_HDR_FLG_VER_BASIC );
-  FD_TEST( gre_tx_hdr->protocol==fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) );
-  FD_TEST( gre_tx_inner->saddr==gre_inner_src_ip && gre_tx_inner->daddr==path2_ip4_addr );
-  tx_comp_batch( mock, tile, FD_MLX5_CQE_OP_TX_OK );
-  charge_busy = 0;
-  before_credit( tile, stem, &charge_busy );
-  FD_TEST( charge_busy );
-
-  eth1->dev_type = ARPHRD_ETHER;
   FD_TEST( before_frag( tile, 0UL, tx_seq, tx_sig )==0 );
 
   /* A failed TX submission is fatal. */
@@ -2115,61 +1787,6 @@ main( int     argc,
   tile->net.bind_address = 0U;
   rx_seq++;
 
-  /* Packets that fail userland routing are sent on net.sock and counted
-     as transmitted.  Each case exercises a different failure path. */
-  {
-    struct { uint dst_ip; uint src_ip; } const cases[] = {
-      { no_route_ip4_addr,   public_ip4_addr  }, /* no route         */
-      { banned_ip4_addr,     public_ip4_addr  }, /* unsupported type */
-      { missing_if_ip4_addr, public_ip4_addr  }, /* missing iface    */
-      { path2_ip4_addr,      gre_inner_src_ip }, /* iface!=if_virt   */
-      { neigh1_ip4_addr,     site_ip4_addr    }, /* neighbor miss    */
-    };
-    for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
-      ulong * drop_cnt         = tile->net.metrics.tx_drop_cnt;
-      ulong * result_cnt       = tile->net.metrics.tx_route_result_cnt;
-      ulong   pkt_before       = tile->net.metrics.tx_pkt_cnt;
-      ulong   bytes_before     = tile->net.metrics.tx_bytes_total;
-      ulong   sock_before      = tile->net.metrics.tx_slow_path_submit_cnt;
-      ulong   sock_fail_before = drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ];
-      ulong   fast_before      = result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ];
-      ulong   slow_before      = result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ];
-
-      ulong pkt_sz = send_fallback_pkt( tile, mock, stem, &tx_seq, &tx_chunk,
-                                        cases[ i ].dst_ip, cases[ i ].src_ip, /*send_fail=*/0 );
-
-      FD_TEST( tile->net.metrics.tx_pkt_cnt             ==pkt_before+1UL      );
-      FD_TEST( tile->net.metrics.tx_bytes_total         ==bytes_before+pkt_sz );
-      FD_TEST( tile->net.metrics.tx_slow_path_submit_cnt==sock_before+1UL     );
-      FD_TEST( drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ]==sock_fail_before );
-      FD_TEST( result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ]==fast_before     );
-      FD_TEST( result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ]==slow_before+1UL );
-    }
-    /* The neighbor miss still requests a solicitation */
-    FD_TEST( tile->net.router.solicit_ip==neigh1_ip4_addr );
-  }
-
-  /* A failed socket send is counted as a SocketSendFailure drop, and no
-     success metrics are counted. */
-  {
-    ulong * drop_cnt         = tile->net.metrics.tx_drop_cnt;
-    ulong   pkt_before       = tile->net.metrics.tx_pkt_cnt;
-    ulong   bytes_before     = tile->net.metrics.tx_bytes_total;
-    ulong   sock_before      = tile->net.metrics.tx_slow_path_submit_cnt;
-    ulong   sock_fail_before = drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ];
-    ulong   slow_before      = tile->net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ];
-
-    send_fallback_pkt( tile, mock, stem, &tx_seq, &tx_chunk,
-                       no_route_ip4_addr, public_ip4_addr, /*send_fail=*/1 );
-
-    FD_TEST( tile->net.metrics.tx_pkt_cnt             ==pkt_before   );
-    FD_TEST( tile->net.metrics.tx_bytes_total         ==bytes_before );
-    FD_TEST( tile->net.metrics.tx_slow_path_submit_cnt==sock_before  );
-    FD_TEST( drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ]==sock_fail_before+1UL );
-    /* Routed to the slow path even though the send then failed */
-    FD_TEST( tile->net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ]==slow_before+1UL );
-  }
-
   /* Fallback packets share the SQ buffer accounting, so they are
      dropped when no SQ WQE is available. */
   {
@@ -2223,114 +1840,6 @@ main( int     argc,
     tile->net.kind_id  = 0UL;
     tile->net.tile_cnt = 1UL;
   }
-
-  /* A GRE route whose outer endpoint fails routing is encapsulated in
-     userland and sent on net.sock to the outer endpoint.  The outer
-     source is the GRE device's source, else the fallback source of the
-     failed outer route (here the default address). */
-  {
-    fd_netdev_t * gre_dev = fd_netdev_tbl_query( &tile->net.router.netdev_tbl, IF_IDX_ETH1 );
-    gre_dev->dev_type   = ARPHRD_IPGRE;
-    gre_dev->gre_dst_ip = no_route_ip4_addr;
-
-    struct { uint gre_src_ip; uint exp_outer_src_ip; } const cases[] = {
-      { FD_IP4_ADDR( 203,0,113,90 ), FD_IP4_ADDR( 203,0,113,90 ) }, /* device source  */
-      { 0U,                          public_ip4_addr             }, /* default source */
-    };
-    for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
-      gre_dev->gre_src_ip = cases[ i ].gre_src_ip;
-
-      struct __attribute__((packed)) {
-        fd_eth_hdr_t eth;
-        fd_ip4_hdr_t ip4;
-        fd_udp_hdr_t udp;
-        uchar        data[2];
-      } const inner_pkt = {
-        .eth = { .net_type = fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) },
-        .ip4 = {
-          .verihl      = FD_IP4_VERIHL( 4, 5 ),
-          .protocol    = FD_IP4_HDR_PROTOCOL_UDP,
-          .net_tot_len = fd_ushort_bswap( 30 ),
-          .daddr       = path2_ip4_addr
-        },
-        .udp  = { .net_len = fd_ushort_bswap( 10 ), .net_dport = fd_ushort_bswap( SHRED_PORT ) },
-        .data = { 0x11, 0x22 }
-      };
-      ulong const inner_sz    = sizeof(inner_pkt);
-      ulong const inner_ip_sz = inner_sz-sizeof(fd_eth_hdr_t);
-
-      ulong const gre_before  = tile->net.metrics.tx_gre_cnt;
-      ulong const sock_before = tile->net.metrics.tx_slow_path_submit_cnt;
-      ulong const pkt_before  = tile->net.metrics.tx_pkt_cnt;
-      uint  const sq_before   = tile->mlx5_ifs[ 0 ].tx_qp.sq_prod;
-      uint  const wq_before   = test_sq_cnt( mock, tile );
-      uchar const * frame     = fd_chunk_to_laddr_const( tile->net.pkt_buf_wksp_base,
-                                                         fd_mlx5_tile_tx_chunk( tile, sq_before ) );
-      memset( &mock_sock, 0, sizeof(mock_sock) );
-
-      ulong const sig = fd_disco_netmux_sig( 0U, SHRED_PORT, path2_ip4_addr, DST_PROTO_OUTGOING, 0UL );
-      FD_TEST( 0==before_frag( tile, 0UL, tx_seq, sig ) );
-      FD_TEST( tile->net.tx_route.use_gre && tile->net.tx_route.routing_failure );
-      fd_memcpy( fd_chunk_to_laddr( wksp, tx_chunk ), &inner_pkt, inner_sz );
-      during_frag( tile, 0UL, tx_seq, sig, tx_chunk, inner_sz, 0UL );
-      after_frag ( tile, 0UL, tx_seq, sig, inner_sz, 0UL, 0UL, stem );
-
-      /* Sent once: outer IPv4 + GRE + inner, to the tunnel endpoint */
-      ulong const outer_ip_sz = sizeof(fd_ip4_hdr_t)+sizeof(fd_gre_hdr_t)+inner_ip_sz;
-      FD_TEST( mock_sock.sendto_cnt==1UL );
-      FD_TEST( mock_sock.buf==frame+sizeof(fd_eth_hdr_t) );
-      FD_TEST( mock_sock.len==outer_ip_sz );
-      FD_TEST( mock_sock.flags==MSG_DONTWAIT );
-      FD_TEST( mock_sock.addr.sin_addr.s_addr==no_route_ip4_addr );
-
-      fd_ip4_hdr_t const * outer = (fd_ip4_hdr_t const *)mock_sock.buf;
-      fd_gre_hdr_t const * gre   = (fd_gre_hdr_t const *)(outer+1);
-      fd_ip4_hdr_t const * inner = (fd_ip4_hdr_t const *)(gre+1);
-      FD_TEST( outer->protocol==FD_IP4_HDR_PROTOCOL_GRE );
-      FD_TEST( outer->saddr==cases[ i ].exp_outer_src_ip );
-      FD_TEST( outer->daddr==no_route_ip4_addr );
-      FD_TEST( fd_ushort_bswap( outer->net_tot_len )==outer_ip_sz );
-      FD_TEST( fd_ip4_hdr_check( outer )==0 );
-      FD_TEST( gre->flags_version==FD_GRE_HDR_FLG_VER_BASIC );
-      FD_TEST( gre->protocol==fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) );
-      FD_TEST( inner->saddr==gre_inner_src_ip && inner->daddr==path2_ip4_addr );
-      FD_TEST( fd_ip4_hdr_check( inner )==0 );
-
-      /* Nothing was submitted to the SQ */
-      FD_TEST( tile->mlx5_ifs[ 0 ].tx_qp.sq_prod==sq_before );
-      FD_TEST( test_sq_cnt( mock, tile )==wq_before );
-
-      FD_TEST( tile->net.metrics.tx_gre_cnt             ==gre_before+1UL  );
-      FD_TEST( tile->net.metrics.tx_slow_path_submit_cnt==sock_before+1UL );
-      FD_TEST( tile->net.metrics.tx_pkt_cnt             ==pkt_before+1UL  );
-
-      tx_seq++;
-      tx_chunk = fd_dcache_compact_next( tx_chunk, inner_sz, tx_chunk0, tx_wmark );
-    }
-
-    /* A nested tunnel (outer route is itself GRE) is still dropped. */
-    ulong const nested_before = tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_GRE_NO_ROUTE_IDX ];
-    gre_dev->gre_src_ip = gre_outer_src_ip;
-    gre_dev->gre_dst_ip = path2_ip4_addr;
-    FD_TEST( 1==before_frag( tile, 0UL, tx_seq,
-             fd_disco_netmux_sig( 0U, SHRED_PORT, path2_ip4_addr, DST_PROTO_OUTGOING, 0UL ) ) );
-    FD_TEST( tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_GRE_NO_ROUTE_IDX ]==nested_before+1UL );
-
-    gre_dev->gre_src_ip = 0U;
-    gre_dev->gre_dst_ip = 0U;
-    gre_dev->dev_type   = ARPHRD_ETHER;
-  }
-
-  metrics_write( tile );
-  FD_TEST( FD_MCNT_GET( MLX5, PKT_TX_SLOW_PATH_SUBMITTED )==tile->net.metrics.tx_slow_path_submit_cnt );
-  FD_TEST( FD_MCNT_GET( MLX5, GRE_PKT_TX_SUBMITTED       )==tile->net.metrics.tx_gre_cnt              );
-  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_MLX5_PKT_TX_ROUTED_SLOW_PATH_OFF ]==
-           tile->net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ] );
-  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_MLX5_PKT_TX_ROUTED_FAST_PATH_OFF ]==
-           tile->net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ] );
-  FD_TEST( tile->net.metrics.tx_slow_path_submit_cnt==7UL );
-  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_MLX5_PKT_TX_DROPPED_SOCKET_SEND_FAILURE_OFF ]==
-           tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ] );
 
   /* Clean up */
   fd_wksp_free_laddr( metrics_mem );
