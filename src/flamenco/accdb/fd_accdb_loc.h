@@ -1,14 +1,17 @@
 #ifndef HEADER_fd_src_flamenco_accdb_fd_accdb_loc_h
 #define HEADER_fd_src_flamenco_accdb_fd_accdb_loc_h
 
-/* fd_accdb_loc is the location table (L): one 8 byte slot per rooted
-   account.  L is the authority for the rooted state; the in-memory
-   index (R, acc_map/acc_pool) holds every unrooted version and caches
-   accmetas of rooted ones.  L answers "absent" with no I/O and
-   otherwise names the accounts.db offset of the account's record,
-   whose self-describing header (pubkey, size, generation, lamports,
-   owner) rebuilds the accmeta.  accounts.db offsets are unique, so
-   (tag, off) identifies a slot exactly.  See accdb_lowmem_2_plan.md.
+/* fd_accdb_loc is the location table (L): one 8 byte handle per rooted
+   account.  L is the sole authority for the rooted state; acc_map (U)
+   holds unrooted versions only.  Each slot is either:
+
+     DISK(off)          cold rooted account on disk at byte offset off
+     RESIDENT(acc_idx)  warm or dirty rooted account whose 64 B accmeta
+                        is acc_pool[ acc_idx ]
+
+   L answers "absent" with no I/O, resolves hot rooted accounts in RAM
+   via RESIDENT(acc_idx) with no disk read, and locates cold rooted
+   accounts with a single record read (80 B self-describing header).
 
    Layout.  bkt_cnt buckets of 128 bytes (an adjacent line pair): an
    overflow count and 15 slots.  A key has two candidate buckets b0 and
@@ -19,46 +22,33 @@
    bucket is neither of its key's two (a walk never lands in b0 or b1),
    so freeing it knows which counts to lower.  A lookup scans b0 and
    b1, then walks from b0 while the count of the bucket it is at is
-   nonzero.  Under any amount of churn
-   over 99% of keys sit in b0 or b1 and nearly every walk is empty.
-   No key moves once inserted, so a lookup never misses a key that was
-   present for the whole lookup, and a slot's address is stable.
+   nonzero.  Under any amount of churn over 99% of keys sit in b0 or b1
+   and nearly every walk is empty.  No key moves once inserted, so a
+   lookup never misses a key that was present for the whole lookup, and
+   a slot's address is stable.
 
    Slot word (ulong):
 
-     bits 63..47  tag     17 hash bits, never 0
-     bit  46      alt     the slot is in its key's b1
-     bit  45      busy    a promote owns the slot
-     bit  44      dirty   the rooted version's bytes are only in a cache
-                          line (not written back): off holds the line's
-                          cidx instead of a record offset
-     bits 43..0   off     accounts.db byte offset of the record (16 TiB)
+     bits 63..47  tag       17 hash bits, never 0
+     bit  46      alt       the slot is in its key's b1
+     bit  45      busy      temporary claim (full-load dup removal / slot free)
+     bit  44      resident  0: DISK(off), 1: RESIDENT(acc_idx)
+     bits 43..0   payload   accounts.db byte offset (16 TiB) when DISK,
+                            acc_pool index (32-bit) when RESIDENT
 
-     FREE     0
-     LIVE     busy and dirty clear
-     BUSY     busy set, tag/alt/off of the LIVE word it replaced
-     DIRTY    dirty set, off = cidx of the line holding the bytes
-
-   The tag comes from the hash's low bits, the buckets from its high
-   bits (fastrange), so tags are independent of placement.  alt keeps
-   b0's and b1's tag spaces apart: an absent key meets ~30 slots, half
-   of them on the wrong alt, so it finds a false candidate with
-   probability ~15/2^17 (1.1e-4) at full load (walked slots, rare,
-   compare by tag alone).  The caller verifies candidates by the
-   record's pubkey.
+     FREE      0
+     DISK      resident and busy clear, payload = file offset
+     RESIDENT  resident set, busy clear, payload = acc_pool index
+     BUSY      busy set (transient: freeing a slot)
 
    Concurrency.  Every slot change is one CAS or store of one word.
-   Inserts take a FREE slot; the caller guarantees the key is not
-   already present.  A promoter claims LIVE -> BUSY, which excludes
-   other promoters and compaction moves of that slot, and ends with
-   BUSY -> FREE (fd_accdb_loc_free) or BUSY -> LIVE (abort).
-   Compaction moves LIVE(a) -> LIVE(b).
-
-   A walked insert raises the counts on [b0,landing) (locked adds)
-   before the CAS that publishes the slot, and a free stores FREE
-   before it lowers them, so a lookup that reads a zero count could not
-   have missed an entry that was published for the whole lookup.
-   Freeing a walked slot needs the key (for b0). */
+   Cold promote allocates and fills a private accmeta, then does a
+   single CAS DISK(off) -> RESIDENT(acc_idx) (loser releases its private
+   accmeta).  Clean eviction stores RESIDENT(acc_idx) -> DISK(off) and
+   epoch-retires acc_idx.  Compaction moves DISK(a) -> DISK(b) via CAS
+   (falling back to acc_pool[acc_idx].offset_fork if promoted).
+   Rooting atomically swaps L to RESIDENT(new_acc_idx) before splicing
+   new_acc_idx out of U. */
 
 #include "../../util/fd_util_base.h"
 #include "../../util/bits/fd_bits.h"
@@ -70,12 +60,12 @@
 #define FD_ACCDB_LOC_BKT_SLOTS   (15UL)  /* word 0 is the overflow count */
 #define FD_ACCDB_LOC_WALK_MAX    (4096UL) /* longer: the table is overfull */
 
-#define FD_ACCDB_LOC_TAG_BITS  (17UL)
-#define FD_ACCDB_LOC_OFF_BITS  (44UL)
-#define FD_ACCDB_LOC_TAG_SHIFT (47UL)
-#define FD_ACCDB_LOC_ALT_BIT   (1UL<<46)
-#define FD_ACCDB_LOC_BUSY_BIT  (1UL<<45)
-#define FD_ACCDB_LOC_DIRTY_BIT (1UL<<44)
+#define FD_ACCDB_LOC_TAG_BITS     (17UL)
+#define FD_ACCDB_LOC_OFF_BITS     (44UL)
+#define FD_ACCDB_LOC_TAG_SHIFT    (47UL)
+#define FD_ACCDB_LOC_ALT_BIT      (1UL<<46)
+#define FD_ACCDB_LOC_BUSY_BIT     (1UL<<45)
+#define FD_ACCDB_LOC_RESIDENT_BIT (1UL<<44)
 
 #define FD_ACCDB_LOC_TAG_MASK  ((1UL<<FD_ACCDB_LOC_TAG_BITS)-1UL)
 #define FD_ACCDB_LOC_OFF_MASK  ((1UL<<FD_ACCDB_LOC_OFF_BITS)-1UL)
@@ -185,18 +175,25 @@ fd_accdb_loc_key( fd_accdb_loc_t const * loc,
 
 /* Slot word accessors */
 
-FD_FN_CONST static inline ulong fd_accdb_loc_slot_off  ( ulong s ) { return s & FD_ACCDB_LOC_OFF_MASK; }
-FD_FN_CONST static inline int   fd_accdb_loc_slot_busy ( ulong s ) { return !!( s & FD_ACCDB_LOC_BUSY_BIT ); }
-FD_FN_CONST static inline int   fd_accdb_loc_slot_dirty( ulong s ) { return !!( s & FD_ACCDB_LOC_DIRTY_BIT ); }
+FD_FN_CONST static inline ulong fd_accdb_loc_slot_off     ( ulong s ) { return s & FD_ACCDB_LOC_OFF_MASK; }
+FD_FN_CONST static inline uint  fd_accdb_loc_slot_acc_idx ( ulong s ) { return (uint)( s & FD_ACCDB_LOC_OFF_MASK ); }
+FD_FN_CONST static inline int   fd_accdb_loc_slot_busy    ( ulong s ) { return !!( s & FD_ACCDB_LOC_BUSY_BIT ); }
+FD_FN_CONST static inline int   fd_accdb_loc_slot_resident( ulong s ) { return !!( s & FD_ACCDB_LOC_RESIDENT_BIT ); }
 
 /* fd_accdb_loc_slot_with returns word s (tag, alt kept) naming
-   payload p instead: a record offset (LIVE) or FD_ACCDB_LOC_DIRTY_BIT
-   | cidx (DIRTY). */
+   payload p instead: a record offset (DISK) or FD_ACCDB_LOC_RESIDENT_BIT
+   | acc_idx (RESIDENT). */
 
 FD_FN_CONST static inline ulong
 fd_accdb_loc_slot_with( ulong s,
                         ulong p ) {
   return ( s & ( FD_ACCDB_LOC_TAG_FIELD|FD_ACCDB_LOC_ALT_BIT ) ) | p;
+}
+
+FD_FN_CONST static inline ulong
+fd_accdb_loc_slot_with_resident( ulong s,
+                                 uint  acc_idx ) {
+  return fd_accdb_loc_slot_with( s, FD_ACCDB_LOC_RESIDENT_BIT | (ulong)acc_idx );
 }
 
 FD_FN_CONST static inline ulong
@@ -398,16 +395,16 @@ fd_accdb_loc_free( fd_accdb_loc_t const * loc,
   }
 }
 
-/* fd_accdb_loc_claim tries LIVE w -> BUSY.  Returns 1 on success. */
+/* fd_accdb_loc_claim tries DISK w -> BUSY.  Returns 1 on success. */
 
 static inline int
 fd_accdb_loc_claim( ulong * slot,
                     ulong   w ) {
-  if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || ( w & ( FD_ACCDB_LOC_BUSY_BIT|FD_ACCDB_LOC_DIRTY_BIT ) ) ) ) return 0;
+  if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || ( w & ( FD_ACCDB_LOC_BUSY_BIT|FD_ACCDB_LOC_RESIDENT_BIT ) ) ) ) return 0;
   return FD_ATOMIC_CAS( slot, w, w|FD_ACCDB_LOC_BUSY_BIT )==w;
 }
 
-/* fd_accdb_loc_unclaim returns a claimed slot to LIVE (w: the LIVE word
+/* fd_accdb_loc_unclaim returns a claimed slot to DISK (w: the DISK word
    that was claimed). */
 
 static inline void
@@ -418,9 +415,7 @@ fd_accdb_loc_unclaim( ulong * slot,
   FD_COMPILER_MFENCE();
 }
 
-/* fd_accdb_loc_delete tries LIVE w -> FREE (the caller alone removes
-   this key, e.g. root dropping a superseded version).  Returns 1 on
-   success. */
+/* fd_accdb_loc_delete tries DISK w -> FREE.  Returns 1 on success. */
 
 static inline int
 fd_accdb_loc_delete( fd_accdb_loc_t const * loc,
@@ -432,22 +427,22 @@ fd_accdb_loc_delete( fd_accdb_loc_t const * loc,
   return 1;
 }
 
-/* fd_accdb_loc_move tries LIVE(old) -> LIVE(new_off), keeping tag and
-   alt (compaction).  Returns 1 on success, 0 if the slot
-   changed (claimed, freed or moved). */
+/* fd_accdb_loc_move tries DISK(old) -> DISK(new_off), keeping tag and
+   alt (compaction).  Returns 1 on success, 0 if the slot changed
+   (promoted to RESIDENT, freed, or moved). */
 
 static inline int
 fd_accdb_loc_move( ulong * slot,
                    ulong   w,
                    ulong   new_off ) {
-  if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || ( w & ( FD_ACCDB_LOC_BUSY_BIT|FD_ACCDB_LOC_DIRTY_BIT ) ) ) ) return 0;
+  if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || ( w & ( FD_ACCDB_LOC_BUSY_BIT|FD_ACCDB_LOC_RESIDENT_BIT ) ) ) ) return 0;
   ulong nw = ( w & ~FD_ACCDB_LOC_OFF_MASK ) | new_off;
   return FD_ATOMIC_CAS( slot, w, nw )==w;
 }
 
-/* fd_accdb_loc_find_off returns key's slot that names record offset
-   off (LIVE, or BUSY: a promote of it in flight), or NULL.
-   accounts.db offsets are unique, so no record header is needed. */
+/* fd_accdb_loc_find_off returns key's DISK slot naming record offset
+   off, or NULL.  accounts.db offsets are unique, so no header read is
+   needed. */
 
 static inline ulong *
 fd_accdb_loc_find_off( fd_accdb_loc_t const * loc,
@@ -456,13 +451,12 @@ fd_accdb_loc_find_off( fd_accdb_loc_t const * loc,
   fd_accdb_loc_iter_t it[1];
   for( ulong * s=fd_accdb_loc_iter_init( loc, key, it ); s; s=fd_accdb_loc_iter_next( loc, it ) ) {
     ulong w = FD_VOLATILE_CONST( *s );
-    if( FD_LIKELY( w!=FD_ACCDB_LOC_FREE && !fd_accdb_loc_slot_dirty( w ) && fd_accdb_loc_slot_off( w )==off ) ) return s;
+    if( FD_LIKELY( w!=FD_ACCDB_LOC_FREE && !fd_accdb_loc_slot_resident( w ) && fd_accdb_loc_slot_off( w )==off ) ) return s;
   }
   return NULL;
 }
 
-/* Slot index <-> address (a cache line remembers its version's slot
-   by index).  Indices are below fd_accdb_loc_slot_cnt. */
+/* Slot index <-> address.  Indices are below fd_accdb_loc_slot_cnt. */
 
 FD_FN_PURE static inline ulong
 fd_accdb_loc_slot_cnt( fd_accdb_loc_t const * loc ) {
@@ -481,21 +475,16 @@ fd_accdb_loc_slot_at( fd_accdb_loc_t const * loc,
   return loc->bkt + idx;
 }
 
-/* fd_accdb_loc_find_dirty returns key's slot if it is DIRTY naming
-   cache line cidx, or NULL.  hint (the line's slot_idx: may be stale
-   or UINT_MAX) is tried first. */
+/* fd_accdb_loc_find_resident returns key's slot if it is RESIDENT
+   naming acc_idx, or NULL.  acc_pool indices are unique among resident
+   slots, so (tag, RESIDENT, acc_idx) identifies the slot exactly. */
 
 static inline ulong *
-fd_accdb_loc_find_dirty( fd_accdb_loc_t const * loc,
-                         fd_accdb_loc_key_t     key,
-                         uint                   cidx,
-                         uint                   hint ) {
-  ulong mask = FD_ACCDB_LOC_TAG_FIELD | FD_ACCDB_LOC_DIRTY_BIT | FD_ACCDB_LOC_OFF_MASK;
-  ulong want = ( key.tag<<FD_ACCDB_LOC_TAG_SHIFT ) | FD_ACCDB_LOC_DIRTY_BIT | (ulong)cidx;
-  if( FD_LIKELY( (ulong)hint<fd_accdb_loc_slot_cnt( loc ) ) ) {
-    ulong * s = fd_accdb_loc_slot_at( loc, hint );
-    if( FD_LIKELY( ( FD_VOLATILE_CONST( *s ) & mask )==want ) ) return s;
-  }
+fd_accdb_loc_find_resident( fd_accdb_loc_t const * loc,
+                            fd_accdb_loc_key_t     key,
+                            uint                   acc_idx ) {
+  ulong mask = FD_ACCDB_LOC_TAG_FIELD | FD_ACCDB_LOC_RESIDENT_BIT | FD_ACCDB_LOC_OFF_MASK;
+  ulong want = ( key.tag<<FD_ACCDB_LOC_TAG_SHIFT ) | FD_ACCDB_LOC_RESIDENT_BIT | (ulong)acc_idx;
   fd_accdb_loc_iter_t it[1];
   for( ulong * s=fd_accdb_loc_iter_init( loc, key, it ); s; s=fd_accdb_loc_iter_next( loc, it ) ) {
     if( ( FD_VOLATILE_CONST( *s ) & mask )==want ) return s;

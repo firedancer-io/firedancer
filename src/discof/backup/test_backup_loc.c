@@ -224,12 +224,12 @@ main( int     argc,
   ulong writes          = 4096UL;
   ulong partition_cnt   = 64UL;
   ulong partition_sz    = 1UL<<26;
-  ulong cache_fp        = 32UL<<20;
-  ulong fp = fd_accdb_shmem_footprint( max_accounts, index_cache_max, max_live_slots, writes, partition_cnt, cache_fp, 2UL, 1UL, 0UL );
+  ulong cache_fp        = 42UL<<20;
+  ulong fp = fd_accdb_shmem_footprint( max_accounts, index_cache_max, max_live_slots, writes, partition_cnt, cache_fp, 1UL, 1UL, 0UL );
   void * mem = aligned_alloc( fd_accdb_shmem_align(), fp );
   FD_TEST( mem );
   g_shmem = fd_accdb_shmem_join( fd_accdb_shmem_new( mem, max_accounts, index_cache_max, max_live_slots, writes,
-                                                     partition_cnt, partition_sz, cache_fp, 2UL, 0, 7UL, 1UL, 0UL ) );
+                                                     partition_cnt, partition_sz, cache_fp, 1UL, 0, 7UL, 1UL, 0UL ) );
   FD_TEST( g_shmem && g_shmem->loc_bkt_cnt );
   void * lmem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( max_live_slots, 1 ) );
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( lmem, g_shmem, fd, 0UL, NULL, NULL, 0UL, 1 ) );

@@ -161,27 +161,23 @@ filter_batch( fd_backup_cache_t * backup,
 
 }
 
-/* loc_filter_batch (location table) keeps a line only if its key's
-   slot is DIRTY naming it: the rooted version is in that line and not
-   on disk.  Every other rooted account has a record the disk pass
-   finds.  frag->acc_idx becomes the slot index.
-
-   The line's binding was read first.  A slot is DIRTY from rooting
-   until its line is written back (before the line can be rebound), and
-   nothing roots during the scan, so a slot found DIRTY naming the line
-   now named it, holding that same version, when the binding was read:
-   the line's account is the slot's key. */
+/* loc_filter_batch (U+L location table) keeps a line if its bound
+   accmeta is a RESIDENT rooted entry in L.  frag->acc_idx becomes the
+   stable L slot index. */
 
 static void
 loc_filter_batch( fd_backup_cache_t *     backup,
-                  fd_backup_cache_msg_t * frag,
-                  uint const *            line_cidx ) {
+                  fd_backup_cache_msg_t * frag ) {
   fd_accdb_loc_t const * loc = &backup->idx.loc;
   for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
-    if( frag->acc_idx[ i ]==UINT_MAX ) continue;
-    uint                          cidx = line_cidx[ i ];
-    fd_accdb_cache_line_t const * line = cache_line( backup, FD_ACCDB_ACC_CIDX_CLASS( cidx ), FD_ACCDB_ACC_CIDX_IDX( cidx ) );
-    ulong * slot = fd_accdb_loc_find_dirty( loc, fd_accdb_loc_key( loc, frag->pubkey[ i ].uc ), cidx, FD_VOLATILE_CONST( line->slot_idx ) );
+    uint a = frag->acc_idx[ i ];
+    if( a==UINT_MAX ) continue;
+    fd_accdb_accmeta_t const * m = &backup->idx.acc_pool[ a ];
+    ulong off = FD_VOLATILE_CONST( m->offset_fork ) & FD_ACCDB_OFF_MASK;
+    ulong * slot = NULL;
+    if( !FD_ACCDB_OFF_CLEAN( off ) && FD_VOLATILE_CONST( m->lamports ) ) {
+      slot = fd_accdb_loc_find_resident( loc, fd_accdb_loc_key( loc, frag->pubkey[ i ].uc ), a );
+    }
     if( slot ) {
       frag->acc_idx[ i ] = fd_accdb_loc_slot_idx( loc, slot );
     } else {
@@ -260,7 +256,7 @@ fd_backup_cache_scan( fd_backup_cache_t * backup,
 
   /* Filter out freed/invisible and non-rooted accounts */
 
-  if( fd_backup_accidx_loc( accidx ) ) loc_filter_batch( backup, frag, line_cidx );
+  if( fd_backup_accidx_loc( accidx ) ) loc_filter_batch( backup, frag );
   else                                 filter_batch    ( backup, frag );
 
   FD_COMPILER_MFENCE();
@@ -268,13 +264,10 @@ fd_backup_cache_scan( fd_backup_cache_t * backup,
   return frag;
 }
 
-/* cache_read_loc is fd_backup_cache_read for a location table:
-   slot_idx is the key's slot, found DIRTY by the scan.  The copy is
-   good if the line was not torn and the slot still names it after the
-   copy (a written back line is freed only after its slot turns clean),
-   so the line held the rooted version throughout.  Its accmeta (the
-   line's binding) gives lamports; the epoch keeps it from being reused
-   while the copy checks the binding. */
+/* cache_read_loc is fd_backup_cache_read for U+L: slot_idx is the
+   key's L slot.  If still RESIDENT and bound to a cache line, copies
+   the line unheld and rechecks *slot == w; otherwise returns MISS so
+   snapzp waits for writeback and hands off to the disk pass. */
 
 static int
 cache_read_loc( fd_backup_cache_t * ctx,
@@ -289,19 +282,19 @@ cache_read_loc( fd_backup_cache_t * ctx,
 
   ulong const * slot = fd_accdb_loc_slot_at( loc, slot_idx );
   ulong         w    = FD_VOLATILE_CONST( *slot );
-  if( FD_UNLIKELY( !fd_accdb_loc_slot_dirty( w ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
-  uint  cidx = (uint)fd_accdb_loc_slot_off( w );
-  ulong cls  = FD_ACCDB_ACC_CIDX_CLASS( cidx );
-  if( FD_UNLIKELY( cls>=FD_ACCDB_CACHE_CLASS_CNT || FD_ACCDB_ACC_CIDX_IDX( cidx )>=ctx->cache_max[ cls ] ) ) return FD_BACKUP_CACHE_ERR_MISS;
-  fd_accdb_cache_line_t const * line = cache_line( ctx, cls, FD_ACCDB_ACC_CIDX_IDX( cidx ) );
-
-  uint a = FD_VOLATILE_CONST( line->acc_idx );
+  if( FD_UNLIKELY( !fd_accdb_loc_slot_resident( w ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  uint a = fd_accdb_loc_slot_acc_idx( w );
   if( FD_UNLIKELY( !fd_backup_accidx_valid( accidx, a ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+
   fd_accdb_accmeta_t const * accmeta = &accidx->acc_pool[ a ];
   if( FD_UNLIKELY( memcmp( accmeta->key.pubkey, pubkey->uc, sizeof(fd_pubkey_t) ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
   ulong d  = FD_VOLATILE_CONST( accmeta->data );
   uint  es = FD_ACCDB_DATA_ES( d );
-  if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) || FD_ACCDB_DATA_CIDX( d )!=cidx ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  uint  cidx = FD_ACCDB_DATA_CIDX( d );
+  ulong cls  = FD_ACCDB_ACC_CIDX_CLASS( cidx );
+  if( FD_UNLIKELY( cls>=FD_ACCDB_CACHE_CLASS_CNT || FD_ACCDB_ACC_CIDX_IDX( cidx )>=ctx->cache_max[ cls ] ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  fd_accdb_cache_line_t const * line = cache_line( ctx, cls, FD_ACCDB_ACC_CIDX_IDX( cidx ) );
   ulong lamports = FD_VOLATILE_CONST( accmeta->lamports );
 
   ulong data_len = (ulong)FD_ACCDB_SIZE_DATA( es );

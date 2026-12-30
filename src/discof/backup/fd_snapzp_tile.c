@@ -552,7 +552,14 @@ accmeta_await_evict( fd_snapzp_t * ctx,
     int done;
     if( fd_backup_accidx_loc( idx ) ) {
       /* acc_idx is the account's location table slot */
-      done = !fd_accdb_loc_slot_dirty( FD_VOLATILE_CONST( *fd_accdb_loc_slot_at( &idx->loc, acc_idx ) ) );
+      ulong w = FD_VOLATILE_CONST( *fd_accdb_loc_slot_at( &idx->loc, acc_idx ) );
+      if( !fd_accdb_loc_slot_resident( w ) ) {
+        done = 1;
+      } else {
+        uint  a          = fd_accdb_loc_slot_acc_idx( w );
+        ulong off_packed = FD_VOLATILE_CONST( idx->acc_pool[ a ].offset_fork );
+        done = FD_ACCDB_OFF_CLEAN( off_packed & FD_ACCDB_OFF_MASK );  /* written back */
+      }
     } else {
       ulong off_packed = FD_VOLATILE_CONST( idx->acc_pool[ acc_idx ].offset_fork );
       done = FD_ACCDB_OFF_CLEAN( off_packed & FD_ACCDB_OFF_MASK );  /* written back */

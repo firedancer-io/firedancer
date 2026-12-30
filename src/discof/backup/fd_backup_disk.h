@@ -83,12 +83,11 @@ fd_snapmk_accparse_hash( fd_backup_accidx_t const * idx,
   return fd_backup_accidx_chain( idx, pubkey );
 }
 
-/* fd_snapmk_accparse_lookup_loc is fd_snapmk_accparse_lookup with a
-   location table (hash[ i ] is record i's loc hash).  A record is
-   claimed by the slot naming its exact file offset (offsets are unique,
-   so no header compare); acc_idx[ i ] is set to that slot's index.  A
-   slot is never a tombstone, and an unrooted record is never named.
-   L is not reclaimed memory, so no epoch is needed. */
+/* fd_snapmk_accparse_lookup_loc is fd_snapmk_accparse_lookup for U+L
+   (hash[ i ] is record i's loc hash).  A record is claimed by the L
+   slot naming file_off[ i ] directly (DISK) or via RESIDENT(a) whose
+   acc_pool[ a ].offset_fork == file_off[ i ].  acc_idx[ i ] becomes
+   that slot's index. */
 
 static inline void
 fd_snapmk_accparse_lookup_loc( fd_snapmk_accparse_t * parse,
@@ -96,15 +95,42 @@ fd_snapmk_accparse_lookup_loc( fd_snapmk_accparse_t * parse,
                                ulong const *          file_off,
                                uint *                 acc_idx,
                                ulong                  cnt ) {
-  fd_accdb_loc_t const * loc = &parse->idx.loc;
+  fd_backup_accidx_t *       idx      = &parse->idx;
+  fd_accdb_loc_t const *     loc      = &idx->loc;
+  fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *idx->epoch_slot ) = FD_VOLATILE_CONST( *idx->epoch );
+  FD_HW_MFENCE();
+
   for( ulong i=0UL; i<cnt; i++ ) {
-    ulong * slot = fd_accdb_loc_find_off( loc, fd_accdb_loc_key_from_hash( loc, hash[ i ] ), file_off[ i ] );
+    fd_accdb_loc_key_t  lk = fd_accdb_loc_key_from_hash( loc, hash[ i ] );
+    fd_accdb_loc_iter_t it[1];
+    ulong * slot = NULL;
+    for( ulong * s=fd_accdb_loc_iter_init( loc, lk, it ); s; s=fd_accdb_loc_iter_next( loc, it ) ) {
+      ulong w = FD_VOLATILE_CONST( *s );
+      if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE ) ) continue;
+      if( fd_accdb_loc_slot_resident( w ) ) {
+        uint a = fd_accdb_loc_slot_acc_idx( w );
+        if( FD_LIKELY( fd_backup_accidx_valid( idx, a ) &&
+                       ( FD_VOLATILE_CONST( acc_pool[ a ].offset_fork ) & FD_ACCDB_OFF_MASK )==file_off[ i ] ) ) {
+          slot = s;
+          break;
+        }
+      } else if( fd_accdb_loc_slot_off( w )==file_off[ i ] ) {
+        slot = s;
+        break;
+      }
+    }
     acc_idx[ i ] = UINT_MAX;
     if( FD_UNLIKELY( !slot ) ) continue;
     uint s = fd_accdb_loc_slot_idx( loc, slot );
     if( FD_UNLIKELY( fd_backup_visited_test_and_set( parse->visited_set, (ulong)s ) ) ) continue;
     acc_idx[ i ] = s;
   }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 }
 
 /* fd_snapmk_accparse_lookup resolves cnt parsed disk records against

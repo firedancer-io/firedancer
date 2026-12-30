@@ -320,6 +320,7 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 
 #define FD_ACCDB_SIZE_EXEC_BIT        (1U<<31)
 #define FD_ACCDB_SIZE_CACHE_VALID_BIT (1U<<30)
+#define FD_ACCDB_SIZE_HOT_BIT         (1U<<29)
 #define FD_ACCDB_SIZE_PD_WRITE_BIT    (1U<<28)
 #define FD_ACCDB_SIZE_UNLINKED_BIT    (1U<<27)
 #define FD_ACCDB_SIZE_MASK            ((1U<<27)-1U)
@@ -327,6 +328,7 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_SIZE_DATA(packed)    ((packed) & FD_ACCDB_SIZE_MASK)
 #define FD_ACCDB_SIZE_EXEC(packed)    (!!((packed) & FD_ACCDB_SIZE_EXEC_BIT))
 #define FD_ACCDB_SIZE_CACHE_VALID(p)  (!!((p) & FD_ACCDB_SIZE_CACHE_VALID_BIT))
+#define FD_ACCDB_SIZE_HOT(p)          (!!((p) & FD_ACCDB_SIZE_HOT_BIT))
 #define FD_ACCDB_SIZE_PD_WRITE(p)     (!!((p) & FD_ACCDB_SIZE_PD_WRITE_BIT))
 #define FD_ACCDB_SIZE_UNLINKED(p)     (!!((p) & FD_ACCDB_SIZE_UNLINKED_BIT))
 
@@ -421,7 +423,7 @@ fd_accdb_acc_xchg_offset( fd_accdb_accmeta_t * acc,
 
 struct fd_accdb_cache_line {
   uint  acc_idx;
-  uint  slot_idx; /* location table slot index of the rooted version bound here, UINT_MAX if none (a hint) */
+  uint  _pad0;
   ulong seq;
   uchar state;
   uchar hot;      /* CLOCK hint: set by hits (only if clear), spent by the sweep */
@@ -642,7 +644,7 @@ struct fd_accdb_shmem_private {
   ulong acc_max;        /* acc_pool capacity (R) */
   ulong loc_bkt_cnt;    /* location table buckets, 0 if L is off */
   ulong loc_off;        /* location table, from shmem base */
-  ulong loc_hint_off;   /* 2 uints per acc_pool element: L slot index found by an incremental load (UINT_MAX none) and that record's size; 0 if L is off */
+  int   loc_hint_active; /* 1 while cache_region[0] holds incremental snapshot loc hints (slot_idx, rec_sz per acc_pool ele) */
   ulong chunk_max;
 
   /* Hard upper bound on concurrent joiners, set at construction.

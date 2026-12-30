@@ -31,13 +31,13 @@ setup( int * out_fd,
   ulong writes         = 4096UL;
   ulong partition_cnt  = 64UL;
   ulong partition_sz   = 1UL<<26;   /* 64 MiB: compaction sees several */
-  ulong cache_fp       = 32UL<<20;
-  ulong fp = fd_accdb_shmem_footprint( max_accounts, index_cache_max, max_live_slots, writes, partition_cnt, cache_fp, 2UL, g_joiner_cnt, 0UL );
+  ulong cache_fp       = 42UL<<20;
+  ulong fp = fd_accdb_shmem_footprint( max_accounts, index_cache_max, max_live_slots, writes, partition_cnt, cache_fp, 1UL, g_joiner_cnt, 0UL );
   FD_TEST( fp );
   void * mem = aligned_alloc( fd_accdb_shmem_align(), fp );
   FD_TEST( mem );
   g_shmem = fd_accdb_shmem_join( fd_accdb_shmem_new( mem, max_accounts, index_cache_max, max_live_slots, writes,
-                                                     partition_cnt, partition_sz, cache_fp, 2UL, 0, 42UL, g_joiner_cnt, 0UL ) );
+                                                     partition_cnt, partition_sz, cache_fp, 1UL, 0, 42UL, g_joiner_cnt, 0UL ) );
   FD_TEST( g_shmem );
   void * lmem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( max_live_slots, 1 ) );
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( lmem, g_shmem, fd, 0UL, NULL, NULL, 0UL, 1 ) );
@@ -302,10 +302,10 @@ test_snapshot( void ) {
     for( ulong k=0UL; k<cnt; k++ ) FD_TEST( res[ k ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
     for( ulong k=0UL; k<cnt; k++ ) ver[ idx[ k ] ] = 2UL;
   }
-  fd_accdb_snapshot_load_end( accdb );
   ulong hint0 = fd_accdb_shmetrics( accdb )->loc_root_hint_hit;
   fd_accdb_advance_root( accdb, inc );
   bg( accdb );
+  fd_accdb_snapshot_load_end( accdb );
   ulong hints = fd_accdb_shmetrics( accdb )->loc_root_hint_hit - hint0;
   FD_LOG_NOTICE(( "incremental root: %lu slots from the load's hint", hints ));
   FD_TEST( hints>0UL );   /* every incremental key was found in L at load: no root-time L search */
