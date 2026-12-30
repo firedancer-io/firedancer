@@ -1931,9 +1931,9 @@ kept_sweep( fd_accdb_t * accdb ) {
   ulong end       = fd_ulong_min( shmem->kept_scan + KEPT_SWEEP_SCAN, chain_cnt );
   ulong freed     = 0UL;
   while( shmem->kept_scan<end && freed<KEPT_SWEEP_BATCH ) {
-    uint map_idx = (uint)(shmem->kept_scan++);
+    uint map_idx = (uint)shmem->kept_scan;
     uint acc     = FD_VOLATILE_CONST( accdb->acc_map[ map_idx ] );
-    while( acc!=UINT_MAX ) {
+    while( acc!=UINT_MAX && freed<KEPT_SWEEP_BATCH ) {
       fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ acc ];
       uint                       next = FD_VOLATILE_CONST( m->map.next );
       if( FD_UNLIKELY( fd_accdb_acc_snap_only( m ) ) ) {
@@ -1943,6 +1943,7 @@ kept_sweep( fd_accdb_t * accdb ) {
       }
       acc = next;
     }
+    if( acc==UINT_MAX ) shmem->kept_scan++;
   }
   if( shmem->kept_scan>=chain_cnt ) {
     shmem->kept_overflow = 0;

@@ -2474,6 +2474,27 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( !ctx->snapmk.active && ctx->snapmk.base_slot==ULONG_MAX );
   FD_TEST( ctx->snapmk.next_full_block_height==b7->f.block_height+200UL );
 
+  /* If next_full_block_height is already overdue (<= current root height),
+     a cancelled full re-arms from the current root rather than keeping the
+     stale deadline. */
+  ctx->snapmk.active                 = 1;
+  ctx->snapmk.incremental            = 0;
+  ctx->snapmk.next_full_block_height = b7->f.block_height;
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 108UL, .err = FD_BACKUP_ERR_CANCELLED };
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( ctx->snapmk.next_full_block_height==b7->f.block_height+200UL );
+
+  /* Immediate admin snapshot while accdb is still in DONE returns BUSY
+     without pinning the bank. */
+  ctx->is_booted           = 1;
+  ctx->admin_out_idx       = ctx->slot_out->idx;
+  mock_accdb_snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_DONE;
+  ulong admin_seq0 = test_stem_seqs[ ctx->admin_out_idx ];
+  admin_snap_create( ctx, test_stem, 0UL );
+  FD_TEST( !ctx->snapmk.active && !ctx->snapmk.bank_held && !b7->refcnt );
+  FD_TEST( test_stem_seqs[ ctx->admin_out_idx ]==admin_seq0+1UL );
+  mock_accdb_snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
 

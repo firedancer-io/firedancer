@@ -4497,7 +4497,12 @@ snapmk_done( fd_replay_tile_t *  ctx,
                        err==FD_BACKUP_ERR_NO_USABLE_FILE ) ) ) {
       fd_bank_t * root_bank = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx );
       ulong backoff = fd_ulong_min( ctx->snapmk.full_interval_blocks, 200UL );
-      if( FD_LIKELY( root_bank ) ) ctx->snapmk.next_full_block_height = fd_ulong_min( ctx->snapmk.next_full_block_height, root_bank->f.block_height + backoff );
+      if( FD_LIKELY( root_bank ) ) {
+        ulong now   = root_bank->f.block_height;
+        ulong retry = now + backoff;
+        ulong old   = ctx->snapmk.next_full_block_height;
+        ctx->snapmk.next_full_block_height = old>now ? fd_ulong_min( old, retry ) : retry;
+      }
     }
   }
 
@@ -4615,8 +4620,9 @@ admin_snap_create( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) {
-    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
+  if( FD_UNLIKELY( ctx->snapmk.active ||
+                   fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb_shmem ) )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating or cleaning up another snapshot. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
     return;
   }
