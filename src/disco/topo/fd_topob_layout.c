@@ -26,7 +26,7 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "backt",  ALWAYS                       },
   { "benchg", ALWAYS|THRUPUT               },
   { "benchs", ALWAYS|THRUPUT               },
-  { "net",    ALWAYS                       },
+  { "xdp",    ALWAYS                       },
   { "mlx5",   ALWAYS                       },
   { "iavf",   ALWAYS|PIN_EFF               },
   { "sock",   ALWAYS                       },
@@ -574,9 +574,9 @@ static ulong
 smt_rank( fd_topo_tile_t const * tile,
           ulong                  execrp_floor,
           int                    replay_first ) {
-  static char const * const T4[] = { "votor", "shred", "net", "mlx5", "sock", "accdb", NULL };
+  static char const * const T4[] = { "votor", "shred", "xdp", "mlx5", "sock", "accdb", NULL };
   static char const * const T5[] = { "repair", NULL };
-  static char const * const T6[] = { "execle", "dedup", "sign", "resolv", "quic", "verify", "bundle", "shred", "net", "mlx5", "sock", NULL };
+  static char const * const T6[] = { "execle", "dedup", "sign", "resolv", "quic", "verify", "bundle", "shred", "xdp", "mlx5", "sock", NULL };
   static char const * const T7[] = { "gui", "rpc", "event", "rserve", "gossip", "gossvf", NULL };
 
   char const * name = tile->name;

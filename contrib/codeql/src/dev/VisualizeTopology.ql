@@ -47,7 +47,7 @@ class InLink extends FunctionCall {
     (
     this.getTarget().hasName("fd_topos_tile_in_net") and
     name = this.getArgument(2).(StringLiteral).getValue() and
-    in_tile = "net" and /* leaving aside the sock alternative */
+    in_tile = "xdp" and /* leaving aside the sock alternative */
     inTopology(this.getLocation())
     )
   }
@@ -71,7 +71,7 @@ class OutLink extends FunctionCall {
     (
     this.getTarget().hasName("fd_topos_net_rx_link") and
     name = this.getArgument(1).(StringLiteral).getValue() and
-    out_tile = "net" and /* leaving aside the sock alternative */
+    out_tile = "xdp" and /* leaving aside the sock alternative */
     inTopology(this.getLocation())
     )
   }

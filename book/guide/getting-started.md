@@ -276,8 +276,8 @@ systemd --switched-root --system --deserialize=51
               ├─gui:0 run1 gui 0 --pipe-fd 61 --config-fd 0
               ├─ipecho:0 run1 ipecho 0 --pipe-fd 8 --config-fd 0
               ├─metric:0 run1 metric 0 --pipe-fd 6 --config-fd 0
-              ├─net:0 run1 net 0 --pipe-fd 11 --config-fd 0
-              ├─net:1 run1 net 1 --pipe-fd 12 --config-fd 0
+              ├─xdp:0 run1 xdp 0 --pipe-fd 11 --config-fd 0
+              ├─xdp:1 run1 xdp 1 --pipe-fd 12 --config-fd 0
               ├─netlnk:0 run1 netlnk 0 --pipe-fd 5 --config-fd 0
               ├─pack:0 run1 pack 0 --pipe-fd 53 --config-fd 0
               ├─motor:0 run1 motor 0 --pipe-fd 56 --config-fd 0

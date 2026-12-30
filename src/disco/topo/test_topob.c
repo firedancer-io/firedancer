@@ -353,7 +353,7 @@ static tile_spec_t const FIREDANCER_TILES[] = {
   { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
   { "admin",  1 },
   /* ordered tiles (35) */
-  { "net",    2 }, { "quic",   1 }, { "verify", 6 }, { "dedup",  1 },
+  { "xdp",    2 }, { "quic",   1 }, { "verify", 6 }, { "dedup",  1 },
   { "resolv", 1 }, { "pack",   1 }, { "execle", 2 }, { "motor",  1 },
   { "shred",  1 }, { "sign",   2 }, { "gui",    1 }, { "gossvf", 2 },
   { "gossip", 1 }, { "repair", 1 }, { "replay", 1 }, { "execrp",10 },
@@ -368,7 +368,7 @@ static tile_spec_t const FIREDANCER_EFF_TILES[] = {
   { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
   { "admin",  1 }, { "waker",  1 },
   { "mwaitx", 1 },
-  { "net",    2 }, { "quic",   1 }, { "verify", 6 }, { "dedup",  1 },
+  { "xdp",    2 }, { "quic",   1 }, { "verify", 6 }, { "dedup",  1 },
   { "resolv", 1 }, { "pack",   1 }, { "execle", 2 }, { "motor",  1 },
   { "shred",  1 }, { "sign",   2 }, { "gui",    1 }, { "gossvf", 2 },
   { "gossip", 1 }, { "repair", 1 }, { "replay", 1 }, { "execrp",10 },
@@ -399,7 +399,7 @@ static tile_spec_t const FIREDANCER_EFF_TILES[] = {
 
 static char const * const FD_SKIP_HT[] = {
   /* phys cores 0-35 (ALWAYS 1-22, POST_START 23-35) */
-  /*  0 */ __,        /*  1 */ "net",     /*  2 */ "net",     /*  3 */ "quic",
+  /*  0 */ __,        /*  1 */ "xdp",     /*  2 */ "xdp",     /*  3 */ "quic",
   /*  4 */ "verify",  /*  5 */ "verify",  /*  6 */ "verify",  /*  7 */ "verify",
   /*  8 */ "verify",  /*  9 */ "verify",  /* 10 */ "dedup",   /* 11 */ "resolv",
   /* 12 */ "pack",    /* 13 */ "sign",    /* 14 */ "sign",    /* 15 */ "shred",
@@ -416,7 +416,7 @@ static char const * const FD_SKIP_HT[] = {
    cache topology) keeps the sequential layout.                           */
 
 static char const * const FD_EFF_SKIP_HT[] = {
-  /*  0 */ __,        /*  1 */ "net",     /*  2 */ "net",     /*  3 */ "quic",
+  /*  0 */ __,        /*  1 */ "xdp",     /*  2 */ "xdp",     /*  3 */ "quic",
   /*  4 */ "verify",  /*  5 */ "verify",  /*  6 */ "verify",  /*  7 */ "verify",
   /*  8 */ "verify",  /*  9 */ "verify",  /* 10 */ "dedup",   /* 11 */ "resolv",
   /* 12 */ "pack",    /* 13 */ "sign",    /* 14 */ "sign",    /* 15 */ "shred",
@@ -432,12 +432,12 @@ static char const * const FD_EFF_SKIP_HT[] = {
 /* ---- Firedancer efficient mode, 48x2 in 8 L3 domains of 6 cores --------
    Core 0 is blocked so L3 0 has 5 free cores and the hot pinned tiles
    start in L3 1: mwaitx, replay and execrp fill L3 1-2.  The other
-   ALWAYS tiles then take the free cores in sequence (net, quic and
+   ALWAYS tiles then take the free cores in sequence (xdp, quic and
    verify fill L3 0 first), the POST_START tiles last.  Floating tiles
    are not packed: their cpu_idx only picks a NUMA node.               */
 
 static char const * const FD_EFF_48X2_L3[] = {
-  /*  0 */ __,        /*  1 */ "net",     /*  2 */ "net",     /*  3 */ "quic",
+  /*  0 */ __,        /*  1 */ "xdp",     /*  2 */ "xdp",     /*  3 */ "quic",
   /*  4 */ "verify",  /*  5 */ "verify",  /*  6 */ "mwaitx",  /*  7 */ "replay",
   /*  8 */ "execrp",  /*  9 */ "execrp",  /* 10 */ "execrp",  /* 11 */ "execrp",
   /* 12 */ "execrp",  /* 13 */ "execrp",  /* 14 */ "execrp",  /* 15 */ "execrp",
@@ -456,7 +456,7 @@ static char const * const FD_EFF_48X2_L3[] = {
 
 static char const * const FD_48X2_L3_PERF[] = {
   /*  0 */ __,        /*  1 */ "pack",    /*  2 */ "motor",   /*  3 */ "execle",
-  /*  4 */ "execle",  /*  5 */ "net",     /*  6 */ "net",     /*  7 */ "quic",
+  /*  4 */ "execle",  /*  5 */ "xdp",     /*  6 */ "xdp",     /*  7 */ "quic",
   /*  8 */ "verify",  /*  9 */ "verify",  /* 10 */ "verify",  /* 11 */ "verify",
   /* 12 */ "verify",  /* 13 */ "verify",  /* 14 */ "dedup",   /* 15 */ "resolv",
   /* 16 */ "sign",    /* 17 */ "sign",    /* 18 */ "shred",   /* 19 */ "gui",
@@ -469,10 +469,10 @@ static char const * const FD_48X2_L3_PERF[] = {
 
 /* ---- Firedancer 24×2  (no skip HT, 35 tiles > 23 physical cores) ------
    12 cores shared: pack and motor alone, execrp:0..8 whole, replay, votor,
-   shred and net:0 next to cold tiles.                                    */
+   shred and xdp:0 next to cold tiles.                                    */
 
 static char const * const FD_24X2[] = {
-  /*  0 */ __,       /*  1 */ "net",    /*  2 */ "net",    /*  3 */ "quic",
+  /*  0 */ __,       /*  1 */ "xdp",    /*  2 */ "xdp",    /*  3 */ "quic",
   /*  4 */ "verify", /*  5 */ "verify", /*  6 */ "verify", /*  7 */ "resolv",
   /*  8 */ "pack",   /*  9 */ "sign",   /* 10 */ "shred",  /* 11 */ "gui",
   /* 12 */ "gossvf", /* 13 */ "execle", /* 14 */ "motor",  /* 15 */ "execrp",
@@ -490,7 +490,7 @@ static char const * const FD_24X2[] = {
    5 cores shared, no core left idle.                                     */
 
 static char const * const FD_32X2[] = {
-  /*  0 */ __,       /*  1 */ "net",    /*  2 */ "net",    /*  3 */ "quic",
+  /*  0 */ __,       /*  1 */ "xdp",    /*  2 */ "xdp",    /*  3 */ "quic",
   /*  4 */ "verify", /*  5 */ "verify", /*  6 */ "verify", /*  7 */ "verify",
   /*  8 */ "verify", /*  9 */ "dedup",  /* 10 */ "resolv", /* 11 */ "pack",
   /* 12 */ "sign",   /* 13 */ "sign",   /* 14 */ "shred",  /* 15 */ "gossvf",
@@ -513,7 +513,7 @@ static tile_spec_t const FD_FEWER_TILES[] = {
   { "netlnk", 1 },
   { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
   { "admin",  1 },
-  { "net",    2 }, { "quic",   1 }, { "verify", 2 }, { "dedup",  1 },
+  { "xdp",    2 }, { "quic",   1 }, { "verify", 2 }, { "dedup",  1 },
   { "resolv", 1 }, { "pack",   1 }, { "execle", 2 }, { "motor",  1 },
   { "shred",  1 }, { "sign",   2 }, { "gui",    1 }, { "gossvf", 2 },
   { "gossip", 1 }, { "repair", 1 }, { "replay", 1 }, { "execrp", 4 },
@@ -523,7 +523,7 @@ static tile_spec_t const FD_FEWER_TILES[] = {
 
 static char const * const FD_32X2_FEWER[] = {
   /* skip_ht: ALWAYS on cores 1..18, POST_START on cores 19..26 */
-  /*  0 */ __,        /*  1 */ "net",     /*  2 */ "net",     /*  3 */ "quic",
+  /*  0 */ __,        /*  1 */ "xdp",     /*  2 */ "xdp",     /*  3 */ "quic",
   /*  4 */ "verify",  /*  5 */ "verify",  /*  6 */ "dedup",   /*  7 */ "resolv",
   /*  8 */ "pack",    /*  9 */ "sign",    /* 10 */ "sign",    /* 11 */ "shred",
   /* 12 */ "gui",     /* 13 */ "gossvf",  /* 14 */ "gossvf",  /* 15 */ "gossip",
@@ -537,7 +537,7 @@ static char const * const FD_32X2_FEWER[] = {
    blocklist = "0h,5h" → {0,32,5,37}. 30 phys avail. 35 tiles > 30.     */
 
 static char const * const FD_32X2_EXTRA_BL[] = {
-  /*  0 */ __,       /*  1 */ "net",    /*  2 */ "net",    /*  3 */ "quic",
+  /*  0 */ __,       /*  1 */ "xdp",    /*  2 */ "xdp",    /*  3 */ "quic",
   /*  4 */ "verify", /*  5 */ __,       /*  6 */ "verify", /*  7 */ "verify",
   /*  8 */ "verify", /*  9 */ "dedup",  /* 10 */ "resolv", /* 11 */ "pack",
   /* 12 */ "sign",   /* 13 */ "sign",   /* 14 */ "shred",  /* 15 */ "gossvf",
@@ -968,7 +968,7 @@ FD_UNIT_TEST( test_tile_uses_dedup ) {
 static tile_spec_t const FIREDANCER_SNAP_EFF_TILES[] = {
   { "netlnk", 1 }, { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
   { "admin",  1 }, { "waker",  1 }, { "mwaitx", 1 },
-  { "net",    1 }, { "quic",   1 }, { "verify", 3 }, { "dedup",  1 }, { "resolv", 1 },
+  { "xdp",    1 }, { "quic",   1 }, { "verify", 3 }, { "dedup",  1 }, { "resolv", 1 },
   { "pack",   1 }, { "execle", 2 }, { "motor",  1 }, { "shred",  1 }, { "sign",   1 },
   { "gui",    1 }, { "gossvf", 1 }, { "gossip", 1 }, { "repair", 1 }, { "replay", 1 },
   { "accdb",  1 }, { "execrp",10 }, { "votor",  1 },
@@ -998,7 +998,7 @@ FD_UNIT_TEST( test_genesi_floats_l3_exact_fit ) {
 
 /* Every class table row has exactly one phase */
 FD_UNIT_TEST( test_tile_class_phase ) {
-  char const * names[] = { "net", "snapin", "execrp", "genesi", "pack", "motor", "l4swap", "bogus" };
+  char const * names[] = { "xdp", "snapin", "execrp", "genesi", "pack", "motor", "l4swap", "bogus" };
   uint const   exp  [] = { FD_TOPOB_TILE_ALWAYS, FD_TOPOB_TILE_STARTUP, FD_TOPOB_TILE_POSTSTART, FD_TOPOB_TILE_FLOATING,
                            FD_TOPOB_TILE_ALWAYS, FD_TOPOB_TILE_POSTSTART, FD_TOPOB_TILE_FLOATING, 0U };
   for( ulong i=0UL; i<sizeof(names)/sizeof(names[0]); i++ ) FD_TEST( ( fd_topob_tile_class( names[ i ] ) & FD_TOPOB_TILE_PHASE )==exp[ i ] );
@@ -1038,7 +1038,7 @@ FD_UNIT_TEST( test_isolated_floaters ) {
         if( !efficient ) FD_TEST( tile->cpu_idx==before[ i ] );
         moved += (ulong)( tile->cpu_idx!=before[ i ] );
       }
-      if( efficient ) FD_TEST( moved ); /* net:1 and quic sat on 2 and 3 */
+      if( efficient ) FD_TEST( moved ); /* xdp:1 and quic sat on 2 and 3 */
     }
   }
 }
@@ -1386,7 +1386,7 @@ make_cpus_shape( fd_topo_cpus_t * cpus,
    bundles (mainnet configuration). */
 
 static tile_spec_t const MAINNET_TILES[] = {
-  { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 },
+  { "netlnk", 1 }, { "xdp",    2 }, { "metric", 1 }, { "diag",   1 },
   { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 },
   { "genesi", 1 }, { "ipecho", 1 }, { "gossvf", 1 }, { "gossip", 1 },
   { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
@@ -1400,7 +1400,7 @@ static tile_spec_t const MAINNET_TILES[] = {
 
 /* Operator sizing still seen on small boxes */
 static tile_spec_t const MAINNET_WIDE_TILES[] = {
-  { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 },
+  { "netlnk", 1 }, { "xdp",    2 }, { "metric", 1 }, { "diag",   1 },
   { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 },
   { "genesi", 1 }, { "ipecho", 1 }, { "gossvf", 2 }, { "gossip", 1 },
   { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
@@ -1621,7 +1621,7 @@ FD_UNIT_TEST( test_smt_budget_sweep ) {
    execle:0-5 paired in one L3, execle:6-7 paired in the next */
 FD_UNIT_TEST( test_group_l3_bench_9474f ) {
   static tile_spec_t const BENCH_TILES[] = {
-    { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
+    { "netlnk", 1 }, { "xdp",    2 }, { "metric", 1 }, { "diag",   1 }, { "genesi", 1 }, { "ipecho", 1 },
     { "gossvf", 1 }, { "gossip", 1 }, { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
     { "accdb",  1 }, { "execrp", 1 }, { "votor",  1 }, { "quic",   2 }, { "verify",32 }, { "dedup",  1 },
     { "resolv", 1 }, { "pack",   1 }, { "execle", 8 }, { "motor",  1 }, { "sign",   2 }, { "rpc",    1 },
@@ -1655,7 +1655,7 @@ FD_UNIT_TEST( test_group_l3_bench_9474f ) {
    them off isolated CPUs */
 FD_UNIT_TEST( test_smt_budget_efficient_isolcpus ) {
   static tile_spec_t const MAINNET_EFF_TILES[] = {
-    { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 }, { "waker",  1 }, { "mwaitx", 1 },
+    { "netlnk", 1 }, { "xdp",    2 }, { "metric", 1 }, { "diag",   1 }, { "waker",  1 }, { "mwaitx", 1 },
     { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 }, { "genesi", 1 }, { "ipecho", 1 },
     { "gossvf", 1 }, { "gossip", 1 }, { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
     { "accdb",  1 }, { "execrp",10 }, { "votor",  1 }, { "quic",   1 }, { "verify", 3 },
@@ -1668,7 +1668,7 @@ FD_UNIT_TEST( test_smt_budget_efficient_isolcpus ) {
   FD_TEST( layout_shape_ok( cpus, MAINNET_EFF_TILES, BLOCKLIST_0H( 32 ), 1 ) );
 }
 
-/* 24x2 mainnet: replay, votor, shred:0, net:0 and accdb get a cold
+/* 24x2 mainnet: replay, votor, shred:0, xdp:0 and accdb get a cold
    sibling or none, no two different AVX heavy kinds share, and 7
    execrp stay whole like on main */
 FD_UNIT_TEST( test_smt_budget_24x2_partners ) {
@@ -1692,7 +1692,7 @@ FD_UNIT_TEST( test_smt_budget_24x2_partners ) {
       fd_topo_tile_t const * b = &topo->tiles[ j ];
       if( j==i || b->cpu_idx!=cpus->cpu[ a->cpu_idx ].sibling || fd_topob_tile_priority_type( b )==FD_TOPOB_PRIORITY_STARTUP ) continue;
       int protect   = !strcmp( a->name, "replay" ) || !strcmp( a->name, "votor" ) || !strcmp( a->name, "accdb" ) ||
-                      ( !a->kind_id && ( !strcmp( a->name, "shred" ) || !strcmp( a->name, "net" ) ) );
+                      ( !a->kind_id && ( !strcmp( a->name, "shred" ) || !strcmp( a->name, "xdp" ) ) );
       int b_cold = name_in( b->name, cold ) && ( strcmp( b->name, "sign" ) || b->kind_id );
       if( protect ) FD_TEST( b_cold );
       if( strcmp( a->name, b->name ) ) FD_TEST( !( name_in( a->name, avx ) && name_in( b->name, avx ) ) );

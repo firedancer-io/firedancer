@@ -14,7 +14,7 @@ tile are,
 
 | Tile   | Description |
 |--------|-------------|
-| `net`  | Sends and receives network packets from the network device |
+| `xdp`  | Sends and receives network packets from the network device |
 | `quic` | Receives transactions from clients |
 | `verify` | Verifies cryptographic signatures on incoming transactions, filtering invalid ones |
 | `dedup` | Checks for and filters out duplicated incoming transactions |
@@ -66,7 +66,7 @@ file:
 
 :::
 
-Tile counts for `net`, `quic`, `verify`, `resolv`, `gossvf`, `execle`,
+Tile counts for `xdp`, `quic`, `verify`, `resolv`, `gossvf`, `execle`,
 `execrp`, `shred`, and `sign` are configurable. Optional tiles like
 `gui` and `rpc` can also be enabled or disabled.
 
@@ -80,7 +80,7 @@ adjustable tiles, along with recommendations for `mainnet`:
 
 | Tile     | Default         | Notes |
 |----------|-----------------|-------|
-| `net`    | 2               | Handles >1M TPS per tile. Designed to scale out for future network conditions, but there is no need to run more than 1 net tile at the moment on `mainnet-beta` |
+| `xdp`    | 2               | Handles >1M TPS per tile. Designed to scale out for future network conditions, but there is no need to run more than 1 XDP tile at the moment on `mainnet-beta` |
 | `quic`   | 1               | Handles >1M TPS per tile. Designed to scale out for future network conditions, but there is no need to run more than 1 QUIC tile at the moment on `mainnet-beta` |
 | `verify` | 3               | Handles 20-40k TPS per tile. Recommend running many verify tiles, as signature verification is the primary bottleneck of the application |
 | `execle` | 2               | Handles 20-40k TPS per tile, with diminishing returns from adding more tiles. Designed to scale out for future network conditions, but 4 tiles is enough to handle current `mainnet-beta` conditions. Can be increased further when benchmarking to test future network performance |

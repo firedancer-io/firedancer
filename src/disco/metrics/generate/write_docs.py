@@ -40,7 +40,7 @@ def write_docs(metrics: Metrics):
 
         for tile in Tile:
             if tile in metrics.tiles:
-                f.write(f'\n## {tile.name.capitalize()} Tile\n')
+                f.write(f'\n## {tile.kind.capitalize()} Tile\n')
                 f.write('\n<div class="metrics">\n\n')
                 f.write('| Metric | Type | Description |\n')
                 f.write('|--------|------|-------------|\n')

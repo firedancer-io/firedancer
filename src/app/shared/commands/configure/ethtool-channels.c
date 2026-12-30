@@ -41,11 +41,11 @@ init_device( char const *        device,
              uint                device_cnt ) {
   FD_TEST( dedicated_mode || strict );
 
-  uint const net_tile_cnt = config->layout.net_tile_count;
-  if( FD_UNLIKELY( net_tile_cnt%device_cnt!=0 ) ) {
-    FD_LOG_ERR(( "net tile count %u must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", net_tile_cnt, device_cnt ));
+  uint const xdp_tile_cnt = config->layout.net_tile_count;
+  if( FD_UNLIKELY( xdp_tile_cnt%device_cnt!=0 ) ) {
+    FD_LOG_ERR(( "XDP tile count %u must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", xdp_tile_cnt, device_cnt ));
   }
-  uint const queue_cnt = net_tile_cnt / device_cnt;
+  uint const queue_cnt = xdp_tile_cnt / device_cnt;
 
   fd_ethtool_ioctl_t ioc __attribute__((cleanup(fd_ethtool_ioctl_fini)));
   if( FD_UNLIKELY( &ioc != fd_ethtool_ioctl_init( &ioc, device ) ) )
@@ -96,13 +96,13 @@ init_device( char const *        device,
       else         return 1;
     }
 
-    /* Remove a queue from the rxfh table for each net tile. */
+    /* Remove a queue from the rxfh table for each XDP tile. */
     uint rxfh_queue_cnt;
     FD_TEST( 0==fd_ethtool_ioctl_rxfh_get_queue_cnt( &ioc, &rxfh_queue_cnt ) );
     if( FD_UNLIKELY( queue_cnt>=rxfh_queue_cnt ) ) {
-      if( strict ) FD_LOG_ERR(( "error configuring network device (%s), too many net tiles %u for queue count %u.  "
-                                "Try `net.xdp.rss_queue_mode=\"simple\"` or reduce net tile count",
-                                device, net_tile_cnt, rxfh_queue_cnt ));
+      if( strict ) FD_LOG_ERR(( "error configuring network device (%s), too many XDP tiles %u for queue count %u.  "
+                                "Try `net.xdp.rss_queue_mode=\"simple\"` or reduce XDP tile count",
+                                device, xdp_tile_cnt, rxfh_queue_cnt ));
       else         return 1;
     }
     if( FD_UNLIKELY( 0!=fd_ethtool_ioctl_rxfh_set_suffix( &ioc, queue_cnt ) ) ) {
@@ -111,7 +111,7 @@ init_device( char const *        device,
     }
 
     /* Add a ntuple rule for each listening destination port.  If there
-       are multiple net tiles, create a group of rules for each tile. */
+       are multiple XDP tiles, create a group of rules for each tile. */
     int ntuple_error = 0;
     ushort ports[ FD_NET_RX_PROTO_CNT ];
     uint port_cnt = configure_udp_ports( config, ports );
@@ -208,11 +208,11 @@ check_device_is_configured( char const *        device,
                             fd_config_t const * config,
                             int                 dedicated_mode,
                             uint                device_cnt ) {
-  uint const net_tile_cnt = config->layout.net_tile_count;
-  if( FD_UNLIKELY( net_tile_cnt%device_cnt!=0 ) ) {
-    FD_LOG_ERR(( "net tile count %u must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", net_tile_cnt, device_cnt ));
+  uint const xdp_tile_cnt = config->layout.net_tile_count;
+  if( FD_UNLIKELY( xdp_tile_cnt%device_cnt!=0 ) ) {
+    FD_LOG_ERR(( "XDP tile count %u must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", xdp_tile_cnt, device_cnt ));
   }
-  uint const queue_cnt = net_tile_cnt / device_cnt;
+  uint const queue_cnt = xdp_tile_cnt / device_cnt;
 
   fd_ethtool_ioctl_t ioc __attribute__((cleanup(fd_ethtool_ioctl_fini)));
   if( FD_UNLIKELY( &ioc != fd_ethtool_ioctl_init( &ioc, device ) ) )

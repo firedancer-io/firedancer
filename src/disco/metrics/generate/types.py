@@ -61,6 +61,11 @@ class Tile(Enum):
     MOTOR = 110
     SOLCAP = 111
 
+    @property
+    def kind(self):
+        # Keep the existing net_* metrics and metrics_net event schema for XDP.
+        return "xdp" if self is Tile.NET else self.name.lower()
+
 class MetricType(Enum):
     COUNTER = 0
     GAUGE = 1

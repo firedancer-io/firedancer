@@ -141,16 +141,16 @@ policy.
 So, if there are 2 net tiles, 3 quic tiles, and 1 shred tile, the
 following RX links exist.
 
-- `net:0` → `quic`
-- `net:0` → `shred`
-- `net:1` → `quic`
-- `net:1` → `shred`
+- `xdp:0` → `quic`
+- `xdp:0` → `shred`
+- `xdp:1` → `quic`
+- `xdp:1` → `shred`
 
 There is one UMEM dcache object per net tile.  All RX mcaches of each
 net tile share that same dcache.
 
-- `net:0` → `UMEM:0`
-- `net:1` → `UMEM:1`
+- `xdp:0` → `UMEM:0`
+- `xdp:1` → `UMEM:1`
 
 ### UMEM region
 
@@ -426,7 +426,7 @@ The net tile moves completed frames back to the free ring.
 
 ## Loopback
 
-The first net tile (`net:0`) sets up XDP on the loopback device, for
+The first XDP tile (`xdp:0`) sets up XDP on the loopback device, for
 two main reasons:
 
 * For testing and development.

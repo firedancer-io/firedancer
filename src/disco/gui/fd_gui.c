@@ -55,7 +55,7 @@ fd_gui_build_tile_order( fd_gui_t * gui ) {
 
   char const * const tile_display_order[] = {
     "gossvf", "gossip", "snapct", "snapld", "snapdc", "snapin",
-    "net", "shred", "repair", "replay", "execrp", "votor", "sign",
+    "xdp", "shred", "repair", "replay", "execrp", "votor", "sign",
     "quic", "verify", "dedup", "pack", "execle"
   };
 
@@ -248,7 +248,7 @@ fd_gui_new( void *                   shmem,
   gui->summary.sock_tile_cnt   = fd_topo_tile_name_cnt( gui->topo, "sock"   );
   gui->summary.mlx5_tile_cnt   = fd_topo_tile_name_cnt( gui->topo, "mlx5"   );
   gui->summary.iavf_tile_cnt   = fd_topo_tile_name_cnt( gui->topo, "iavf"   );
-  gui->summary.net_tile_cnt    = fd_topo_tile_name_cnt( gui->topo, "net"    );
+  gui->summary.xdp_tile_cnt    = fd_topo_tile_name_cnt( gui->topo, "xdp"    );
   gui->summary.quic_tile_cnt   = fd_topo_tile_name_cnt( gui->topo, "quic"   );
   gui->summary.verify_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "verify" );
   gui->summary.resolv_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "resolv" );
@@ -827,7 +827,7 @@ fd_gui_network_stats_snap( fd_gui_t *               gui,
   cur->out.tpu     = 0UL;
   cur->out.votor   = 0UL;
   cur->in.votor    = 0UL;
-  fd_gui_network_stats_snap_egress( topo, "net",  cur );
+  fd_gui_network_stats_snap_egress( topo, "xdp",  cur );
   fd_gui_network_stats_snap_egress( topo, "sock", cur );
   fd_gui_network_stats_snap_egress( topo, "mlx5", cur );
   fd_gui_network_stats_snap_egress( topo, "iavf", cur );
@@ -1374,7 +1374,7 @@ fd_gui_txn_waterfall_snap( fd_gui_t *               gui,
     cur->out.quic_frag_drop   += quic_metrics[ MIDX( COUNTER, QUIC, TXN_REASSEMBLY_EVICTED     ) ];
     cur->out.quic_frag_drop   += quic_metrics[ MIDX( COUNTER, QUIC, TXN_REASSEMBLY_CONN_LIMIT_EVICTED ) ];
 
-    for( ulong j=0UL; j<gui->summary.sock_tile_cnt+gui->summary.net_tile_cnt+gui->summary.mlx5_tile_cnt+gui->summary.iavf_tile_cnt; j++ ) {
+    for( ulong j=0UL; j<gui->summary.sock_tile_cnt+gui->summary.xdp_tile_cnt+gui->summary.mlx5_tile_cnt+gui->summary.iavf_tile_cnt; j++ ) {
       /* TODO: Not precise... net frags that were skipped might not have been destined for QUIC tile */
       /* TODO: Not precise... even if 1 frag gets skipped, it could have been for this QUIC tile */
       cur->out.quic_overrun += fd_metrics_link_in( quic->metrics, j )[ FD_METRICS_COUNTER_LINK_FRAG_POLLING_OVERRUN_OFF ] / gui->summary.quic_tile_cnt;
@@ -1382,13 +1382,13 @@ fd_gui_txn_waterfall_snap( fd_gui_t *               gui,
     }
   }
 
-  for( ulong i=0UL; i<gui->summary.net_tile_cnt; i++ ) {
-    fd_topo_tile_t const * net = &topo->tiles[ fd_topo_find_tile( topo, "net", i ) ];
-    volatile ulong * net_metrics = fd_metrics_tile( net->metrics );
+  for( ulong i=0UL; i<gui->summary.xdp_tile_cnt; i++ ) {
+    fd_topo_tile_t const * xdp = &topo->tiles[ fd_topo_find_tile( topo, "xdp", i ) ];
+    volatile ulong * xdp_metrics = fd_metrics_tile( xdp->metrics );
 
-    cur->out.net_overrun += net_metrics[ MIDX( COUNTER, NET, XDP_RX_RING_FULL_DROPPED ) ];
-    cur->out.net_overrun += net_metrics[ MIDX( COUNTER, NET, XDP_RX_OTHER_DROPPED ) ];
-    cur->out.net_overrun += net_metrics[ MIDX( COUNTER, NET, XDP_RX_FILL_RING_EMPTY ) ];
+    cur->out.net_overrun += xdp_metrics[ MIDX( COUNTER, NET, XDP_RX_RING_FULL_DROPPED ) ];
+    cur->out.net_overrun += xdp_metrics[ MIDX( COUNTER, NET, XDP_RX_OTHER_DROPPED ) ];
+    cur->out.net_overrun += xdp_metrics[ MIDX( COUNTER, NET, XDP_RX_FILL_RING_EMPTY ) ];
   }
   ulong bundle_txns_received = 0UL;
   ulong bundle_tile_idx = fd_topo_find_tile( topo, "bundle", 0UL );
@@ -1426,12 +1426,12 @@ fd_gui_tile_stats_snap( fd_gui_t *                     gui,
 
   stats->sample_time_nanos = now;
 
-  for( ulong i=0UL; i<gui->summary.net_tile_cnt; i++ ) {
-    fd_topo_tile_t const * net = &topo->tiles[ fd_topo_find_tile( topo, "net", i ) ];
-    volatile ulong * net_metrics = fd_metrics_tile( net->metrics );
+  for( ulong i=0UL; i<gui->summary.xdp_tile_cnt; i++ ) {
+    fd_topo_tile_t const * xdp = &topo->tiles[ fd_topo_find_tile( topo, "xdp", i ) ];
+    volatile ulong * xdp_metrics = fd_metrics_tile( xdp->metrics );
 
-    stats->net_in_rx_bytes  += net_metrics[ MIDX( COUNTER, NET, PKT_RX_BYTES ) ];
-    stats->net_out_tx_bytes += net_metrics[ MIDX( COUNTER, NET, PKT_TX_SUBMITTED_BYTES ) ];
+    stats->net_in_rx_bytes  += xdp_metrics[ MIDX( COUNTER, NET, PKT_RX_BYTES ) ];
+    stats->net_out_tx_bytes += xdp_metrics[ MIDX( COUNTER, NET, PKT_TX_SUBMITTED_BYTES ) ];
   }
 
   for( ulong i=0UL; i<gui->summary.sock_tile_cnt; i++ ) {

@@ -2,12 +2,12 @@
 # 96 CPU layout (bench.epyc-9474f-96.toml) moved CCD for CCD: this part
 # has 8 CCDs of 8 cores (CPU 8k..8k+7, SMT +64)
 # where that one has 8 of 6, so every tile keeps its L3 neighbours.
-# pack, motor and the 8 execles share CCD 1 (8-13 + SMT 72-76), net:0
+# pack, motor and the 8 execles share CCD 1 (8-13 + SMT 72-76), xdp:0
 # alone on CPU 122, shred:0 alone on core 4, benchg in SMT pairs.
 #
 # The map is positional and assumes this tile creation order (80 pinned
 # tiles, waker floats):
-#   netlnk:1 net:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
+#   netlnk:1 xdp:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
 #   shred:2 repair:1 replay:1 accdb:1 execrp:1 votor:1 quic:3 verify:42
 #   dedup:2 resolv:2 pack:1 execle:8 motor:1 sign:2 rpc:1 admin:1
 #   failov:1

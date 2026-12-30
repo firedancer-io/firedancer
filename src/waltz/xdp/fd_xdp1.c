@@ -72,7 +72,7 @@ struct __attribute__((aligned(8))) bpf_link_create {
   phase between Ethernet and IPV4, then follow the same paths.
   Double-tagged packets are passed to the kernel. Based on the packet's
   protocol and specific header values, the function decides whether to
-  redirect the packet to the firedancer net tile (LBL_REDIRECT) or pass
+  redirect the packet to the Firedancer XDP tile (LBL_REDIRECT) or pass
   the packet to the kernel (LBL_PASS).
 */
 ulong

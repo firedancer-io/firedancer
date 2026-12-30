@@ -418,12 +418,12 @@ run_monitor( config_t const * config,
         fseq_sum += fd_fseq_query( fseq );
       }
 
-      ulong net_tile_idx = fd_topo_find_tile( topo, "net", 0UL );
-      if( FD_UNLIKELY( net_tile_idx==ULONG_MAX ) ) FD_LOG_ERR(( "net tile not found" ));
+      ulong xdp_tile_idx = fd_topo_find_tile( topo, "xdp", 0UL );
+      if( FD_UNLIKELY( xdp_tile_idx==ULONG_MAX ) ) FD_LOG_ERR(( "XDP tile not found" ));
 
-      fd_topo_tile_t const * net = &topo->tiles[ net_tile_idx ];
-      ulong net_sent = fd_mcache_seq_query( fd_mcache_seq_laddr( topo->links[ net->out_link_id[ 0 ] ].mcache ) );
-      net_sent      += fd_mcache_seq_query( fd_mcache_seq_laddr( topo->links[ net->out_link_id[ 1 ] ].mcache ) );
+      fd_topo_tile_t const * xdp = &topo->tiles[ xdp_tile_idx ];
+      ulong net_sent = fd_mcache_seq_query( fd_mcache_seq_laddr( topo->links[ xdp->out_link_id[ 0 ] ].mcache ) );
+      net_sent      += fd_mcache_seq_query( fd_mcache_seq_laddr( topo->links[ xdp->out_link_id[ 1 ] ].mcache ) );
       net_sent = fseq_sum;
 
       ulong verify_failed  = 0UL;

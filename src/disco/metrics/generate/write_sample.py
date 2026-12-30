@@ -154,9 +154,9 @@ def write_sample(metrics: Metrics):
             f.write('};\n\n')
         f.write('fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {\n')
         for name, doc in docs.items():
-            f.write(f'  {{ "{name}", {doc["id"]}U, fields_{name}, {len(tables[name])}UL, {_event_max(doc["id"], tables[name], nums, False)}UL }},\n')
+            f.write(f'  {{ "{Tile[name.upper()].kind}", {doc["id"]}U, fields_{name}, {len(tables[name])}UL, {_event_max(doc["id"], tables[name], nums, False)}UL }},\n')
         f.write('  { NULL, 0U, NULL, 0UL, 0UL }\n};\n\n')
-        skip = sorted(t.name.lower() for t in metrics.tiles_no_telemetry)
+        skip = sorted(t.kind for t in metrics.tiles_no_telemetry)
         f.write('char const * const fd_metrics_sample_skip[] = { ' + ''.join(f'"{t}", ' for t in skip) + 'NULL };\n\n')
         lnums = { **nums, **{ k: lnum[k][0] for k in LINK_FIELDS } }
         f.write(f'fd_metrics_sample_schema_t const fd_metrics_sample_link = {{ "link", {link["id"]}U, fields_link, {len(tables["link"])}UL, {_event_max(link["id"], tables["link"], lnums, True)}UL }};\n')

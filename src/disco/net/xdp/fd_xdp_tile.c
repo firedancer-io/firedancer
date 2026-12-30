@@ -9,7 +9,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <sys/socket.h> /* MSG_DONTWAIT needed before importing the net seccomp filter */
+#include <sys/socket.h> /* MSG_DONTWAIT needed before importing the XDP seccomp filter */
 #include <linux/if_xdp.h>
 #include <sys/epoll.h>
 
@@ -48,7 +48,7 @@
 #define FD_XDP_STATS_INTERVAL_NS (11e6) /* 11ms */
 
 /* XSK_IDX_{MAIN,LO} are the hardcoded XSK indices in ctx->xsk[ ... ].
-   Only net tile 0 has XSK_IDX_LO, all net tiles have XSK_IDX_MAIN. */
+   Only XDP tile 0 has XSK_IDX_LO, all XDP tiles have XSK_IDX_MAIN. */
 
 #define XSK_IDX_MAIN 0
 #define XSK_IDX_LO   1
@@ -94,18 +94,18 @@
    with standard prefbusy runtime unless there is a serious problem. */
 #define PREFBUSY_STALL_TIMEOUT_NS (150e3) /* 150us */
 
-/* fd_net_flusher_t controls the pacing of XDP sendto calls for flushing
-   TX batches.  In the 'wakeup' XDP mode, no TX occurs unless the net
+/* fd_xdp_flusher_t controls the pacing of XDP sendto calls for flushing
+   TX batches.  In the 'wakeup' XDP mode, no TX occurs unless the XDP
    tile wakes up the kernel periodically using the sendto() syscall.
    If sendto() is called too frequently, time is wasted on context
    switches.  If sendto() is called not often enough, packets are
    delayed or dropped.  sendto() calls make almost no guarantees how
    much packets are sent out, nor do they indicate when the kernel
-   finishes a wakeup call (asynchronously dispatched).  The net tile
+   finishes a wakeup call (asynchronously dispatched).  The XDP tile
    thus uses a myriad of flush triggers that were tested for best
    performance. */
 
-struct fd_net_flusher {
+struct fd_xdp_flusher {
 
   /* Packets that were enqueued after the last sendto() wakeup are
      considered "pending".  If there are more than pending_wmark packets
@@ -131,27 +131,27 @@ struct fd_net_flusher {
   long prefbusy_stall_timeout_ticks;
 };
 
-typedef struct fd_net_flusher fd_net_flusher_t;
+typedef struct fd_xdp_flusher fd_xdp_flusher_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_net_flusher_inc marks a new packet as enqueued. */
+/* fd_xdp_flusher_inc marks a new packet as enqueued. */
 
 static inline void
-fd_net_flusher_inc( fd_net_flusher_t * flusher,
+fd_xdp_flusher_inc( fd_xdp_flusher_t * flusher,
                     long               now ) {
   flusher->pending_cnt++;
   long next_flush = now + flusher->tail_flush_backoff;
   flusher->next_tail_flush_ticks = fd_long_min( flusher->next_tail_flush_ticks, next_flush );
 }
 
-/* fd_net_flusher_check returns 1 if a sendto() wakeup should be issued
+/* fd_xdp_flusher_check returns 1 if a sendto() wakeup should be issued
    immediately.  now is a recent fd_tickcount() value.
-   If tx_ring_empty!=0 then the kernel is caught up with the net tile
-   on the XDP TX ring.  (Otherwise, the kernel is behind the net tile) */
+   If tx_ring_empty!=0 then the kernel is caught up with the XDP tile
+   on the XDP TX ring.  (Otherwise, the kernel is behind the XDP tile) */
 
 static inline int
-fd_net_flusher_check( fd_net_flusher_t * flusher,
+fd_xdp_flusher_check( fd_xdp_flusher_t * flusher,
                       long               now,
                       int                tx_ring_empty ) {
   int flush_level   = flusher->pending_cnt >= flusher->pending_wmark;
@@ -167,11 +167,11 @@ fd_net_flusher_check( fd_net_flusher_t * flusher,
   return 1;
 }
 
-/* fd_net_flusher_wakeup signals a sendto() wakeup was done.  now is a
+/* fd_xdp_flusher_wakeup signals a sendto() wakeup was done.  now is a
    recent fd_tickcount() value. */
 
 static inline void
-fd_net_flusher_wakeup( fd_net_flusher_t * flusher,
+fd_xdp_flusher_wakeup( fd_xdp_flusher_t * flusher,
                        long               now ) {
   flusher->pending_cnt           = 0UL;
   flusher->next_tail_flush_ticks = now + flusher->tail_flush_backoff;
@@ -179,16 +179,16 @@ fd_net_flusher_wakeup( fd_net_flusher_t * flusher,
 
 FD_PROTOTYPES_END
 
-/* fd_net_free_ring is a FIFO queue that stores pointers to free XDP TX
+/* fd_xdp_free_ring is a FIFO queue that stores pointers to free XDP TX
    frames. */
 
-struct fd_net_free_ring {
+struct fd_xdp_free_ring {
   ulong   prod;
   ulong   cons;
   ulong   depth;
   ulong * queue;
 };
-typedef struct fd_net_free_ring fd_net_free_ring_t;
+typedef struct fd_xdp_free_ring fd_xdp_free_ring_t;
 
 typedef struct {
   fd_net_tile_t net;
@@ -212,7 +212,7 @@ typedef struct {
   uint rr_idx;
 
   /* Ring tracking free packet buffers */
-  fd_net_free_ring_t free_tx;
+  fd_xdp_free_ring_t free_tx;
 
   uchar src_mac_addr[6];
 
@@ -221,7 +221,7 @@ typedef struct {
   long next_xdp_stats_refresh;
 
   /* TX flush timers */
-  fd_net_flusher_t tx_flusher[2]; /* one per XSK */
+  fd_xdp_flusher_t tx_flusher[2]; /* one per XSK */
   ulong   waker_client_idx;
   ulong * waker_fseq;
 
@@ -240,7 +240,7 @@ typedef struct {
     ulong xsk_tx_wakeup_cnt;
     ulong xsk_rx_wakeup_cnt;
   } metrics;
-} fd_net_ctx_t;
+} fd_xdp_ctx_t;
 
 fd_fib4_t *
 fd_xdp_tile_fib4_join( fd_fib4_t *            out,
@@ -249,7 +249,7 @@ fd_xdp_tile_fib4_join( fd_fib4_t *            out,
                        int                    main_table ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  (void)FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_net_ctx_t), sizeof(fd_net_ctx_t) );
+  (void)FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_xdp_ctx_t), sizeof(fd_xdp_ctx_t) );
   (void)FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), tile->xdp.free_ring_depth*sizeof(ulong) );
   (void)FD_SCRATCH_ALLOC_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
   void * local_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_fib4_align(), fd_fib4_footprint( tile->xdp.route_max, tile->xdp.route_peer_max ) );
@@ -265,7 +265,7 @@ scratch_align( void ) {
 FD_FN_PURE static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof(fd_net_ctx_t), sizeof(fd_net_ctx_t)                      );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_xdp_ctx_t), sizeof(fd_xdp_ctx_t)                      );
   l = FD_LAYOUT_APPEND( l, alignof(ulong),        tile->xdp.free_ring_depth * sizeof(ulong) );
   l = FD_LAYOUT_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
   for( ulong i=0UL; i<2UL; i++ ) l = FD_LAYOUT_APPEND( l, fd_fib4_align(), fd_fib4_footprint( tile->xdp.route_max, tile->xdp.route_peer_max ) );
@@ -273,7 +273,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
 }
 
 static void
-metrics_write( fd_net_ctx_t * ctx ) {
+metrics_write( fd_xdp_ctx_t * ctx ) {
   FD_MCNT_SET(   NET, PKT_RX,                ctx->net.metrics.rx_pkt_cnt         );
   FD_MCNT_SET(   NET, PKT_RX_BYTES,          ctx->net.metrics.rx_bytes_total     );
   FD_MCNT_ENUM_COPY( NET, PKT_RX_DROPPED,  ctx->net.metrics.rx_drop_cnt        );
@@ -319,7 +319,7 @@ struct xdp_statistics_v1 {
 };
 
 static void
-poll_xdp_statistics( fd_net_ctx_t * ctx ) {
+poll_xdp_statistics( fd_xdp_ctx_t * ctx ) {
   struct xdp_statistics_v1 stats = {0};
   ulong xsk_cnt = ctx->xsk_cnt;
   for( ulong j=0UL; j<xsk_cnt; j++ ) {
@@ -347,18 +347,18 @@ poll_xdp_statistics( fd_net_ctx_t * ctx ) {
   FD_MCNT_SET( NET, XDP_TX_RING_EMPTY,                    stats.tx_ring_empty_descs      );
 }
 
-/* net_is_fatal_xdp_error returns 1 if the given errno returned by an
-   XDP API indicates a non-recoverable error code.  The net tile should
+/* xdp_is_fatal_error returns 1 if the given errno returned by an
+   XDP API indicates a non-recoverable error code.  The XDP tile should
    crash if it sees such an error so the problem does not go undetected.
    Otherwise, returns 0. */
 
 static int
-net_is_fatal_xdp_error( int err ) {
+xdp_is_fatal_error( int err ) {
   return err==ESOCKTNOSUPPORT || err==EOPNOTSUPP || err==EINVAL ||
          err==EPERM;
 }
 
-/* net_tx_ready returns 1 if we can submit a job to this TX ring, and 0 otherwise.
+/* xdp_tx_ready returns 1 if we can submit a job to this TX ring, and 0 otherwise.
    Reasons for block include:
    - No TX buffer is available (free ring empty)
    - TX ring is full
@@ -367,18 +367,18 @@ net_is_fatal_xdp_error( int err ) {
    free_ring: pointer to the free TX ring */
 
 static int
-net_tx_ready( fd_xdp_ring_t *      tx_ring,
-              fd_net_free_ring_t * free_ring ) {
+xdp_tx_ready( fd_xdp_ring_t *      tx_ring,
+              fd_xdp_free_ring_t * free_ring ) {
   if( FD_UNLIKELY( free_ring->prod == free_ring->cons ) ) return 0; /* drop - no free buffers */
   if( FD_UNLIKELY( fd_xdp_ring_full( tx_ring ) ) )        return 0; /* drop - tx ring full */
   return 1;
 }
 
-/* net_rx_wakeup triggers xsk_recvmsg to run in the kernel.  Needs to be
+/* xdp_rx_wakeup triggers xsk_recvmsg to run in the kernel.  Needs to be
    called periodically in order to receive packets. */
 
 static void
-net_rx_wakeup( fd_net_ctx_t * ctx,
+xdp_rx_wakeup( fd_xdp_ctx_t * ctx,
                fd_xsk_t *     xsk,
                int *          charge_busy ) {
   /* write-back local copies to fseqs */
@@ -388,7 +388,7 @@ net_rx_wakeup( fd_net_ctx_t * ctx,
   *charge_busy = 1;
   struct msghdr _ignored[ 1 ] = { 0 };
   if( FD_UNLIKELY( -1==recvmsg( xsk->xsk_fd, _ignored, MSG_DONTWAIT ) ) ) {
-    if( FD_UNLIKELY( net_is_fatal_xdp_error( errno ) ) ) {
+    if( FD_UNLIKELY( xdp_is_fatal_error( errno ) ) ) {
       FD_LOG_ERR(( "xsk recvmsg failed xsk_fd=%d (%i-%s)", xsk->xsk_fd, errno, fd_io_strerror( errno ) ));
     }
     if( FD_UNLIKELY( errno!=EAGAIN ) ) {
@@ -402,12 +402,12 @@ net_rx_wakeup( fd_net_ctx_t * ctx,
   ctx->metrics.xsk_rx_wakeup_cnt++;
 }
 
-/* net_tx_wakeup triggers xsk_sendmsg to run in the kernel.  Needs to be
+/* xdp_tx_wakeup triggers xsk_sendmsg to run in the kernel.  Needs to be
    called periodically in order to transmit packets. Should only be called
    if there are unconsumed packets in Tx ring. */
 
 static void
-net_tx_wakeup( fd_net_ctx_t * ctx,
+xdp_tx_wakeup( fd_xdp_ctx_t * ctx,
                fd_xsk_t *     xsk,
                int *          charge_busy ) {
   /* write-back local copies to fseqs */
@@ -416,7 +416,7 @@ net_tx_wakeup( fd_net_ctx_t * ctx,
   if( !fd_xsk_tx_need_wakeup( xsk ) ) return;
   *charge_busy = 1;
   if( FD_UNLIKELY( -1==sendto( xsk->xsk_fd, NULL, 0, MSG_DONTWAIT, NULL, 0 ) ) ) {
-    if( FD_UNLIKELY( net_is_fatal_xdp_error( errno ) ) ) {
+    if( FD_UNLIKELY( xdp_is_fatal_error( errno ) ) ) {
       FD_LOG_ERR(( "xsk sendto failed xsk_fd=%d (%i-%s)", xsk->xsk_fd, errno, fd_io_strerror( errno ) ));
     }
     if( FD_UNLIKELY( errno!=EAGAIN ) ) {
@@ -430,24 +430,24 @@ net_tx_wakeup( fd_net_ctx_t * ctx,
   ctx->metrics.xsk_tx_wakeup_cnt++;
 }
 
-/* net_tx_periodic_wakeup does a timer based xsk_sendmsg wakeup. */
+/* xdp_tx_periodic_wakeup does a timer based xsk_sendmsg wakeup. */
 
 static inline int
-net_tx_periodic_wakeup( fd_net_ctx_t * ctx,
+xdp_tx_periodic_wakeup( fd_xdp_ctx_t * ctx,
                         uint           xsk_idx,
                         long           now,
                         int *          charge_busy ) {
   fd_xdp_ring_t * tx_ring        = &ctx->xsk[ xsk_idx ].ring_tx;
   int             tx_ring_empty  = fd_xdp_ring_empty( tx_ring, FD_XDP_RING_ROLE_PROD );
-  if( fd_net_flusher_check( ctx->tx_flusher+xsk_idx, now, tx_ring_empty ) ) {
-    net_tx_wakeup( ctx, &ctx->xsk[ xsk_idx ], charge_busy );
-    fd_net_flusher_wakeup( ctx->tx_flusher+xsk_idx, now );
+  if( fd_xdp_flusher_check( ctx->tx_flusher+xsk_idx, now, tx_ring_empty ) ) {
+    xdp_tx_wakeup( ctx, &ctx->xsk[ xsk_idx ], charge_busy );
+    fd_xdp_flusher_wakeup( ctx->tx_flusher+xsk_idx, now );
   }
   return 0;
 }
 
 static void
-during_housekeeping( fd_net_ctx_t * ctx ) {
+during_housekeeping( fd_xdp_ctx_t * ctx ) {
   long now = fd_tickcount();
   if( FD_UNLIKELY( fd_netdev_tbl_refresh( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared, &ctx->netdev_seq ) ) ) {
     fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
@@ -485,12 +485,12 @@ during_housekeeping( fd_net_ctx_t * ctx ) {
 
 
 /* before_frag is called when a new metadata descriptor for a TX job is
-   found.  This callback determines whether this net tile is responsible
+   found.  This callback determines whether this XDP tile is responsible
    for the TX job.  If so, it prepares the TX op for the during_frag and
    after_frag callbacks. */
 
 static inline int
-before_frag( fd_net_ctx_t * ctx,
+before_frag( fd_xdp_ctx_t * ctx,
              ulong          in_idx,
              ulong          seq,
              ulong          sig ) {
@@ -515,8 +515,8 @@ before_frag( fd_net_ctx_t * ctx,
 
   /* Skip if TX is blocked */
   fd_xsk_t *           xsk  = &ctx->xsk[ xsk_idx ];
-  fd_net_free_ring_t * free = &ctx->free_tx;
-  if( FD_UNLIKELY( !net_tx_ready( &xsk->ring_tx, free ) ) ) {
+  fd_xdp_free_ring_t * free = &ctx->free_tx;
+  if( FD_UNLIKELY( !xdp_tx_ready( &xsk->ring_tx, free ) ) ) {
     ctx->metrics.tx_full_fail_cnt++;
     return 1;
   }
@@ -535,7 +535,7 @@ before_frag( fd_net_ctx_t * ctx,
 /* during_frag stages route updates or copies an outgoing packet. */
 
 static inline void
-during_frag( fd_net_ctx_t * ctx,
+during_frag( fd_xdp_ctx_t * ctx,
              ulong          in_idx,
              ulong          seq FD_PARAM_UNUSED,
              ulong          sig FD_PARAM_UNUSED,
@@ -560,7 +560,7 @@ during_frag( fd_net_ctx_t * ctx,
 /* after_frag is called when the during_frag memcpy was _not_ overrun. */
 
 static void
-after_frag( fd_net_ctx_t *      ctx,
+after_frag( fd_xdp_ctx_t *      ctx,
             ulong               in_idx,
             ulong               seq,
             ulong               sig,
@@ -605,7 +605,7 @@ after_frag( fd_net_ctx_t *      ctx,
      no XSK completion event for it). */
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) {
     int                  ok       = fd_net_tx_sock_send( &ctx->net, frame, sz );
-    fd_net_free_ring_t * free     = &ctx->free_tx;
+    fd_xdp_free_ring_t * free     = &ctx->free_tx;
     ulong                free_idx = free->prod & (free->depth-1UL);
     free->queue[ free_idx ] = (ulong)frame;
     free->prod              = fd_seq_inc( free->prod, 1UL );
@@ -643,13 +643,13 @@ after_frag( fd_net_ctx_t *      ctx,
   ctx->metrics.tx_submit_cnt++;
   ctx->net.metrics.tx_bytes_total += sz;
   if( ctx->net.tx_route.use_gre ) ctx->net.metrics.tx_gre_cnt++;
-  fd_net_flusher_inc( ctx->tx_flusher+xsk_idx, fd_tickcount() );
+  fd_xdp_flusher_inc( ctx->tx_flusher+xsk_idx, fd_tickcount() );
 }
 
-/* net_comp_event is called when an XDP TX frame is free again. */
+/* xdp_comp_event is called when an XDP TX frame is free again. */
 
 static void
-net_comp_event( fd_net_ctx_t * ctx,
+xdp_comp_event( fd_xdp_ctx_t * ctx,
                 fd_xsk_t *     xsk,
                 uint           comp_seq ) {
 
@@ -667,7 +667,7 @@ net_comp_event( fd_net_ctx_t * ctx,
 
   /* Check if we have space to return the freed frame */
 
-  fd_net_free_ring_t * free      = &ctx->free_tx;
+  fd_xdp_free_ring_t * free      = &ctx->free_tx;
   ulong                free_prod = free->prod;
   ulong                free_mask = free->depth - 1UL;
   ulong                free_cons = free->cons;
@@ -685,7 +685,7 @@ net_comp_event( fd_net_ctx_t * ctx,
 }
 
 static int
-prevent_park( fd_net_ctx_t * ctx ) {
+prevent_park( fd_xdp_ctx_t * ctx ) {
   for( uint i=0U; i<ctx->xsk_cnt; i++ ) {
     fd_xsk_t * xsk = &ctx->xsk[ i ];
     if( FD_UNLIKELY( xsk->prefbusy_poll_enabled ) ) return 1;
@@ -697,12 +697,12 @@ prevent_park( fd_net_ctx_t * ctx ) {
   return 0;
 }
 
-/* net_rx_event is called when a new XDP RX frame is available.  Calls
+/* xdp_rx_event is called when a new XDP RX frame is available.  Calls
    fd_net_rx_pkt, then returns the packet back to the kernel via the fill
    ring.  */
 
 static void
-net_rx_event( fd_net_ctx_t *      ctx,
+xdp_rx_event( fd_xdp_ctx_t *      ctx,
               fd_stem_context_t * stem,
               fd_xsk_t *          xsk,
               uint                rx_seq ) {
@@ -755,20 +755,20 @@ net_rx_event( fd_net_ctx_t *      ctx,
 }
 
 static void
-before_credit_softirq( fd_net_ctx_t *      ctx,
+before_credit_softirq( fd_xdp_ctx_t *      ctx,
                        fd_stem_context_t * stem,
                        int *               charge_busy,
                        uint                rr_idx,
                        fd_xsk_t *          rr_xsk ) {
 
-  net_tx_periodic_wakeup( ctx, rr_idx, fd_tickcount(), charge_busy );
+  xdp_tx_periodic_wakeup( ctx, rr_idx, fd_tickcount(), charge_busy );
 
   /* Fire RX event if we have RX desc avail */
   if( !fd_xdp_ring_empty( &rr_xsk->ring_rx, FD_XDP_RING_ROLE_CONS ) ) {
     *charge_busy = 1;
-    net_rx_event( ctx, stem, rr_xsk, rr_xsk->ring_rx.cached_cons );
+    xdp_rx_event( ctx, stem, rr_xsk, rr_xsk->ring_rx.cached_cons );
   } else {
-    net_rx_wakeup( ctx, rr_xsk, charge_busy );
+    xdp_rx_wakeup( ctx, rr_xsk, charge_busy );
 
     /* Iterate onto the next NAPI queue. */
     ctx->rr_idx++;
@@ -777,8 +777,8 @@ before_credit_softirq( fd_net_ctx_t *      ctx,
 }
 
 static int
-net_prefbusy_poll_ready( fd_xsk_t *         rr_xsk,
-                         fd_net_flusher_t * flusher,
+xdp_prefbusy_poll_ready( fd_xsk_t *         rr_xsk,
+                         fd_xdp_flusher_t * flusher,
                          long               now ) {
 
   if( FD_LIKELY( now < ( flusher->prefbusy_last_poll_ticks + flusher->prefbusy_min_interval_ticks ) ) ) return 0;
@@ -790,16 +790,16 @@ net_prefbusy_poll_ready( fd_xsk_t *         rr_xsk,
 }
 
 static void
-before_credit_prefbusy( fd_net_ctx_t *      ctx,
+before_credit_prefbusy( fd_xdp_ctx_t *      ctx,
                         fd_stem_context_t * stem,
                         int *               charge_busy,
                         uint                rr_idx,
                         fd_xsk_t *          rr_xsk ) {
 
-  fd_net_flusher_t * flusher = ctx->tx_flusher+rr_idx;
-  if( FD_UNLIKELY( net_prefbusy_poll_ready( rr_xsk, flusher, fd_tickcount() ) ) ) {
+  fd_xdp_flusher_t * flusher = ctx->tx_flusher+rr_idx;
+  if( FD_UNLIKELY( xdp_prefbusy_poll_ready( rr_xsk, flusher, fd_tickcount() ) ) ) {
     /* NAPI needs to be polled to process new TX from
-       Firedancer's net tile and process new RX from the NIC. */
+       Firedancer's XDP tile and process new RX from the NIC. */
 
     /* write-back local copies to fseqs */
     __atomic_store_n( rr_xsk->ring_tx.prod, rr_xsk->ring_tx.cached_prod, __ATOMIC_RELEASE );
@@ -808,7 +808,7 @@ before_credit_prefbusy( fd_net_ctx_t *      ctx,
     __atomic_store_n( rr_xsk->ring_fr.prod, rr_xsk->ring_fr.cached_prod, __ATOMIC_RELEASE );
 
     if( FD_UNLIKELY( -1==sendto( rr_xsk->xsk_fd, NULL, 0, MSG_DONTWAIT, NULL, 0 ) ) ) {
-      if( FD_UNLIKELY( net_is_fatal_xdp_error( errno ) ) ) {
+      if( FD_UNLIKELY( xdp_is_fatal_error( errno ) ) ) {
         FD_LOG_ERR(( "xsk sendto failed xsk_fd=%d (%i-%s)", rr_xsk->xsk_fd, errno, fd_io_strerror( errno ) ));
       }
       if( FD_UNLIKELY( errno!=EAGAIN ) ) {
@@ -829,7 +829,7 @@ before_credit_prefbusy( fd_net_ctx_t *      ctx,
   /* Process new RX from xsk ring if there is any. */
   if( !fd_xdp_ring_empty( &rr_xsk->ring_rx, FD_XDP_RING_ROLE_CONS ) ) {
     *charge_busy = 1;
-    net_rx_event( ctx, stem, rr_xsk, rr_xsk->ring_rx.cached_cons );
+    xdp_rx_event( ctx, stem, rr_xsk, rr_xsk->ring_rx.cached_cons );
   }
   /* Iterate onto the next NAPI queue. */
   ctx->rr_idx++;
@@ -837,7 +837,7 @@ before_credit_prefbusy( fd_net_ctx_t *      ctx,
 }
 
 static void
-before_credit( fd_net_ctx_t *      ctx,
+before_credit( fd_xdp_ctx_t *      ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
   fd_net_router_solicit( &ctx->net.router, stem );
@@ -848,7 +848,7 @@ before_credit( fd_net_ctx_t *      ctx,
 
   if( ctx->tx_op.frame ) {
     *charge_busy = 1;
-    fd_net_free_ring_t * free      = &ctx->free_tx;
+    fd_xdp_free_ring_t * free      = &ctx->free_tx;
     ulong                alloc_seq = free->prod;
     free->queue[ alloc_seq & (free->depth-1UL) ] = (ulong)ctx->tx_op.frame;
     free->prod = fd_seq_inc( alloc_seq, 1UL );
@@ -871,7 +871,7 @@ before_credit( fd_net_ctx_t *      ctx,
   /* Fire comp event if we have comp desc avail */
   if( !fd_xdp_ring_empty( &rr_xsk->ring_cr, FD_XDP_RING_ROLE_CONS ) ) {
     *charge_busy = 1;
-    net_comp_event( ctx, rr_xsk, rr_xsk->ring_cr.cached_cons );
+    xdp_comp_event( ctx, rr_xsk, rr_xsk->ring_cr.cached_cons );
   }
 
   if( FD_UNLIKELY( ctx->waker_fseq && fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
@@ -884,10 +884,10 @@ before_credit( fd_net_ctx_t *      ctx,
   }
 }
 
-/* net_xsk_bootstrap assigns UMEM frames to the FILL ring. */
+/* xdp_xsk_bootstrap assigns UMEM frames to the FILL ring. */
 
 static ulong
-net_xsk_bootstrap( fd_net_ctx_t * ctx,
+xdp_xsk_bootstrap( fd_xdp_ctx_t * ctx,
                    uint           xsk_idx,
                    ulong          frame_off ) {
   fd_xsk_t * xsk = &ctx->xsk[ xsk_idx ];
@@ -957,10 +957,10 @@ privileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_net_ctx_t * ctx     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_net_ctx_t), sizeof(fd_net_ctx_t) );
+  fd_xdp_ctx_t * ctx     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_xdp_ctx_t), sizeof(fd_xdp_ctx_t) );
   ulong *        free_tx = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), tile->xdp.free_ring_depth * sizeof(ulong) );;
 
-  fd_memset( ctx, 0, sizeof(fd_net_ctx_t) );
+  fd_memset( ctx, 0, sizeof(fd_xdp_ctx_t) );
 
   interface_addrs( tile->xdp.if_virt, ctx->src_mac_addr, &ctx->net.router.default_address );
   ctx->net.router.if_virt = if_nametoindex( tile->xdp.if_virt ); FD_TEST( ctx->net.router.if_virt );
@@ -1045,8 +1045,8 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( xsk_map_fd>=0 );
 
   /* Init XSK */
-  if( FD_UNLIKELY( !fd_xsk_init( &ctx->xsk[ 0 ], &params0 ) ) )       FD_LOG_ERR(( "failed to bind xsk for net tile %lu", tile->kind_id ));
-  if( FD_UNLIKELY( !fd_xsk_activate( &ctx->xsk[ 0 ], xsk_map_fd ) ) ) FD_LOG_ERR(( "failed to activate xsk for net tile %lu", tile->kind_id ));
+  if( FD_UNLIKELY( !fd_xsk_init( &ctx->xsk[ 0 ], &params0 ) ) )       FD_LOG_ERR(( "failed to bind xsk for XDP tile %lu", tile->kind_id ));
+  if( FD_UNLIKELY( !fd_xsk_activate( &ctx->xsk[ 0 ], xsk_map_fd ) ) ) FD_LOG_ERR(( "failed to activate xsk for XDP tile %lu", tile->kind_id ));
   ctx->xsk_cnt = 1;
 
   /* Networking tile at index 0 also binds to loopback (only queue 0 available on lo) */
@@ -1081,7 +1081,7 @@ privileged_init( fd_topo_t const *      topo,
 
   if( FD_UNLIKELY( fd_sandbox_gettid()==fd_sandbox_getpid() ) ) {
     /* Kind of gross.. in single threaded mode we don't want to close the xsk_map_fd
-       since it's shared with other net tiles.  Just check for that by seeing if we
+       since it's shared with other XDP tiles.  Just check for that by seeing if we
        are the only thread in the process. */
     for( uint i=0U; i<xdp_fds_cnt; i++ ) {
       if( -1==close( xdp_fds[ i ].xsk_map_fd ) ) {
@@ -1117,7 +1117,7 @@ privileged_init( fd_topo_t const *      topo,
 }
 
 static void
-init_device_table( fd_net_ctx_t * ctx,
+init_device_table( fd_xdp_ctx_t * ctx,
                    void *         netdev_tbl_shm,
                    void *         netdev_tbl_local ) {
   FD_TEST( fd_netdev_tbl_join( &ctx->net.router.netdev_shared, netdev_tbl_shm ) );
@@ -1133,7 +1133,7 @@ unprivileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_net_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_net_ctx_t), sizeof(fd_net_ctx_t) );
+  fd_xdp_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_xdp_ctx_t), sizeof(fd_xdp_ctx_t) );
   FD_TEST( ctx->xsk_cnt!=0 );
   FD_TEST( ctx->free_tx.queue!=NULL );
   (void)FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), tile->xdp.free_ring_depth * sizeof(ulong) );
@@ -1151,15 +1151,15 @@ unprivileged_init( fd_topo_t const *      topo,
   /* Put a bound on chunks we read from the input, to make sure they
      are within in the data region of the workspace. */
 
-  if( FD_UNLIKELY( !tile->in_cnt ) ) FD_LOG_ERR(( "net tile in link cnt is zero" ));
-  if( FD_UNLIKELY( tile->in_cnt>FD_NET_IN_MAX ) ) FD_LOG_ERR(( "net tile in link cnt %lu exceeds FD_NET_IN_MAX %lu", tile->in_cnt, FD_NET_IN_MAX ));
+  if( FD_UNLIKELY( !tile->in_cnt ) ) FD_LOG_ERR(( "XDP tile in link cnt is zero" ));
+  if( FD_UNLIKELY( tile->in_cnt>FD_NET_IN_MAX ) ) FD_LOG_ERR(( "XDP tile in link cnt %lu exceeds FD_NET_IN_MAX %lu", tile->in_cnt, FD_NET_IN_MAX ));
   FD_TEST( tile->in_cnt<=32 );
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
     if( !strcmp( link->name, "iproute_out" ) ) ctx->net.in_kind[i] = FD_NET_IN_KIND_IPROUTE;
     else {
       ctx->net.in_kind[i] = FD_NET_IN_KIND_TX;
-      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) FD_LOG_ERR(( "net tile in link %s does not have a normal MTU", link->name ));
+      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) FD_LOG_ERR(( "XDP tile in link %s does not have a normal MTU", link->name ));
     }
 
     ctx->net.in_dcache_ctx[ i ].wksp_base = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
@@ -1232,9 +1232,9 @@ unprivileged_init( fd_topo_t const *      topo,
 
   int _charge_busy = 0;
   for( uint j=0U; j<ctx->xsk_cnt; j++ ) {
-    frame_off = net_xsk_bootstrap( ctx, j, frame_off );
-    net_rx_wakeup( ctx, &ctx->xsk[ j ], &_charge_busy );
-    net_tx_wakeup( ctx, &ctx->xsk[ j ], &_charge_busy );
+    frame_off = xdp_xsk_bootstrap( ctx, j, frame_off );
+    xdp_rx_wakeup( ctx, &ctx->xsk[ j ], &_charge_busy );
+    xdp_tx_wakeup( ctx, &ctx->xsk[ j ], &_charge_busy );
   }
 
   if( FD_UNLIKELY( frame_off > ctx->umem_sz ) ) {
@@ -1249,10 +1249,10 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           struct sock_filter *   out ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_net_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_net_ctx_t ), sizeof( fd_net_ctx_t ) );
+  fd_xdp_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_xdp_ctx_t ), sizeof( fd_xdp_ctx_t ) );
 
   /* A bit of a hack, if there is no loopback XSK for this tile, we still need to pass
-     two "allow" FD arguments to the net policy, so we just make them both the same. */
+     two "allow" FD arguments to the XDP policy, so we just make them both the same. */
   int allow_fd2 = ctx->xsk_cnt>1UL ? ctx->xsk[ 1 ].xsk_fd : ctx->xsk[ 0 ].xsk_fd;
   FD_TEST( ctx->xsk[ 0 ].xsk_fd >= 0 && allow_fd2 >= 0 && ctx->net.sock.sock >= 0 );
 
@@ -1271,7 +1271,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       int *                  out_fds ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_net_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_net_ctx_t ), sizeof( fd_net_ctx_t ) );
+  fd_xdp_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_xdp_ctx_t ), sizeof( fd_xdp_ctx_t ) );
 
   if( FD_UNLIKELY( out_fds_cnt<9UL ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
 
@@ -1296,8 +1296,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_BURST (1UL)
 #define STEM_LAZY ((ulong)30e3) /* 30 us */
 
-#define STEM_CALLBACK_CONTEXT_TYPE  fd_net_ctx_t
-#define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_net_ctx_t)
+#define STEM_CALLBACK_CONTEXT_TYPE  fd_xdp_ctx_t
+#define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_xdp_ctx_t)
 
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
@@ -1310,8 +1310,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #include "../../stem/fd_stem.c"
 
 #ifndef FD_TILE_TEST
-fd_topo_run_tile_t fd_tile_net = {
-  .name                     = "net",
+fd_topo_run_tile_t fd_tile_xdp = {
+  .name                     = "xdp",
   .populate_allowed_seccomp = populate_allowed_seccomp,
   .populate_allowed_fds     = populate_allowed_fds,
   .scratch_align            = scratch_align,

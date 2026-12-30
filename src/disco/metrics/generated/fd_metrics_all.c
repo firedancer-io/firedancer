@@ -2153,7 +2153,7 @@ const char * FD_METRICS_TILE_KIND_NAMES[FD_METRICS_TILE_KIND_CNT] = {
     "snapin",
     "admin",
     "netlnk",
-    "net",
+    "xdp",
     "sock",
     "quic",
     "bundle",

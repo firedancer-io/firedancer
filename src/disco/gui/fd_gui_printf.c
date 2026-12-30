@@ -367,7 +367,8 @@ fd_gui_printf_tiles( fd_gui_t * gui ) {
         }
 
         jsonp_open_object( gui->http, NULL );
-          jsonp_string( gui->http, "kind",     tile->name );
+          /* The bundled GUI expects the WebSocket kind "net" for XDP. */
+          jsonp_string( gui->http, "kind",     0==strcmp( tile->name, "xdp" ) ? "net" : tile->name );
           jsonp_ulong(  gui->http, "kind_id",  tile->kind_id );
           jsonp_ulong(  gui->http, "pid",      fd_metrics_tile( tile->metrics )[ MIDX( GAUGE, TILE, PID ) ] );
           jsonp_string( gui->http, "priority", fd_gui_tile_priority_cstr( tile ) );

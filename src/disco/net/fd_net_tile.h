@@ -225,7 +225,7 @@ void
 sock_lo_set_affinity( fd_topo_t * topo );
 
 /* fd_net_tile_fib4_join returns a pointer to the fib4 object a remote
-   net tile's address space.  net_tile is an xdp ("net"), mlx5, or iavf tile.
+   net tile's address space.  net_tile is an XDP, mlx5, or iavf tile.
    Intended for diagnostics only. */
 
 fd_fib4_t *

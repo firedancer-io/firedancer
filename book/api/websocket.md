@@ -690,7 +690,7 @@ In Firedancer, available tiles are
 
 - netlnk: Helps the net tile perform network-stack related functions.
 Separated from the net tile for security/performance reasons.
-- net: Handles all ingress/egress network traffic.
+- net: WebSocket name for the `xdp` tile, which handles network traffic using XDP.
 - metric: Serves system-wide metrics from shared memory to an HTTP
 Prometheus endpoint.
 - ipecho: Obtains shred version from cluster.

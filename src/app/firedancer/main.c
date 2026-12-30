@@ -85,7 +85,7 @@ configure_stage_t * STAGES[] = {
 FD_STATIC_ASSERT( sizeof(STAGES)/sizeof(STAGES[0])<=CONFIGURE_STAGE_COUNT, stage_array_larger_than_configure_stage_count );
 
 
-extern fd_topo_run_tile_t fd_tile_net;
+extern fd_topo_run_tile_t fd_tile_xdp;
 extern fd_topo_run_tile_t fd_tile_netlnk;
 extern fd_topo_run_tile_t fd_tile_mlx5;
 extern fd_topo_run_tile_t fd_tile_iavf;
@@ -133,7 +133,7 @@ extern fd_topo_run_tile_t fd_tile_snaprd;
 extern fd_topo_run_tile_t fd_tile_snapsv;
 
 fd_topo_run_tile_t * TILES[] = {
-  &fd_tile_net,
+  &fd_tile_xdp,
   &fd_tile_netlnk,
   &fd_tile_mlx5,
   &fd_tile_iavf,

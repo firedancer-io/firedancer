@@ -99,7 +99,7 @@ fd_net_rx_protos_list( fd_net_rx_proto_t          out[ FD_NET_RX_PROTO_CNT ],
 char const *
 fd_net_tile_name( char const * provider ) {
   if( 0==strcmp( provider, "xdp" ) ) {
-    return "net";
+    return "xdp";
   } else if( 0==strcmp( provider, "mlx5" ) ) {
     return "mlx5";
   } else if( 0==strcmp( provider, "iavf" ) ) {
@@ -208,11 +208,11 @@ setup_xdp_tile( fd_topo_t *             topo,
                 ulong                   route_peer_max,
                 char const *            if_phys,
                 ulong                   if_queue ) {
-  fd_topo_tile_t * tile = fd_topob_tile( topo, "net", "net", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, topo->sleep_obj_id!=ULONG_MAX );
+  fd_topo_tile_t * tile = fd_topob_tile( topo, "xdp", "xdp", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, topo->sleep_obj_id!=ULONG_MAX );
   fd_topob_link( topo, "net_netlnk", "net_netlnk", 128UL, 0UL, 0UL );
   fd_topob_tile_in(  topo, "netlnk", 0UL, "metric_in", "net_netlnk", tile_kind_id, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
-  fd_topob_tile_out( topo, "net",    tile_kind_id,                "net_netlnk", tile_kind_id );
-  fd_topob_tile_in(  topo, "net", tile_kind_id, "metric_in", "iproute_out", 0UL, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
+  fd_topob_tile_out( topo, "xdp",    tile_kind_id,                "net_netlnk", tile_kind_id );
+  fd_topob_tile_in(  topo, "xdp", tile_kind_id, "metric_in", "iproute_out", 0UL, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
   fd_netlink_topo_join( topo, netlink_tile, tile );
 
   fd_topo_obj_t * umem_obj = fd_topob_obj( topo, "dcache", "net_umem" );
@@ -278,8 +278,8 @@ fd_topos_net_tiles( fd_topo_t *             topo,
 
   if( 0==strcmp( net_cfg->provider, "xdp" ) ) {
 
-    /* net: private working memory of the net tiles */
-    fd_topob_wksp( topo, "net" );
+    /* xdp: private working memory of the XDP tiles */
+    fd_topob_wksp( topo, "xdp" );
     /* netlnk: private working memory of the netlnk tile */
     fd_topob_wksp( topo, "netlnk" );
     /* netbase: shared network config (config plane) */
@@ -326,7 +326,7 @@ fd_topos_net_tiles( fd_topo_t *             topo,
 
     /* Verify that net_tile_cnt is a multiple of device_cnt */
     if( FD_UNLIKELY( net_tile_cnt%device_cnt!=0 ) ) {
-      FD_LOG_ERR(( "net tile count %lu must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", net_tile_cnt, device_cnt ));
+      FD_LOG_ERR(( "XDP tile count %lu must be a multiple of the number of slave devices %u (incompatible settings [layout.net_tile_count] and [net.xdp.native_bond])", net_tile_cnt, device_cnt ));
     }
     uint dev_queue_cnt = (uint)net_tile_cnt/device_cnt;
 
@@ -450,7 +450,7 @@ net_rx_link( fd_topo_t *  topo,
   char const * provider = fd_pod_query_cstr( topo->props, "net.provider", "" );
   if( 0==strcmp( provider, "xdp" ) ) {
     fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, 0UL );
-    fd_topob_tile_out( topo, "net", net_kind_id, link_name, link->kind_id );
+    fd_topob_tile_out( topo, "xdp", net_kind_id, link_name, link->kind_id );
     return link;
   } else if( 0==strcmp( provider, "mlx5" ) ) {
     ulong tile_id = fd_topo_find_tile( topo, "mlx5", net_kind_id );
@@ -563,7 +563,7 @@ fd_topos_tile_in_net( fd_topo_t *  topo,
                       int          reliable,
                       int          polled ) {
   for( ulong j=0UL; j<(topo->tile_cnt); j++ ) {
-    if( 0==strcmp( topo->tiles[ j ].name, "net"   ) ||
+    if( 0==strcmp( topo->tiles[ j ].name, "xdp"   ) ||
         0==strcmp( topo->tiles[ j ].name, "sock"  ) ||
         0==strcmp( topo->tiles[ j ].name, "mlx5" ) ||
         0==strcmp( topo->tiles[ j ].name, "iavf" ) ) {
@@ -574,13 +574,13 @@ fd_topos_tile_in_net( fd_topo_t *  topo,
 
 static void
 fd_topos_xdp_setup_mem( fd_topo_t *      topo,
-                        fd_topo_tile_t * net_tile ) {
-  ulong rx_depth = net_tile->xdp.xdp_rx_queue_size;
-  ulong tx_depth = net_tile->xdp.xdp_tx_queue_size;
+                        fd_topo_tile_t * xdp_tile ) {
+  ulong rx_depth = xdp_tile->xdp.xdp_rx_queue_size;
+  ulong tx_depth = xdp_tile->xdp.xdp_tx_queue_size;
   rx_depth += (rx_depth/2UL);
   tx_depth += (tx_depth/2UL);
 
-  if( net_tile->kind_id==0 ) {
+  if( xdp_tile->kind_id==0 ) {
     /* Double it for loopback XSK */
     rx_depth *= 2UL;
     tx_depth *= 2UL;
@@ -590,8 +590,8 @@ fd_topos_xdp_setup_mem( fd_topo_t *      topo,
 
   /* Count up the depth of all RX mcaches */
 
-  for( ulong j=0UL; j<(net_tile->out_cnt); j++ ) {
-    ulong link_id       = net_tile->out_link_id[ j ];
+  for( ulong j=0UL; j<(xdp_tile->out_cnt); j++ ) {
+    ulong link_id       = xdp_tile->out_link_id[ j ];
     ulong mcache_obj_id = topo->links[ link_id ].mcache_obj_id;
     ulong depth = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.depth", mcache_obj_id );
     if( FD_UNLIKELY( depth==ULONG_MAX ) ) FD_LOG_ERR(( "Didn't find depth for mcache %s", topo->links[ link_id ].name ));
@@ -600,10 +600,10 @@ fd_topos_xdp_setup_mem( fd_topo_t *      topo,
 
   /* Create a dcache object */
 
-  ulong umem_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "net.%lu.umem", net_tile->kind_id );
+  ulong umem_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "net.%lu.umem", xdp_tile->kind_id );
   FD_TEST( umem_obj_id!=ULONG_MAX );
 
-  FD_TEST( net_tile->net.umem_dcache_obj_id > 0 );
+  FD_TEST( xdp_tile->net.umem_dcache_obj_id > 0 );
   fd_pod_insertf_ulong( topo->props, cum_frame_cnt, "obj.%lu.depth", umem_obj_id );
   fd_pod_insertf_ulong( topo->props, 2UL,           "obj.%lu.burst", umem_obj_id ); /* 4096 byte padding */
   fd_pod_insertf_ulong( topo->props, 2048UL,        "obj.%lu.mtu",   umem_obj_id );
@@ -636,11 +636,11 @@ fd_topo_install_xdp( fd_topo_t const * topo,
 
   /* Create a list of unique fds */
 
-  ulong net_tile_cnt = fd_topo_tile_name_cnt( topo, "net" );
-  for( ulong tile_kind_id=0UL; tile_kind_id<net_tile_cnt; tile_kind_id++ ) {
-    ulong net_tile_id = fd_topo_find_tile( topo, "net", tile_kind_id );
-    FD_TEST( net_tile_id!=ULONG_MAX );
-    fd_topo_tile_t const * tile = &topo->tiles[ net_tile_id ];
+  ulong xdp_tile_cnt = fd_topo_tile_name_cnt( topo, "xdp" );
+  for( ulong tile_kind_id=0UL; tile_kind_id<xdp_tile_cnt; tile_kind_id++ ) {
+    ulong xdp_tile_id = fd_topo_find_tile( topo, "xdp", tile_kind_id );
+    FD_TEST( xdp_tile_id!=ULONG_MAX );
+    fd_topo_tile_t const * tile = &topo->tiles[ xdp_tile_id ];
     uint if_idx = if_nametoindex( tile->xdp.if_phys ); FD_TEST( if_idx );
     ADD_IF_IDX( if_idx );
   }
@@ -662,19 +662,19 @@ fd_topo_install_xdp( fd_topo_t const * topo,
 
   /* Install */
 
-  ulong net0_tile_idx = fd_topo_find_tile( topo, "net", 0UL );
-  FD_TEST( net0_tile_idx!=ULONG_MAX );
-  fd_topo_tile_t const * net0_tile = &topo->tiles[ net0_tile_idx ];
+  ulong xdp0_tile_idx = fd_topo_find_tile( topo, "xdp", 0UL );
+  FD_TEST( xdp0_tile_idx!=ULONG_MAX );
+  fd_topo_tile_t const * xdp0_tile = &topo->tiles[ xdp0_tile_idx ];
 
   /* Get UDP ports to listen on */
   fd_net_rx_proto_t protos[ FD_NET_RX_PROTO_CNT ];
-  fd_net_rx_protos_list( protos, &net0_tile->net );
+  fd_net_rx_protos_list( protos, &xdp0_tile->net );
   ushort udp_port_candidates[ FD_NET_RX_PROTO_CNT ];
   for( ulong i=0UL; i<FD_NET_RX_PROTO_CNT; i++ ) udp_port_candidates[ i ] = protos[ i ].listen_port;
 
   for( uint i=0U; i<if_cnt; i++ ) {
     /* Override XDP mode for loopback */
-    char const * xdp_mode = net0_tile->xdp.xdp_mode;
+    char const * xdp_mode = xdp0_tile->xdp.xdp_mode;
     if( fds[ i ].if_idx==1U ) xdp_mode = "skb";
 
     fd_xdp_fds_t xdp_fds = fd_xdp_install(
@@ -820,9 +820,9 @@ fd_topos_net_tile_finish( fd_topo_t * topo,
                           ulong       net_kind_id ) {
   char const * provider = fd_pod_query_cstr( topo->props, "net.provider", "" );
   if( 0==strcmp( provider, "xdp" ) ) {
-    ulong tile_id = fd_topo_find_tile( topo, "net", net_kind_id );
+    ulong tile_id = fd_topo_find_tile( topo, "xdp", net_kind_id );
     if( FD_UNLIKELY( tile_id==ULONG_MAX ) ) {
-      FD_LOG_ERR(( "tile net:%lu not found", net_kind_id ));
+      FD_LOG_ERR(( "tile xdp:%lu not found", net_kind_id ));
     }
     fd_topos_xdp_setup_mem( topo, &topo->tiles[ tile_id ] );
   } else if( 0==strcmp( provider, "mlx5" ) ) {

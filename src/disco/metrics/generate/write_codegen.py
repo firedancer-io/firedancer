@@ -181,7 +181,7 @@ def _write_common(metrics: Metrics):
         f.write(f'const char * FD_METRICS_TILE_KIND_NAMES[FD_METRICS_TILE_KIND_CNT] = {{\n')
         for tile in Tile:
             if tile in metrics.tiles:
-                f.write(f'    "{tile.name.lower()}",\n')
+                f.write(f'    "{tile.kind}",\n')
         f.write('};\n\n')
 
         f.write(f'const ulong FD_METRICS_TILE_KIND_SIZES[FD_METRICS_TILE_KIND_CNT] = {{\n')

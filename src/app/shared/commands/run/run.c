@@ -408,7 +408,7 @@ main_pid_namespace( void * _args ) {
       if( FD_UNLIKELY( (tile->cpu_idx!=ULONG_MAX)!=pass ) ) continue;
 
       if( need_xdp ) {
-        if( FD_UNLIKELY( strcmp( tile->name, "net" ) ) ) {
+        if( FD_UNLIKELY( strcmp( tile->name, "xdp" ) ) ) {
           for( uint i=0U; i<xdp_fds_cnt; i++ ) {
             /* close XDP related file descriptors */
             if( FD_UNLIKELY( -1==fcntl( xdp_fds[i].xsk_map_fd,   F_SETFD, FD_CLOEXEC ) ) ) FD_LOG_ERR(( "fcntl(F_SETFD,FD_CLOEXEC) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -1627,7 +1627,7 @@ run_cmd_fn( args_t *   args FD_PARAM_UNUSED,
 
 static void
 run1_args_help( fd_action_help_t * help ) {
-  fd_action_help_arg( help, "<tile-name>", NULL,   "Type of tile to run (e.g. `net`, `quic`, `replay`).  A tile is a single\n"
+  fd_action_help_arg( help, "<tile-name>", NULL,   "Type of tile to run (e.g. `xdp`, `quic`, `replay`).  A tile is a single\n"
                                                   "thread pinned to a CPU core that performs one part of the validator's work" );
   fd_action_help_arg( help, "<kind-id>",   NULL,   "Zero-based index selecting which instance of that tile type to run\n"
                                                   "when the topology has more than one" );

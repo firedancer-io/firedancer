@@ -4960,7 +4960,7 @@ static fd_metrics_sample_field_t const fields_link[ 9 ] = {
 };
 
 fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
-  { "net", 22U, fields_net, 89UL, 1020UL },
+  { "xdp", 22U, fields_net, 89UL, 1020UL },
   { "mlx5", 23U, fields_mlx5, 75UL, 871UL },
   { "iavf", 64U, fields_iavf, 79UL, 919UL },
   { "sock", 24U, fields_sock, 52UL, 657UL },

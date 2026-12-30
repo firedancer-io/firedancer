@@ -19,7 +19,7 @@ endpoint:
 $ curl http://localhost:7999/metrics
 # HELP tile_pid The process ID of the tile.
 # TYPE tile_pid gauge
-tile_pid{kind="net",kind_id="0"} 1527373
+tile_pid{kind="xdp",kind_id="0"} 1527373
 tile_pid{kind="quic",kind_id="0"} 1527370
 tile_pid{kind="quic",kind_id="1"} 1527371
 tile_pid{kind="verify",kind_id="0"} 1527369

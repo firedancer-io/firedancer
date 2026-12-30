@@ -1472,7 +1472,7 @@ fd_topo_initialize( config_t * config ) {
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     fd_topo_configure_tile( &topo->tiles[ i ], config );
     if( FD_UNLIKELY( !strcmp( topo->tiles[ i ].name, "gui" ) ) ) topo->tiles[ i ].gui.tile_cnt = topo->tile_cnt;
-    if( FD_UNLIKELY( ( !strcmp( topo->tiles[ i ].name, "net" ) || !strcmp( topo->tiles[ i ].name, "sock" ) || !strcmp( topo->tiles[ i ].name, "mlx5" ) || !strcmp( topo->tiles[ i ].name, "iavf" ) ) ) ) {
+    if( FD_UNLIKELY( ( !strcmp( topo->tiles[ i ].name, "xdp" ) || !strcmp( topo->tiles[ i ].name, "sock" ) || !strcmp( topo->tiles[ i ].name, "mlx5" ) || !strcmp( topo->tiles[ i ].name, "iavf" ) ) ) ) {
       topo->tiles[ i ].net.votor_client_udp_port = config->tiles.votor.client_udp_port;
       topo->tiles[ i ].net.votor_server_udp_port = config->tiles.votor.server_udp_port;
     }
@@ -1556,7 +1556,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     fd_memcpy( tile->event.launch_cpus, config->launch_cpus, sizeof(tile->event.launch_cpus) );
     FD_TEST( fd_cstr_printf_check( tile->event.launch_cgroup, sizeof(tile->event.launch_cgroup), NULL, "%s", config->launch_cgroup ) );
 
-  } else if( FD_UNLIKELY( !strcmp( tile->name, "net"   ) ||
+  } else if( FD_UNLIKELY( !strcmp( tile->name, "xdp"   ) ||
                           !strcmp( tile->name, "sock"  ) ||
                           !strcmp( tile->name, "mlx5" ) ||
                           !strcmp( tile->name, "iavf" ) ) ) {

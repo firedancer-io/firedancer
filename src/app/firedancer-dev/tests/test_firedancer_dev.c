@@ -266,7 +266,7 @@ test_net_shred_links( fd_topo_t const * topo ) {
       seen |= 1UL<<consumer;
       k++;
     }
-    int is_net = !strcmp( net->name, "net"  ) ||
+    int is_net = !strcmp( net->name, "xdp"  ) ||
             !strcmp( net->name, "mlx5" ) ||
             !strcmp( net->name, "iavf" ) ||
             !strcmp( net->name, "sock" );

@@ -6,7 +6,7 @@ fd_net_tile_fib4_join( fd_fib4_t *            out,
                        fd_topo_t const *      topo,
                        fd_topo_tile_t const * net_tile,
                        int                    main_table ) {
-  if( 0==strcmp( net_tile->name, "net" ) ) {
+  if( 0==strcmp( net_tile->name, "xdp" ) ) {
     return fd_xdp_tile_fib4_join( out, topo, net_tile, main_table );
   } else if( 0==strcmp( net_tile->name, "mlx5" ) ) {
     return fd_mlx5_tile_fib4_join( out, topo, net_tile, main_table );

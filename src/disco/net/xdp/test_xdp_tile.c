@@ -84,7 +84,7 @@ add_neighbor( fd_neigh4_hmap_t * join,
 }
 
 static void
-setup_routing_table( fd_net_ctx_t * ctx,
+setup_routing_table( fd_xdp_ctx_t * ctx,
                      void * fib4_local_mem,
                      void * fib4_main_mem ) {
   /* Basic routing tables */
@@ -139,7 +139,7 @@ setup_routing_table( fd_net_ctx_t * ctx,
 }
 
 static void
-append_netdev( fd_net_ctx_t * ctx,
+append_netdev( fd_xdp_ctx_t * ctx,
                fd_netdev_t     netdev ) {
   ushort idx = ctx->net.router.netdev_tbl.hdr->dev_cnt;
   FD_TEST( idx < ctx->net.router.netdev_tbl.hdr->dev_max );
@@ -147,14 +147,14 @@ append_netdev( fd_net_ctx_t * ctx,
   ctx->net.router.netdev_tbl.hdr->dev_cnt   = (ushort)(idx + (ushort)1);
 }
 
-/* Test net_tx_ready for all code paths */
+/* Test xdp_tx_ready for all code paths */
 static void
-test_net_tx_ready( void ) {
+test_xdp_tx_ready( void ) {
   fd_xdp_ring_t tx_ring;
   uint tx_prod_val = 0;
   uint tx_cons_val = 0;
 
-  fd_net_free_ring_t free_ring;
+  fd_xdp_free_ring_t free_ring;
   ulong free_queue[128];
 
   /* Setup tx_ring */
@@ -175,20 +175,20 @@ test_net_tx_ready( void ) {
   tx_cons_val = tx_ring.cached_cons = 90;
   free_ring.prod = 10;
   free_ring.cons = 5;
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 1 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 1 );
 
   /* Free ring empty (prod == cons) - should return 0 */
   tx_prod_val = tx_ring.cached_prod = 100;
   tx_cons_val = tx_ring.cached_cons = 90;
   free_ring.prod = free_ring.cons = 20; /* empty */
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 0 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 0 );
 
   /* TX ring full - should return 0 */
   tx_prod_val = tx_ring.cached_prod = 200;
   tx_cons_val = tx_ring.cached_cons = 72; /* 200 - 72 = 128, exactly depth */
   free_ring.prod = 30;
   free_ring.cons = 25;
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 0 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 0 );
 
   /* TX ring appears full with stale cache, but actually not full */
   tx_ring.cached_prod = 300;
@@ -197,41 +197,41 @@ test_net_tx_ready( void ) {
   tx_cons_val = 200; /* consumer made progress, 300 - 200 = 100 */
   free_ring.prod = 40;
   free_ring.cons = 35;
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 1 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 1 );
   FD_TEST( tx_ring.cached_cons == 200 ); /* verify cache was refreshed */
 
   /* Both blocking conditions (free empty AND tx full) */
   tx_prod_val = tx_ring.cached_prod = 500;
   tx_cons_val = tx_ring.cached_cons = 372; /* 500 - 372 = 128, full */
   free_ring.prod = free_ring.cons = 60; /* empty*/
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 0 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 0 );
 
   /* Edge case - tx ring with one slot available */
   tx_prod_val = tx_ring.cached_prod = 600;
   tx_cons_val = tx_ring.cached_cons = 473; /* 600 - 473 = 127, one slot */
   free_ring.prod = 70;
   free_ring.cons = 69;
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 1 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 1 );
 
   /* Edge case - free ring with one buffer available */
   tx_prod_val = tx_ring.cached_prod = 700;
   tx_cons_val = tx_ring.cached_cons = 690;
   free_ring.prod = 81;
   free_ring.cons = 80; /* one buffer */
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 1 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 1 );
 
   /* TX ring empty (should be ready) */
   tx_prod_val = tx_ring.cached_prod = 800;
   tx_cons_val = tx_ring.cached_cons = 800;
   free_ring.prod = 110;
   free_ring.cons = 105;
-  FD_TEST( net_tx_ready( &tx_ring, &free_ring ) == 1 );
+  FD_TEST( xdp_tx_ready( &tx_ring, &free_ring ) == 1 );
 
-  FD_LOG_NOTICE(( "test_net_tx_ready: pass" ));
+  FD_LOG_NOTICE(( "test_xdp_tx_ready: pass" ));
 }
 
 static void
-setup_netdev_table( fd_net_ctx_t * ctx ) {
+setup_netdev_table( fd_xdp_ctx_t * ctx ) {
   ctx->net.router.netdev_tbl.hdr->dev_cnt = 0;
 
   append_netdev( ctx, (fd_netdev_t) {
@@ -280,7 +280,7 @@ setup_netdev_table( fd_net_ctx_t * ctx ) {
    Returns the size of the tagged frame received. */
 
 static ulong
-recv_vlan_pkt( fd_net_ctx_t *         ctx,
+recv_vlan_pkt( fd_xdp_ctx_t *         ctx,
                fd_stem_context_t *    stem,
                fd_frag_meta_t const * mcache,
                ushort                 inner_type ) {
@@ -422,9 +422,9 @@ static fd_net_sock_ops_t const mock_sock_ops = {
    before_frag to free_tx without sending it. */
 
 static void
-release_tx_frame( fd_net_ctx_t * ctx ) {
+release_tx_frame( fd_xdp_ctx_t * ctx ) {
   FD_TEST( ctx->tx_op.frame );
-  fd_net_free_ring_t * free = &ctx->free_tx;
+  fd_xdp_free_ring_t * free = &ctx->free_tx;
   free->queue[ free->prod & (free->depth-1UL) ] = (ulong)ctx->tx_op.frame;
   free->prod       = fd_seq_inc( free->prod, 1UL );
   ctx->tx_op.frame = NULL;
@@ -441,7 +441,7 @@ release_tx_frame( fd_net_ctx_t * ctx ) {
    packet sent. */
 
 static ulong
-send_fallback_pkt( fd_net_ctx_t * ctx,
+send_fallback_pkt( fd_xdp_ctx_t * ctx,
                    ulong *        tx_seq,
                    ulong *        tx_chunk,
                    uint           dst_ip,
@@ -471,7 +471,7 @@ send_fallback_pkt( fd_net_ctx_t * ctx,
   ulong const pkt_sz = sizeof(pkt);
 
   fd_xsk_t *           xsk          = &ctx->xsk[ XSK_IDX_MAIN ];
-  fd_net_free_ring_t * free         = &ctx->free_tx;
+  fd_xdp_free_ring_t * free         = &ctx->free_tx;
   uint const           tx_prod_before = xsk->ring_tx.cached_prod;
   ulong const          free_cnt_before = free->prod-free->cons;
 
@@ -519,7 +519,7 @@ send_fallback_pkt( fd_net_ctx_t * ctx,
   return pkt_sz;
 }
 
-/* Multi-shred RX steering test.  A net tile with three shred tiles
+/* Multi-shred RX steering test.  An XDP tile with three shred tiles
    whose net_shred out links are created out of kind_id order, behind a
    non-shred out link, so that no shred tile's out index equals its
    kind_id.  Every output has a tiny mcache so that the per-output seqs
@@ -546,7 +546,7 @@ static uchar steer_umem[ (STEER_FRAME_CNT+1UL)*FD_NET_MTU ] __attribute__((align
 static uchar steer_mcache_mem[ STEER_OUT_CNT ][ FD_MCACHE_FOOTPRINT( STEER_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
 
 static struct {
-  fd_net_ctx_t      ctx;
+  fd_xdp_ctx_t      ctx;
   fd_frag_meta_t *  mcache    [ STEER_OUT_CNT ];
   ulong             seqs      [ STEER_OUT_CNT ];
   ulong             depths    [ STEER_OUT_CNT ];
@@ -620,7 +620,7 @@ steer_find_fec( ulong  slot,
 }
 
 /* steer_rx receives one packet (see steer_write_pkt) through the XDP
-   RX ring and net_rx_event.  Asserts it was published only to out link
+   RX ring and xdp_rx_event.  Asserts it was published only to out link
    exp_out, and that the frame returned to the fill ring is the one the
    publish displaced from exp_out's mcache line. */
 
@@ -631,7 +631,7 @@ steer_rx( ushort dport,
           uint   shred_idx,
           ulong  dgram_sz,
           ulong  exp_out ) {
-  fd_net_ctx_t * ctx          = &steer.ctx;
+  fd_xdp_ctx_t * ctx          = &steer.ctx;
   fd_xsk_t *     xsk          = &ctx->xsk[ XSK_IDX_MAIN ];
   ulong const    chunk0       = ctx->net.pkt_buf_chunk0;
   ulong const    frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
@@ -655,7 +655,7 @@ steer_rx( ushort dport,
   ulong const exp_free  = steer.line_chunk[ exp_out ][ line ];
   uint  const fill_prod = xsk->ring_fr.cached_prod;
 
-  net_rx_event( ctx, &steer.stem, xsk, rx_seq );
+  xdp_rx_event( ctx, &steer.stem, xsk, rx_seq );
   FD_TEST( xsk->ring_rx.cached_cons==rx_seq+1U );
 
   /* Published to exp_out only */
@@ -682,7 +682,7 @@ steer_rx( ushort dport,
 static void
 test_rx_shred_steer( void ) {
   memset( &steer, 0, sizeof(steer) );
-  fd_net_ctx_t * ctx          = &steer.ctx;
+  fd_xdp_ctx_t * ctx          = &steer.ctx;
   ulong const    frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
   ulong const    chunk0       = frame_chunks; /* frame 0 is unused so no chunk is 0 */
 
@@ -690,17 +690,17 @@ test_rx_shred_steer( void ) {
   static fd_topo_t topo[1];
   FD_TEST( fd_topob_new( topo, "test_shred_steer" ) );
   fd_topob_wksp( topo, "wksp" );
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "net", "wksp", "wksp", 0UL, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "xdp", "wksp", "wksp", 0UL, 0, 0, 0 );
   topo_tile->net.shred_listen_port         = SHRED_PORT;
   topo_tile->net.repair_client_listen_port = REPAIR_PORT;
   topo_tile->net.gossip_listen_port        = GOSSIP_PORT;
   for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) fd_topob_tile( topo, "shred", "wksp", "wksp", 0UL, 0, 0, 0 );
   fd_topob_link( topo, "net_gossvf", "wksp", STEER_DEPTH, 0UL, 1UL );
-  fd_topob_tile_out( topo, "net", 0UL, "net_gossvf", 0UL );
+  fd_topob_tile_out( topo, "xdp", 0UL, "net_gossvf", 0UL );
   ulong const link_consumer[ STEER_SHRED_CNT ] = { 2UL, 0UL, 1UL };
   for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) {
     fd_topob_link( topo, "net_shred", "wksp", STEER_DEPTH, 0UL, 1UL );
-    fd_topob_tile_out( topo, "net", 0UL, "net_shred", k );
+    fd_topob_tile_out( topo, "xdp", 0UL, "net_shred", k );
     fd_topob_tile_in( topo, "shred", link_consumer[ k ], "wksp", "net_shred", k, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
   }
 
@@ -824,7 +824,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  test_net_tx_ready();
+  test_xdp_tx_ready();
   test_rx_shred_steer();
 
   ulong cpu_idx = fd_tile_cpu_id( fd_tile_idx() );
@@ -838,7 +838,7 @@ main( int     argc,
   /* Mock a topology */
   static fd_topo_t topo[1];
   fd_topob_wksp( topo, "wksp" );
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "net", "wksp", "wksp", cpu_idx, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "xdp", "wksp", "wksp", cpu_idx, 0, 0, 0 );
   topo_tile->xdp.xdp_rx_queue_size = (uint)rxq_depth;
   topo_tile->xdp.xdp_tx_queue_size = (uint)txq_depth;
   topo_tile->xdp.free_ring_depth   = (uint)txq_depth;
@@ -850,11 +850,11 @@ main( int     argc,
   FD_TEST( topo_tile->tile_obj_id == topo->tile_cnt - 1 );
 
   /* Allocate tile memory */
-  fd_topo_tile_t * net_tile = fd_wksp_alloc_laddr( wksp, scratch_align(), scratch_footprint( topo_tile ), WKSP_TAG );
-  FD_TEST( net_tile );
-  memset( net_tile, 0, sizeof(fd_topo_net_tile_t) );
-  topo->objs[ topo_tile->tile_obj_id ].offset = (ulong)net_tile - (ulong)wksp;
-  FD_TEST( fd_topo_obj_laddr( topo, topo_tile->tile_obj_id )==net_tile );
+  fd_topo_tile_t * xdp_tile = fd_wksp_alloc_laddr( wksp, scratch_align(), scratch_footprint( topo_tile ), WKSP_TAG );
+  FD_TEST( xdp_tile );
+  memset( xdp_tile, 0, sizeof(fd_topo_net_tile_t) );
+  topo->objs[ topo_tile->tile_obj_id ].offset = (ulong)xdp_tile - (ulong)wksp;
+  FD_TEST( fd_topo_obj_laddr( topo, topo_tile->tile_obj_id )==xdp_tile );
 
 
   /* Net tile UMEM/dcache */
@@ -926,15 +926,15 @@ main( int     argc,
   fd_topob_tile( topo, "shred", "wksp", "wksp", cpu_idx, 0, 0, 0 );
 
   /* Attach links to tile */
-  fd_topob_tile_out( topo, "net", 0UL, "net_shred", 0UL );
+  fd_topob_tile_out( topo, "xdp", 0UL, "net_shred", 0UL );
   fd_topob_tile_in( topo, "shred", 0UL, "wksp", "net_shred", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
-  fd_topob_tile_in( topo, "net", 0UL, "wksp", "shred_net", 0UL, 0, 1 );
+  fd_topob_tile_in( topo, "xdp", 0UL, "wksp", "shred_net", 0UL, 0, 1 );
 
   /* Manual "privileged_init/unprivileged init" */
   void * scratch      = fd_topo_obj_laddr( topo, topo_tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_net_ctx_t * ctx  = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_net_ctx_t ), sizeof( fd_net_ctx_t ) );
-  fd_memset( ctx, 0, sizeof(fd_net_ctx_t) );
+  fd_xdp_ctx_t * ctx  = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_xdp_ctx_t ), sizeof( fd_xdp_ctx_t ) );
+  fd_memset( ctx, 0, sizeof(fd_xdp_ctx_t) );
   FD_TEST( fd_net_sock_init_ops( &ctx->net.sock, &mock_sock_ops )==&ctx->net.sock );
   ctx->net.tile_cnt = 1UL;
   ctx->free_tx.queue  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), topo_tile->xdp.free_ring_depth * sizeof(ulong) );
@@ -1528,7 +1528,7 @@ main( int     argc,
     /* before credit -  test rx path ***********************************
 
        When the NIC receives a packet, the kernel moves a frame from
-       FILL to RX.  Then the net tile before_credit callback moves the
+       FILL to RX.  Then the XDP tile before_credit callback moves the
        frame from RX to mcache. */
 
     /* Pop frame off FILL ring */
@@ -1545,7 +1545,7 @@ main( int     argc,
     xsk->ring_rx.packet_ring[ xdp_rx_ring_prod ].len  = (uint)before_credit_input_sz;
     xdp_rx_ring_prod++;
 
-    /* Get net tile to move RX frame->mline */
+    /* Get XDP tile to move RX frame->mline */
     ulong const seq_before = stem->seqs[0];
     fd_frag_meta_t const * mline = rx_link->mcache + fd_mcache_line_idx( seq_before, fd_mcache_depth( rx_link->mcache ) );
     before_credit( ctx, stem, &charge_busy );
@@ -1703,7 +1703,7 @@ main( int     argc,
     /* Fallback packets share the main XSK's TX frame accounting, so they
        are dropped when no free TX frame is available. */
     {
-      fd_net_free_ring_t * free           = &ctx->free_tx;
+      fd_xdp_free_ring_t * free           = &ctx->free_tx;
       ulong const          full_before    = ctx->metrics.tx_full_fail_cnt;
       ulong const          free_cons      = free->cons;
       free->cons = free->prod;
@@ -2018,7 +2018,7 @@ main( int     argc,
     FD_TEST( stem->seqs[0] == seq_before );  /* No sequence advancement */
   }
 
-  /* Route deltas and flushes are applied on the net tile's Stem thread. */
+  /* Route deltas and flushes are applied on the XDP tile's Stem thread. */
   ctx->net.in_kind[7] = FD_NET_IN_KIND_IPROUTE;
   ctx->net.iproute_msg = (fd_iproute_msg_t) {
     .hop={ .rtype=FD_FIB4_RTYPE_UNICAST, .if_idx=77U },
@@ -2110,7 +2110,7 @@ main( int     argc,
     uint const  rx_seq         = xsk->ring_rx.cached_cons;
     uint const  fill_prod      = xsk->ring_fr.cached_prod;
     xsk->ring_rx.packet_ring[ rx_seq & (xsk->ring_rx.depth-1U) ] = (struct xdp_desc){ .addr=last_frame_off+256UL, .len=0U };
-    net_rx_event( ctx, stem, xsk, rx_seq );
+    xdp_rx_event( ctx, stem, xsk, rx_seq );
     FD_TEST( xsk->ring_rx.cached_cons==rx_seq+1U );
     FD_TEST( xsk->ring_fr.cached_prod==fill_prod+1U );
     FD_TEST( xsk->ring_fr.frame_ring[ fill_prod & (xsk->ring_fr.depth-1U) ]==last_frame_off );

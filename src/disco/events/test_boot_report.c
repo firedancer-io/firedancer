@@ -196,7 +196,7 @@ main( int     argc,
   for( ulong i=0UL; i<8UL; i++ ) report->cpu_to_core[ i ] = (ushort)(i/2UL);
 
   topo->tile_cnt = 2UL;
-  strcpy( topo->tiles[ 0 ].name, "net" );
+  strcpy( topo->tiles[ 0 ].name, "xdp" );
   topo->tiles[ 0 ].cpu_idx = 1UL;
   topo->tiles[ 0 ].floats  = 1;
   topo->tiles[ 0 ].out_cnt = 1UL;
@@ -207,13 +207,13 @@ main( int     argc,
   topo->tiles[ 1 ].in_link_id[ 0 ] = 0UL;
   topo->tiles[ 1 ].event_link_id = ULONG_MAX;
   topo->tiles[ 0 ].event_link_id = ULONG_MAX;
-  /* loopback sock copies a pinned net's CPU, and a startup-only
+  /* loopback sock copies a pinned xdp's CPU, and a startup-only
      genesi reuses execle's CPU: neither is a shared core; replay on
      cpu 2's sibling with dedup is.  The launchers found no float pool,
-     so floating net:0 runs pinned on cpu 1, sharing net:1's core */
+     so floating xdp:0 runs pinned on cpu 1, sharing xdp:1's core */
   topo->tile_cnt = 8UL;
   report->float_pool = 0;
-  strcpy( topo->tiles[ 2 ].name, "net" );
+  strcpy( topo->tiles[ 2 ].name, "xdp" );
   topo->tiles[ 2 ].kind_id = 1UL;
   topo->tiles[ 2 ].cpu_idx = 0UL;
   strcpy( topo->tiles[ 3 ].name, "sock" );
@@ -245,13 +245,13 @@ main( int     argc,
   FD_TEST( report->topology_json_len );
   FD_LOG_NOTICE(( "topology_json %s", report->topology_json ));
   FD_TEST( strstr( report->topology_json, "\"cpu_idx\":1,\"floats\":true,\"core_shared\":true,\"sibling_cpu\":0," ) );
-  FD_TEST( strstr( report->topology_json, "\"kind\":\"net\",\"kind_id\":1,\"cpu_idx\":0,\"floats\":false,\"core_shared\":true," ) );
+  FD_TEST( strstr( report->topology_json, "\"kind\":\"xdp\",\"kind_id\":1,\"cpu_idx\":0,\"floats\":false,\"core_shared\":true," ) );
   FD_TEST( strstr( report->topology_json, "\"cpu_idx\":-1,\"floats\":false,\"core_shared\":false,\"sibling_cpu\":-1" ) );
   FD_TEST( strstr( report->topology_json, "\"kind\":\"genesi\",\"kind_id\":0,\"cpu_idx\":4,\"floats\":false,\"core_shared\":false,\"sibling_cpu\":5," ) );
   FD_TEST( strstr( report->topology_json, "\"kind\":\"execle\",\"kind_id\":0,\"cpu_idx\":4,\"floats\":false,\"core_shared\":false," ) );
   FD_TEST( strstr( report->topology_json, "\"kind\":\"replay\",\"kind_id\":0,\"cpu_idx\":3,\"floats\":false,\"core_shared\":true,\"sibling_cpu\":2," ) );
   FD_TEST( strstr( report->topology_json, "\"kind\":\"dedup\",\"kind_id\":0,\"cpu_idx\":2,\"floats\":false,\"core_shared\":true," ) );
-  FD_TEST( strstr( report->topology_json, "\"kind\":\"sock\",\"kind_id\":0,\"cpu_idx\":0,\"floats\":false,\"core_shared\":true," ) ); /* via net:0 */
+  FD_TEST( strstr( report->topology_json, "\"kind\":\"sock\",\"kind_id\":0,\"cpu_idx\":0,\"floats\":false,\"core_shared\":true," ) ); /* via xdp:0 */
 
   ulong sz = 0UL;
   uchar const * msg = fd_circq_cursor_advance( circq, &sz );
@@ -270,7 +270,7 @@ main( int     argc,
   check_msg( buf->cur, tlv->len, "Event", report );
   FD_LOG_NOTICE(( "decode cross-check against events.proto passed" ));
 
-  /* With a float pool floaters float and never share: net:1 and its
+  /* With a float pool floaters float and never share: xdp:1 and its
      loopback sock are alone again */
   static fd_boot_report_t pooled[1];
   *pooled = *report;
@@ -278,7 +278,7 @@ main( int     argc,
   fd_boot_report_publish( pooled, topo, circq, client );
   FD_TEST( fd_circq_cursor_advance( circq, &sz ) );
   FD_TEST( strstr( pooled->topology_json, "\"cpu_idx\":1,\"floats\":true,\"core_shared\":false,\"sibling_cpu\":0," ) );
-  FD_TEST( strstr( pooled->topology_json, "\"kind\":\"net\",\"kind_id\":1,\"cpu_idx\":0,\"floats\":false,\"core_shared\":false," ) );
+  FD_TEST( strstr( pooled->topology_json, "\"kind\":\"xdp\",\"kind_id\":1,\"cpu_idx\":0,\"floats\":false,\"core_shared\":false," ) );
   FD_TEST( strstr( pooled->topology_json, "\"kind\":\"sock\",\"kind_id\":0,\"cpu_idx\":0,\"floats\":false,\"core_shared\":false," ) );
 
   /* Two floaters fall back to pinned without a pool: snapdc and snapin

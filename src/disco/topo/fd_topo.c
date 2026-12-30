@@ -248,8 +248,8 @@ fd_topo_tile_extra_normal_pages( fd_topo_tile_t const * tile ) {
     key_pages += 3UL;
   }
 
-  if( !strcmp( tile->name, "net" ) ) {
-      /* net tile uses normal pages to hold xsk rings */
+  if( !strcmp( tile->name, "xdp" ) ) {
+      /* XDP tile uses normal pages to hold xsk rings */
 
       /* xdp_desc struct is in linux UAPI so its size can be
          safely assumed */

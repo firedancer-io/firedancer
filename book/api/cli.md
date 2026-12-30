@@ -218,7 +218,7 @@ $ firedancer metrics --config ~/config.toml
 # HELP tile_pid The process ID of the tile.
 # TYPE tile_pid gauge
 tile_pid{kind="netlnk",kind_id="0"} 627750
-tile_pid{kind="net",kind_id="0"} 627759
+tile_pid{kind="xdp",kind_id="0"} 627759
 ```
 
 ## `set-identity`
@@ -581,7 +581,7 @@ $ firedancer mem --config config.toml
 ── Tiles (57) ──────────────────────────────────────────────────────────────────
    ID       MLOCK  NAME           KIND  WKSP   CPU  NUMA  LINKS / OBJECTS
     0    34.0 MiB  netlnk            0    89   any     0  in=[-80, -81]  out=[79]  objs=[149:rw 150:rw 151:rw 152:rw 153:rw 154:rw 158:rw 157:ro 164:rw 163:ro 531:rw]
-    1     1.3 GiB  net               0    88     1     0  in=[79, -1,  0, -2, -3, -4, -5]  out=[80, 82, 84, 86, 88, 90, 92]  objs=[155:rw 156:rw 157:rw 159:rw 151:ro 152:ro 153:ro 154:ro 160:rw 167:rw 160:rw 169:rw 160:rw 171:rw 160:rw 173:rw 160:rw 175:rw 160:rw 177:rw 160:rw 309:rw 2:ro 3:ro 311:rw 0:ro 1:ro 313:rw 4:ro 5:ro 315:rw 6:ro 7:ro 317:rw 8:ro 9:ro 337:rw 10:ro 11:ro]
+    1     1.3 GiB  xdp               0    88     1     0  in=[79, -1,  0, -2, -3, -4, -5]  out=[80, 82, 84, 86, 88, 90, 92]  objs=[155:rw 156:rw 157:rw 159:rw 151:ro 152:ro 153:ro 154:ro 160:rw 167:rw 160:rw 169:rw 160:rw 171:rw 160:rw 173:rw 160:rw 175:rw 160:rw 177:rw 160:rw 309:rw 2:ro 3:ro 311:rw 0:ro 1:ro 313:rw 4:ro 5:ro 315:rw 6:ro 7:ro 317:rw 8:ro 9:ro 337:rw 10:ro 11:ro]
 [...]
 ```
 

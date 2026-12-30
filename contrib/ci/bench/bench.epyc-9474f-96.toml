@@ -1,7 +1,7 @@
 # bench.toml for EPYC 9474F, 48 cores / 96 CPUs (ci4, ci8, ci9).  More
 # tiles, larger blocks and an explicit CPU map: pack, motor and the 8
 # execles share one L3 (CCD 6-11 + SMT 54-59), pack and motor with an
-# idle sibling, net:0 alone on CPU 92, shred:0 alone on core 4, sign:0
+# idle sibling, xdp:0 alone on CPU 92, shred:0 alone on core 4, sign:0
 # off shred's core, benchg in SMT pairs.  2 GiB shred cache: at 32 MiB
 # shred spills every leader FEC set to shredb with a synchronous pwrite
 # and is the wall (98% busy, -7% tps).  rserve stays off (bench.toml
@@ -10,7 +10,7 @@
 #
 # The map is positional and assumes this tile creation order (80 pinned
 # tiles, waker floats):
-#   netlnk:1 net:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
+#   netlnk:1 xdp:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
 #   shred:2 repair:1 replay:1 accdb:1 execrp:1 votor:1 quic:3 verify:42
 #   dedup:2 resolv:2 pack:1 execle:8 motor:1 sign:2 rpc:1 admin:1
 #   failov:1
