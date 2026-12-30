@@ -792,8 +792,14 @@ before_frag( fd_mlx5_tile_t * ctx,
              ulong            seq,
              ulong            sig ) {
   (void)seq;
-  /* Short circuit TX logic for route updates */
-  if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) return 0;
+  /* Skip TX processing for route and bond member updates. */
+  if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
+    if( sig & FD_NETLINK_BOND_SIG ) {
+      /* Bond TX member selection is not implemented yet. */
+      return 1;
+    }
+    return 0;
+  }
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 

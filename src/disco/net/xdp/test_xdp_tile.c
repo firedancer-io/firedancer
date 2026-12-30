@@ -2020,6 +2020,8 @@ main( int     argc,
 
   /* Route deltas and flushes are applied on the net tile's Stem thread. */
   ctx->net.in_kind[7] = FD_NET_IN_KIND_IPROUTE;
+  FD_TEST(  before_frag( ctx, 7UL, 0UL, fd_netlink_bond_sig( 3U ) ) );
+  FD_TEST( !before_frag( ctx, 7UL, 0UL, 0UL ) );
   ctx->net.iproute_msg = (fd_iproute_msg_t) {
     .hop={ .rtype=FD_FIB4_RTYPE_UNICAST, .if_idx=77U },
     .dst_addr=FD_IP4_ADDR( 203,0,113,7 ), .table_id=RT_TABLE_MAIN,

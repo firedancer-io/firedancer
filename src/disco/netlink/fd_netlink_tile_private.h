@@ -3,20 +3,43 @@
 
 #include "../../waltz/ip/fd_netlink1.h"
 #include "../metrics/generated/fd_metrics_netlnk.h"
-#include "../../waltz/mib/fd_netdev_tbl.h"
+#include "../../waltz/mib/fd_netdev_netlink.h"
+#include "fd_netlink_tile.h"
 #include "../../waltz/neigh/fd_neigh4_map.h"
 #include "../../waltz/neigh/fd_neigh4_probe.h"
 
 /* FD_NETLINK_TILE_CTX_MAGIC uniquely identifies a fd_netlink_tile_ctx_t.
-   CHange this whenever the fd_netlink_tile_ctx_t struct changes. */
+   Change this whenever the fd_netlink_tile_ctx_t struct changes. */
 
-#define FD_NETLINK_TILE_CTX_MAGIC (0xb86244c543ddca5fUL) /* random */
+#define FD_NETLINK_TILE_CTX_MAGIC (0xfb9aef30a2f22adaUL) /* random */
 
 struct fd_netlink_tile_ctx {
   ulong magic; /* ==FD_NETLINK_TILE_CTX_MAGIC */
 
   fd_netlink_t nl_monitor[1];
   fd_netlink_t nl_req[1];
+
+  struct {
+    uint nl_port_id; /* nl_monitor port ID used to identify RTM_GETLINK replies */
+    uint member_cnt;
+
+    /* links[0] is the bond. links[i+1] is member i in topology order. */
+    struct {
+      uint                  ifindex;
+      fd_netdev_bond_link_t state;
+      long                  lacp_recheck_tick;
+    } links[ 1UL+FD_TOPO_BOND_MEMBER_MAX ];
+
+    /* Bit i stays set until the RTM_GETLINK reply for links[i] arrives. */
+    uint pending_reply_mask;
+    int  query_needed;
+
+    long query_timeout_ticks;
+    long query_deadline_tick;
+
+    /* Zero forces the next TX mask to be published. */
+    ulong last_published_sig;
+  } bond;
 
   /* Pending actions */
   ulong action;
@@ -50,7 +73,7 @@ struct fd_netlink_tile_ctx {
   uchar             dump_buf[4096];
 
   /* A netlink datagram can contain multiple messages.  Retain the
-     unprocessed suffix when a route publication consumes the last
+     unprocessed suffix when a route or bond update consumes the last
      available Stem credit. */
   uchar monitor_buf[16384];
   long  monitor_buf_sz;

@@ -69,7 +69,8 @@ struct fd_net_tx_route {
   uint   use_gre;
   uint   gre_outer_src_ip;
   uint   gre_outer_dst_ip;
-  /* routing_failure is set if userland routing failed.  The packet is
+  /* routing_failure is set if userland routing failed or the provider
+     has no usable member for TX.  The packet is
      then sent on fd_net_tile_t::sock and routed by the kernel.  For a
      GRE route whose outer endpoint failed routing, use_gre is also set
      and the encapsulated packet is sent to gre_outer_dst_ip. */
@@ -350,7 +351,7 @@ fd_net_gre_tunnels_refresh( fd_net_tile_t *              ctx,
 }
 
 /* fd_net_tx_route_result_increment counts a transmit job this tile
-   accepted after route resolution.  Packets that failed userland routing
+   accepted after route resolution.  Packets using socket fallback
    take the slow path through the kernel, all others take the fast path
    (sent by the provider). */
 static inline void

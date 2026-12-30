@@ -1486,7 +1486,7 @@ message BlockReceivedFecSets {
   BlockReceivedFecSetsFinalShredSource final_shred_source = 9;
 }
 
-// Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+// Transmit jobs that selected the kernel fallback, by reason
 message MetricsNetPktTxSlowPathRouted {
   // No matching route
   uint64 no_route = 1;
@@ -1498,13 +1498,15 @@ message MetricsNetPktTxSlowPathRouted {
   uint64 unsupported_interface = 4;
   // Next-hop neighbor unresolved or inactive
   uint64 no_neighbor = 5;
+  // No usable TX member
+  uint64 no_usable_tx_member = 6;
 }
 
 // Transmit jobs accepted after route resolution, by result
 message MetricsNetPktTxRouted {
   // Userland routing succeeded and selected the configured provider
   uint64 fast_path = 1;
-  // Failed userland routing and selected the kernel fallback
+  // Selected the kernel fallback
   uint64 slow_path = 2;
 }
 
@@ -1602,7 +1604,7 @@ message MetricsNetRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
-// Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+// Transmit jobs that selected the kernel fallback, by reason
 message MetricsMlx5PktTxSlowPathRouted {
   // No matching route
   uint64 no_route = 1;
@@ -1614,13 +1616,15 @@ message MetricsMlx5PktTxSlowPathRouted {
   uint64 unsupported_interface = 4;
   // Next-hop neighbor unresolved or inactive
   uint64 no_neighbor = 5;
+  // No usable TX member
+  uint64 no_usable_tx_member = 6;
 }
 
 // Transmit jobs accepted after route resolution, by result
 message MetricsMlx5PktTxRouted {
   // Userland routing succeeded and selected the configured provider
   uint64 fast_path = 1;
-  // Failed userland routing and selected the kernel fallback
+  // Selected the kernel fallback
   uint64 slow_path = 2;
 }
 
@@ -9154,7 +9158,7 @@ message MetricsMotorRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
-// Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+// Transmit jobs that selected the kernel fallback, by reason
 message MetricsIavfPktTxSlowPathRouted {
   // No matching route
   uint64 no_route = 1;
@@ -9166,13 +9170,15 @@ message MetricsIavfPktTxSlowPathRouted {
   uint64 unsupported_interface = 4;
   // Next-hop neighbor unresolved or inactive
   uint64 no_neighbor = 5;
+  // No usable TX member
+  uint64 no_usable_tx_member = 6;
 }
 
 // Transmit jobs accepted after route resolution, by result
 message MetricsIavfPktTxRouted {
   // Userland routing succeeded and selected the configured provider
   uint64 fast_path = 1;
-  // Failed userland routing and selected the kernel fallback
+  // Selected the kernel fallback
   uint64 slow_path = 2;
 }
 
@@ -10710,7 +10716,7 @@ message MetricsNet {
   uint64 vlan_pkt_rx = 48;
   // Transmit jobs accepted after route resolution, by result
   MetricsNetPktTxRouted pkt_tx_routed = 49;
-  // Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+  // Transmit jobs that selected the kernel fallback, by reason
   MetricsNetPktTxSlowPathRouted pkt_tx_slow_path_routed = 50;
   // Packets submitted to a kernel socket on the slow path; subset of PktTxSubmitted
   uint64 pkt_tx_slow_path_submitted = 51;
@@ -10794,7 +10800,7 @@ message MetricsMlx5 {
   uint64 vlan_pkt_rx = 37;
   // Transmit jobs accepted after route resolution, by result
   MetricsMlx5PktTxRouted pkt_tx_routed = 38;
-  // Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+  // Transmit jobs that selected the kernel fallback, by reason
   MetricsMlx5PktTxSlowPathRouted pkt_tx_slow_path_routed = 39;
   // Packets submitted to a kernel socket on the slow path
   uint64 pkt_tx_slow_path_submitted = 40;
@@ -14456,7 +14462,7 @@ message MetricsIavf {
   // Transmit jobs dropped, by reason
   MetricsIavfPktTxDropped pkt_tx_dropped = 34;
   // Transmit jobs dropped because no configured VF or bond member can send traffic
-  uint64 pkt_tx_no_link_dropped = 35;
+  uint64 pkt_tx_no_link_dropped = 35 [deprecated = true];
   // Loopback transmit jobs dropped because the socket send failed or accepted only part of a batch
   uint64 pkt_tx_loopback_failed = 36;
   // GRE transmit jobs submitted to the NIC or a kernel socket
@@ -14471,7 +14477,7 @@ message MetricsIavf {
   uint64 vlan_pkt_rx = 41;
   // Transmit jobs accepted after route resolution, by result
   MetricsIavfPktTxRouted pkt_tx_routed = 42;
-  // Transmit jobs that failed userland routing and selected the kernel fallback, by reason
+  // Transmit jobs that selected the kernel fallback, by reason
   MetricsIavfPktTxSlowPathRouted pkt_tx_slow_path_routed = 43;
   // Packets submitted to a kernel socket on the slow path
   uint64 pkt_tx_slow_path_submitted = 44;
