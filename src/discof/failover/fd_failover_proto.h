@@ -127,6 +127,8 @@ struct __attribute__((packed)) fd_failover_admission_challenge {
 typedef struct fd_failover_admission_challenge fd_failover_admission_challenge_t;
 FD_STATIC_ASSERT( sizeof(fd_failover_admission_challenge_t)==104UL, admission_challenge_layout );
 
+/* Ed25519 admission response header only.  The general wire header is
+   server_flight_sz followed by fd_failover_proof_sz(auth) proof bytes. */
 struct __attribute__((packed)) fd_failover_admission_response {
   ushort server_flight_sz;
   uchar  proof[ FD_FAILOVER_ADMISSION_ED25519_SIG_SZ ];
