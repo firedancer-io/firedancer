@@ -535,11 +535,10 @@ struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
   fd_spinlock_t grow_lock      __attribute__((aligned(64)));
 
-  /* Set non-zero by the snapin tile while a snapshot is being loaded.
-     Suppresses compaction enqueue so the compaction tile does not race
-     with bulk snapshot writes; fd_accdb_snapshot_load_end performs a
-     one-shot sweep to enqueue any partitions that crossed the
-     fragmentation threshold during the load. */
+  /* Set non-zero by snapshot_load_begin and cleared by snapshot_load_end
+     to suppress compaction enqueues and background_compact while a
+     snapshot loads.  snapshot_load_end sweeps all partitions once the
+     load finishes. */
   int snapshot_loading;
 
   /* Set at construction (fd_accdb_shmem_new) when this validator

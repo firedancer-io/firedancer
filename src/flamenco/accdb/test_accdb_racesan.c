@@ -261,6 +261,14 @@ struct fiber {
     struct {
       fd_accdb_fork_id_t fork_id;
       uchar              pubkey[ 32UL ];
+      ulong              slot;
+      ulong              lamports;
+      ulong              file_offset;
+    } snap_write;
+
+    struct {
+      fd_accdb_fork_id_t fork_id;
+      uchar              pubkey[ 32UL ];
       ulong              expect_lamports;
       uchar              expect_owner0;     /* expected owner[0] tag */
       ulong              expect_data_len;
@@ -3922,6 +3930,133 @@ test_walk_vs_deferred_stack( void ) {
   test_shmem_delete();
 }
 
+static void
+fiber_snap_write_exec( void * _f ) {
+  fiber_t * f = _f;
+  uchar const * pks[ 1 ] = { f->snap_write.pubkey };
+  ulong         sls[ 1 ] = { f->snap_write.slot };
+  ulong         las[ 1 ] = { f->snap_write.lamports };
+  ulong         dls[ 1 ] = { 0UL };
+  int           exs[ 1 ] = { 0 };
+  ulong         fos[ 1 ] = { f->snap_write.file_offset };
+  ulong ig, re, lo, rl, il;
+  uchar res[ 1 ];
+  FD_TEST( !fd_accdb_snapshot_write_batch( f->accdb, f->snap_write.fork_id, 1UL,
+                                           pks, sls, las, dls, exs, fos,
+                                           &ig, &re, &lo, &rl, &il, res ) );
+}
+
+static fd_racesan_async_t *
+fiber_snap_write( fiber_t *          fiber,
+                  fd_accdb_t *       accdb,
+                  fd_accdb_fork_id_t fork_id,
+                  uchar const *      pubkey,
+                  ulong              slot,
+                  ulong              lamports,
+                  ulong              file_offset ) {
+  fiber->accdb                  = accdb;
+  fiber->snap_write.fork_id     = fork_id;
+  fd_memcpy( fiber->snap_write.pubkey, pubkey, 32UL );
+  fiber->snap_write.slot        = slot;
+  fiber->snap_write.lamports    = lamports;
+  fiber->snap_write.file_offset = file_offset;
+  fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_snap_write_exec, fiber );
+  return fiber->async;
+}
+
+static void
+seq_snap_write( fd_accdb_t *       accdb,
+                fd_accdb_fork_id_t fork_id,
+                uchar const *      pubkey,
+                ulong              slot,
+                ulong              lamports,
+                ulong              data_len ) {
+  ulong off = fd_accdb_snapshot_reserve_write( accdb, sizeof(fd_accdb_disk_meta_t)+data_len, 0UL );
+  fd_accdb_disk_meta_t meta;
+  fd_memcpy( meta.pubkey, pubkey, 32UL );
+  meta.size       = (uint)data_len;
+  meta.generation = 0U;
+  fd_memset( meta.owner, 0, 32UL );
+  FD_TEST( pwrite( g_fd, meta.b, sizeof(meta), (long)off )==(long)sizeof(meta) );
+  uchar const * pks[ 1 ] = { pubkey };
+  ulong sls[ 1 ] = { slot }, las[ 1 ] = { lamports }, dls[ 1 ] = { data_len }, fos[ 1 ] = { off };
+  int   exs[ 1 ] = { 0 };
+  ulong ig, re, lo, rl, il; uchar res[ 1 ];
+  FD_TEST( !fd_accdb_snapshot_write_batch( accdb, fork_id, 1UL, pks, sls, las, dls, exs, fos,
+                                           &ig, &re, &lo, &rl, &il, res ) );
+}
+
+/* test_snapshot_write_epoch_pin (defensive out-of-contract stress):
+   park fd_accdb_snapshot_write_batch mid-walk on a colliding node X of
+   a sibling fork, verify a frozen-root read succeeds, purge X and run
+   background passes, proving the writer's published epoch keeps
+   done.retiring set until the writer exits, and that the writer
+   restarts cleanly via fd_accdb_acc_unlinked. */
+static void
+test_snapshot_write_epoch_pin( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new(); /* join 0 */
+  fd_accdb_t * jw  = join_new(); /* join 1 */
+  fd_accdb_t * jr  = join_new(); /* join 2 */
+  fd_accdb_t * jb  = join_new(); /* join 3 */
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  ulong chain_msk = g_shmem->chain_cnt - 1UL;
+
+  uchar K[ 32UL ]; mk_key( 2000UL, K );
+  uchar X[ 32UL ];
+  ulong hk = fd_hash32( K, g_shmem->seed ) & chain_msk;
+  for( ulong j=1UL;; j++ ) {
+    mk_key( 2000UL+j, X );
+    if( ( fd_hash32( X, g_shmem->seed ) & chain_msk )==hk ) break;
+  }
+
+  fd_accdb_snapshot_load_begin( ctl );
+  seq_snap_write( ctl, SENTINEL, K, 100UL, 500UL, 0UL );
+
+  /* Colliding sibling fork entry sits at chain head: dead's X -> root's K. */
+  fd_accdb_fork_id_t dead = fd_accdb_attach_child( ctl, root );
+  seq_snap_write( ctl, dead, X, 150UL, 77UL, 0UL );
+
+  fd_accdb_fork_id_t incr = fd_accdb_attach_child( ctl, root );
+  ulong incr_off = fd_accdb_snapshot_reserve_write( jw, sizeof(fd_accdb_disk_meta_t), 0UL );
+
+  /* Park jw on dead's X inside snapshot_write_batch's chain walk. */
+  fd_racesan_async_t * wa = fiber_snap_write( &g_fiber[0], jw, incr, K, 200UL, 999UL, incr_off );
+  FD_TEST( fd_racesan_async_step_until( wa, "accdb_snap_write:post_next", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  FD_TEST( g_shmem->joiner_epochs[ 1 ].val!=ULONG_MAX );
+
+  /* Concurrent frozen-root read succeeds while writer is mid-walk. */
+  fd_pubkey_t ro_pk; fd_memcpy( ro_pk.uc, K, 32UL );
+  ulong ro_lam = 0UL; uint ro_len = 0U;
+  fd_accdb_read_batch_meta( jr, root, 1UL, &ro_pk, &ro_lam, &ro_len );
+  FD_TEST( ro_lam==500UL && ro_len==0U );
+
+  /* Purge dead: T2 unlinks X and retires it, but jw's epoch holds release. */
+  fd_accdb_purge( ctl, dead );
+  drain_background( jb );
+  FD_TEST( g_shmem->done.retiring==1U && g_shmem->deferred_acc_head!=UINT_MAX );
+  drain_background( jb );
+  FD_TEST( g_shmem->done.retiring==1U && g_shmem->deferred_acc_head!=UINT_MAX );
+
+  /* Resume writer: restarts on unlinked X, overrides K, clears epoch. */
+  async_finish( wa );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( g_shmem->joiner_epochs[ 1 ].val==ULONG_MAX );
+
+  drain_background( jb );
+  FD_TEST( g_shmem->done.retiring==0U && g_shmem->deferred_acc_head==UINT_MAX );
+  FD_TEST( fd_accdb_lamports( ctl, incr, K )==999UL );
+  FD_TEST( fd_accdb_lamports( ctl, root, K )==500UL );
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( jr );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -3980,6 +4115,7 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_snapshot_write_epoch_pin ),
     {0}
   };
 # undef TEST

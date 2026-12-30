@@ -526,9 +526,14 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
 
 void
 fd_accdb_snapshot_load_begin( fd_accdb_t * accdb ) {
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE,
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE,
                  "snapshot load started while snapshot production active" );
-  FD_VOLATILE( accdb->shmem->snapshot_loading ) = 1;
+  for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
+    FD_CHECK_CRIT( compaction_dlist_is_empty( accdb->compaction_dlist[ k ], accdb->partition_pool ),
+                   "snapshot load started while compaction is queued" );
+  }
+  FD_VOLATILE( shmem->snapshot_loading ) = 1;
 }
 
 static inline void
@@ -551,7 +556,7 @@ fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
      writing into is left open as the layer 2 head, and we switch the
      layer 0 head to a new hot partition. */
   ulong const cold = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
-  if( FD_LIKELY( accdb->shmem->has_partition[ 0 ] ) ) {
+  if( FD_LIKELY( accdb->shmem->has_partition[ 0 ] && packed_partition_offset( &accdb->shmem->whead[ 0 ] )>0UL ) ) {
     if( FD_LIKELY( !accdb->shmem->has_partition[ cold ] ) ) {
       accdb_offset_t snap_head = accdb->shmem->whead[ 0 ];
       int            no_head   = 0;
@@ -644,6 +649,10 @@ fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
   /* Flush metrics to update disk_current_bytes. */
   fd_accdb_flush_metrics( accdb );
 
+  fd_spinlock_acquire( &accdb->shmem->partition_lock );
+  FD_CHECK_CRIT( partition_pool_used( accdb->partition_pool )==accdb->shmem->partition_max &&
+                 deferred_free_dlist_is_empty( accdb->deferred_free_dlist, accdb->partition_pool ),
+                 "snapshot_save_whead requires monotonic partition allocation" );
   out->whead_val          = FD_VOLATILE_CONST( accdb->shmem->whead[ 0 ].val );
   out->has_partition      = FD_VOLATILE_CONST( accdb->shmem->has_partition[ 0 ] );
   out->partition_max      = FD_VOLATILE_CONST( accdb->shmem->partition_max );
@@ -657,6 +666,7 @@ fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
   } else {
     out->savepoint_bytes_freed = 0UL;
   }
+  fd_spinlock_release( &accdb->shmem->partition_lock );
 }
 
 void
@@ -671,37 +681,19 @@ fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
      released, before its partitions are. */
   wait_idle( accdb );
 
-  ulong cur_partition_max = shmem->partition_max;
-
-  /* Materialize the active partition's write_offset from the whead
-     before releasing.  Closed partitions have write_offset set by
-     change_partition, but the last active partition still has
-     write_offset == 0 from its initialization.  The real byte offset
-     is encoded in whead[0]. */
-  if( shmem->has_partition[ 0 ] && cur_partition_max>recover->partition_max ) {
-    ulong active_idx = packed_partition_idx( &shmem->whead[ 0 ] );
-    if( active_idx>=recover->partition_max && active_idx<cur_partition_max ) {
-      fd_accdb_partition_t * active = partition_pool_ele( accdb->partition_pool, active_idx );
-      active->write_offset = packed_partition_offset( &shmem->whead[ 0 ] );
-    }
-  }
-
-  /* Release partitions that have been previously allocated.  Must hold
-     partition_lock because partition_pool_ele_release mutates the
-     pool free list.  Before releasing, unlink any partition that sits
-     on a compaction dlist (queued flag).
-
-     Release in descending index order so that the LIFO free list
-     re-acquires them in ascending order (P, P+1, P+2, ...).  This
-     preserves the ascending partition index order expected when the
-     released suffix is allocated again. */
+  /* Release partitions allocated since the savepoint in descending
+     order so the LIFO pool re-acquires them in ascending order. */
   fd_spinlock_acquire( &shmem->partition_lock );
+  ulong cur_partition_max = shmem->partition_max;
   for( ulong p=cur_partition_max; p>recover->partition_max; p-- ) {
     fd_accdb_partition_t * part = partition_pool_ele( accdb->partition_pool, p-1UL );
     if( FD_UNLIKELY( part->queued ) ) {
       compaction_dlist_ele_remove( accdb->compaction_dlist[ part->layer ], part, accdb->partition_pool );
     }
     FD_VOLATILE( part->write_offset ) = 0UL;
+    part->bytes_freed       = 0UL;
+    part->marked_compaction = 0;
+    part->queued            = 0;
     partition_pool_ele_release( accdb->partition_pool, part );
   }
 
@@ -2181,6 +2173,8 @@ background_compact( fd_accdb_t * accdb,
     deferred_free_dlist_ele_pop_head( accdb->deferred_free_dlist, accdb->partition_pool );
     FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->disk_current_bytes, accdb->shmem->partition_sz );
     FD_VOLATILE( p->write_offset ) = 0UL;
+    p->bytes_freed       = 0UL;
+    p->marked_compaction = 0;
     partition_pool_ele_release( accdb->partition_pool, p );
     fd_spinlock_release( &accdb->shmem->partition_lock );
   }
@@ -3657,6 +3651,10 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     FD_LOG_ERR(( "accounts database ran out of space during snapshot loading, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
   }
 
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE(); /* StoreLoad: epoch visible before reading acc_map / acc_pool */
+
   /* Phase 1c: prefetch acquired accmetas for write (RFO) and
      speculatively prefetch the first chain node of non-empty buckets. */
   for( ulong i=0UL; i<cnt; i++ ) {
@@ -3701,8 +3699,9 @@ retry:;
       fd_accdb_accmeta_t * cand = &accdb->acc_pool[ a ];
       uint                 next = FD_VOLATILE_CONST( cand->map.next );
       if( FD_LIKELY( next!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ next ], 0, 1 );
-      if( FD_UNLIKELY( !memcmp( pubkeys[ i ], cand->key.pubkey, 32UL ) ) ) { prev = cand; break; }
+      fd_racesan_hook( "accdb_snap_write:post_next" );
       if( FD_UNLIKELY( fd_accdb_acc_unlinked( cand ) ) ) { head = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] ); a = head; continue; }
+      if( FD_UNLIKELY( !memcmp( pubkeys[ i ], cand->key.pubkey, 32UL ) ) ) { prev = cand; break; }
       a = next;
     }
 
@@ -3765,6 +3764,9 @@ retry:;
 #undef SLOT_BUSY
 
 fini:
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+
   for( ulong i=acquired_used; i<cnt; i++ ) {
     acc_pool_release( accdb->acc_pool_join, acquired[ i ] );
   }
@@ -3873,6 +3875,8 @@ fd_accdb_background( fd_accdb_t * accdb,
       return;
     }
   }
+
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( shmem->snapshot_loading ) ) ) return;
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     if( FD_UNLIKELY( accdb->carry_sz && k!=accdb->carry_layer ) ) continue; /* would overwrite the carried tail */

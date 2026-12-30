@@ -1489,9 +1489,8 @@ test_revert_whead( void ) {
     test_snapshot_write_one( accdb, SENTINEL, snap_pks[ i ],
                              10UL, (i+1UL)*100UL, 4UL<<20UL, 0, &replaced );
   }
-  fd_accdb_snapshot_load_end( accdb );
 
-  /* Capture savepoint. */
+  /* Capture savepoint while snapshot loading is active. */
   fd_accdb_snapshot_recovery_t recovery;
   fd_accdb_snapshot_save_whead( accdb, &recovery );
   ulong saved_partition_max  = recovery.partition_max;
@@ -1505,7 +1504,6 @@ test_revert_whead( void ) {
 
   /* Incremental snapshot load: write 5 more 4 MiB accounts.
      Forces allocation of additional partitions beyond the savepoint. */
-  fd_accdb_snapshot_load_begin( accdb );
   uchar incr_pks[ 5 ][ 32UL ];
   for( ulong i=0UL; i<5UL; i++ ) {
     fd_memset( incr_pks[ i ], 0, 32UL );
@@ -1513,14 +1511,13 @@ test_revert_whead( void ) {
     test_snapshot_write_one( accdb, incr_fork, incr_pks[ i ],
                              20UL, (i+1UL)*1000UL, 4UL<<20UL, 0, &replaced );
   }
-  fd_accdb_snapshot_load_end( accdb );
+  fd_accdb_flush_metrics( accdb );
 
   /* Verify disk_current_bytes grew from the incremental writes. */
   FD_TEST( shmetrics->disk_current_bytes>saved_disk_current );
 
   /* Purge the incremental fork, then drain to process the purge
-     command.  drain_background only calls fd_accdb_background once,
-     which processes the purge and returns before reaching compaction. */
+     command before reverting while compaction remains suspended. */
   fd_accdb_purge( accdb, incr_fork );
   drain_background( accdb );
 
@@ -1532,6 +1529,8 @@ test_revert_whead( void ) {
   FD_TEST( fd_accdb_shmem_partition_max( test_shmem_mem ) == saved_partition_max );
   FD_TEST( shmetrics->disk_current_bytes == saved_disk_current );
   FD_TEST( shmetrics->disk_allocated_bytes == allocated_bytes );
+
+  fd_accdb_snapshot_load_end( accdb );
 
   /* Full-snapshot accounts are still readable on the root fork. */
   ulong lamports;
@@ -1861,6 +1860,9 @@ typedef struct {
   fd_accdb_fork_id_t fork;       /* SENTINEL = full-snapshot mode */
   uchar            (*pks)[ 32UL ];
   pthread_barrier_t * start;
+  ulong volatile *   writers_started;
+  ulong volatile *   gate_ro;
+  ulong volatile *   gate_bg;
 
   ulong ignored;
   ulong replaced;
@@ -1916,8 +1918,10 @@ typedef struct {
   fd_accdb_fork_id_t  fork;
   uchar             (*pks)[ 32UL ];
   pthread_barrier_t * start;
+  ulong volatile *    writers_started;
   ulong volatile *    stop;
-  ulong               iters;
+  ulong volatile      iters;
+  ulong volatile      overlap_iters;
 } par_aux_ctx_t;
 
 static void *
@@ -1925,11 +1929,15 @@ par_bg_main( void * _ctx ) {
   par_aux_ctx_t * ctx = _ctx;
   int r = pthread_barrier_wait( ctx->start );
   FD_TEST( !r || r==PTHREAD_BARRIER_SERIAL_THREAD );
-  do {
+  while( !FD_VOLATILE_CONST( *ctx->stop ) ) {
+    int started = ctx->writers_started && FD_VOLATILE_CONST( *ctx->writers_started )>0UL;
     int busy = 0;
     fd_accdb_background( ctx->accdb, &busy );
-    ctx->iters++;
-  } while( !FD_VOLATILE_CONST( *ctx->stop ) );
+    FD_VOLATILE( ctx->iters ) = FD_VOLATILE_CONST( ctx->iters ) + 1UL;
+    if( started && !FD_VOLATILE_CONST( *ctx->stop ) ) {
+      FD_VOLATILE( ctx->overlap_iters ) = FD_VOLATILE_CONST( ctx->overlap_iters ) + 1UL;
+    }
+  }
   return NULL;
 }
 
@@ -1941,7 +1949,8 @@ par_ro_main( void * _ctx ) {
   uint        len[ 16 ];
   int r = pthread_barrier_wait( ctx->start );
   FD_TEST( !r || r==PTHREAD_BARRIER_SERIAL_THREAD );
-  do {
+  while( !FD_VOLATILE_CONST( *ctx->stop ) ) {
+    int started = ctx->writers_started && FD_VOLATILE_CONST( *ctx->writers_started )>0UL;
     for( ulong base=0UL; base<PAR_KEYS; base+=16UL ) {
       for( ulong j=0UL; j<16UL; j++ ) fd_memcpy( pks[ j ].uc, ctx->pks[ base+j ], 32UL );
       fd_accdb_read_batch_meta( ctx->accdb, ctx->fork, 16UL, pks, lam, len );
@@ -1950,8 +1959,11 @@ par_ro_main( void * _ctx ) {
         FD_TEST( len[ j ]==PAR_DATA_LEN( PAR_THREADS-1UL, base+j ) );
       }
     }
-    ctx->iters++;
-  } while( !FD_VOLATILE_CONST( *ctx->stop ) );
+    FD_VOLATILE( ctx->iters ) = FD_VOLATILE_CONST( ctx->iters ) + 1UL;
+    if( started && !FD_VOLATILE_CONST( *ctx->stop ) ) {
+      FD_VOLATILE( ctx->overlap_iters ) = FD_VOLATILE_CONST( ctx->overlap_iters ) + 1UL;
+    }
+  }
   return NULL;
 }
 
@@ -2010,16 +2022,19 @@ test_snapshot_equal_slot_rejected( void ) {
   test_batch_result_t result = test_write_batch( accdb, SENTINEL, 2UL, pubkeys, slots,
                                                   lamports, data_lens, execs, &store );
   FD_TEST( !result.err && result.loaded==1UL && result.replaced==1UL && result.replaced_lamports==1UL );
+  FD_TEST( test_shmem_mem->joiner_epochs[ 0 ].val==ULONG_MAX );
 
   slots[ 0 ] = slots[ 1 ] = 101UL;
   lamports[ 0 ] = 3UL;
   result = test_write_batch( accdb, SENTINEL, 2UL, pubkeys, slots, lamports, data_lens, execs, &store );
   FD_TEST( result.err==-1 );
+  FD_TEST( test_shmem_mem->joiner_epochs[ 0 ].val==ULONG_MAX );
   FD_TEST( fd_accdb_lamports( accdb, root, pubkey )==2UL );
 
   slots[ 0 ] = 100UL;
   result = test_write_batch( accdb, SENTINEL, 1UL, pubkeys, slots, lamports, data_lens, execs, &store );
   FD_TEST( result.err==-1 );
+  FD_TEST( test_shmem_mem->joiner_epochs[ 0 ].val==ULONG_MAX );
   FD_TEST( fd_accdb_lamports( accdb, root, pubkey )==2UL );
 
   fd_accdb_snapshot_load_end( accdb );
@@ -2222,6 +2237,15 @@ par_incr_writer_main( void * _ctx ) {
   for( ulong k=0UL; k<PAR_INCR_KEYS; k++ ) {
     if( k<PAR_KEYS && k%4UL==2UL ) continue; /* group 2 untouched */
 
+    if( k==PAR_INCR_KEYS/2UL ) {
+      /* Wait until both auxiliary threads complete at least one full
+         pass strictly after writes began and before writers finish. */
+      while( ( ctx->gate_ro && !FD_VOLATILE_CONST( *ctx->gate_ro ) ) ||
+             ( ctx->gate_bg && !FD_VOLATILE_CONST( *ctx->gate_bg ) ) ) {
+        FD_SPIN_PAUSE();
+      }
+    }
+
     ulong slot = ( k<PAR_KEYS && k%4UL==1UL ) ? 50UL
                : ( k==0UL && t==PAR_THREADS-1UL ) ? (ulong)(UINT_MAX-1U)
                : 200UL+t;
@@ -2233,6 +2257,7 @@ par_incr_writer_main( void * _ctx ) {
     test_batch_result_t result = test_write_batch( ctx->accdb, ctx->fork, 1UL, pubkeys, slots,
                                                     lamports, data_lens, execs, &ctx->store );
     FD_TEST( !result.err && result.results[ 0 ]<4U );
+    if( k==0UL && ctx->writers_started ) FD_ATOMIC_FETCH_AND_ADD( ctx->writers_started, 1UL );
     if( k<PAR_KEYS && k%4UL==1UL ) FD_TEST( result.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
     ctx->res_cnt[ result.results[ 0 ] ]++;
     ctx->ignored           += result.ignored;
@@ -2267,17 +2292,39 @@ test_snapshot_concurrent_writers_incremental( void ) {
     pks[ k ][ 1 ] = 0x78;
   }
 
-  ulong replaced_lamports;
-  for( ulong k=0UL; k<PAR_KEYS; k++ ) {
-    FD_TEST( test_snapshot_write_one( reader, SENTINEL, pks[ k ], 100UL+PAR_THREADS-1UL,
-                                      PAR_LAMPORTS( PAR_THREADS-1UL, k ),
-                                      PAR_DATA_LEN( PAR_THREADS-1UL, k ), 0,
-                                      &replaced_lamports )==1 );
-  }
+  /* Seed a fragmented partition (p0) holding live frozen-root pks[0] so
+     we verify compaction stays suppressed across the incremental load
+     and rollback, then enqueues and completes after load_end. */
+  test_store_ctx_t full_store = { .fd=fd };
+  {
+    uchar const * pk0[ 1 ] = { pks[ 0 ] };
+    ulong         sl0[ 1 ] = { 100UL+PAR_THREADS-1UL };
+    ulong         la0[ 1 ] = { PAR_LAMPORTS( PAR_THREADS-1UL, 0UL ) };
+    ulong         dl0[ 1 ] = { PAR_DATA_LEN( PAR_THREADS-1UL, 0UL ) };
+    int           ex0[ 1 ] = { 0 };
+    FD_TEST( !test_write_batch( reader, SENTINEL, 1UL, pk0, sl0, la0, dl0, ex0, &full_store ).err );
 
+    ulong big_sz = 4UL<<20UL;
+    for( ulong s=1UL; s<=3UL; s++ ) {
+      uchar const * pk1[ 1 ] = { pks[ 1 ] };
+      ulong         sl1[ 1 ] = { s };
+      ulong         la1[ 1 ] = { 1UL };
+      ulong         dl1[ 1 ] = { big_sz };
+      int           ex1[ 1 ] = { 0 };
+      FD_TEST( !test_write_batch( reader, SENTINEL, 1UL, pk1, sl1, la1, dl1, ex1, &full_store ).err );
+    }
+  }
+  for( ulong k=1UL; k<PAR_KEYS; k++ ) {
+    uchar const * pk[ 1 ] = { pks[ k ] };
+    ulong         sl[ 1 ] = { 100UL+PAR_THREADS-1UL };
+    ulong         la[ 1 ] = { PAR_LAMPORTS( PAR_THREADS-1UL, k ) };
+    ulong         dl[ 1 ] = { PAR_DATA_LEN( PAR_THREADS-1UL, k ) };
+    int           ex[ 1 ] = { 0 };
+    FD_TEST( !test_write_batch( reader, SENTINEL, 1UL, pk, sl, la, dl, ex, &full_store ).err );
+  }
   fd_accdb_snapshot_recovery_t recovery;
   fd_accdb_snapshot_save_whead( reader, &recovery );
-  FD_TEST( shmetrics->accounts_total==PAR_KEYS );
+  FD_TEST( !shmetrics->in_compaction && shmetrics->accounts_total==PAR_KEYS );
 
   fd_accdb_t * joins[ PAR_THREADS ];
   for( ulong t=0UL; t<PAR_THREADS; t++ ) joins[ t ] = test_join_writer( fd );
@@ -2287,9 +2334,10 @@ test_snapshot_concurrent_writers_incremental( void ) {
   fd_accdb_fork_id_t incr = fd_accdb_attach_child( reader, root );
   pthread_barrier_t start;
   FD_TEST( !pthread_barrier_init( &start, NULL, (uint)(PAR_THREADS+2UL) ) );
-  ulong volatile stop = 0UL;
-  par_aux_ctx_t bg_ctx = { .accdb=bg_join, .start=&start, .stop=&stop };
-  par_aux_ctx_t ro_ctx = { .accdb=ro_join, .fork=root, .pks=pks, .start=&start, .stop=&stop };
+  ulong volatile writers_started = 0UL;
+  ulong volatile stop            = 0UL;
+  par_aux_ctx_t bg_ctx = { .accdb=bg_join, .start=&start, .writers_started=&writers_started, .stop=&stop };
+  par_aux_ctx_t ro_ctx = { .accdb=ro_join, .fork=root, .pks=pks, .start=&start, .writers_started=&writers_started, .stop=&stop };
   pthread_t bg_th, ro_th, w_th[ PAR_THREADS ];
   FD_TEST( !pthread_create( &bg_th, NULL, par_bg_main, &bg_ctx ) );
   FD_TEST( !pthread_create( &ro_th, NULL, par_ro_main, &ro_ctx ) );
@@ -2297,12 +2345,15 @@ test_snapshot_concurrent_writers_incremental( void ) {
   par_writer_ctx_t ctxs[ PAR_THREADS ];
   memset( ctxs, 0, sizeof(ctxs) );
   for( ulong t=0UL; t<PAR_THREADS; t++ ) {
-    ctxs[ t ].accdb      = joins[ t ];
-    ctxs[ t ].store.fd   = fd;
-    ctxs[ t ].thread_idx = t;
-    ctxs[ t ].fork       = incr;
-    ctxs[ t ].pks        = pks;
-    ctxs[ t ].start      = &start;
+    ctxs[ t ].accdb           = joins[ t ];
+    ctxs[ t ].store.fd        = fd;
+    ctxs[ t ].thread_idx      = t;
+    ctxs[ t ].fork            = incr;
+    ctxs[ t ].pks             = pks;
+    ctxs[ t ].start           = &start;
+    ctxs[ t ].writers_started = &writers_started;
+    ctxs[ t ].gate_ro         = &ro_ctx.overlap_iters;
+    ctxs[ t ].gate_bg         = &bg_ctx.overlap_iters;
     FD_TEST( !pthread_create( &w_th[ t ], NULL, par_incr_writer_main, &ctxs[ t ] ) );
   }
   for( ulong t=0UL; t<PAR_THREADS; t++ ) FD_TEST( !pthread_join( w_th[ t ], NULL ) );
@@ -2310,7 +2361,8 @@ test_snapshot_concurrent_writers_incremental( void ) {
   FD_TEST( !pthread_join( ro_th, NULL ) );
   FD_TEST( !pthread_join( bg_th, NULL ) );
   FD_TEST( !pthread_barrier_destroy( &start ) );
-  FD_TEST( bg_ctx.iters>0UL && ro_ctx.iters>0UL );
+  FD_TEST( bg_ctx.overlap_iters>0UL && ro_ctx.overlap_iters>0UL );
+  FD_TEST( !shmetrics->in_compaction && shmetrics->compactions_completed==0UL && shmetrics->accounts_relocated==0UL );
 
   ulong loaded=0UL, replaced=0UL, ignored=0UL, res_tot[ 4 ]={0};
   ulong input_lamports=0UL, replaced_lamports_sum=0UL, ignored_lamports=0UL;
@@ -2373,7 +2425,20 @@ test_snapshot_concurrent_writers_incremental( void ) {
   }
   for( ulong k=PAR_KEYS; k<PAR_INCR_KEYS; k++ ) FD_TEST( fd_accdb_lamports( reader, root, pks[ k ] )==0UL );
 
+  /* Deferred compaction enqueues and completes once snapshot loading ends. */
   fd_accdb_snapshot_load_end( reader );
+  FD_TEST( shmetrics->in_compaction==1 );
+  for( ulong iter=0UL; shmetrics->compactions_completed<1UL; iter++ ) {
+    FD_TEST( iter<1000UL );
+    drain_background( bg_join );
+  }
+  FD_TEST( shmetrics->accounts_relocated>=1UL );
+  {
+    ulong lam=0UL, dlen=0UL;
+    FD_TEST( accdb_read( reader, root, pks[ 0 ], &lam, NULL, &dlen, NULL ) );
+    FD_TEST( lam==PAR_LAMPORTS( PAR_THREADS-1UL, 0UL ) );
+    FD_TEST( dlen==PAR_DATA_LEN( PAR_THREADS-1UL, 0UL ) );
+  }
 
   for( ulong t=0UL; t<PAR_THREADS; t++ ) free( joins[ t ] );
   free( bg_join );
@@ -2417,9 +2482,8 @@ test_incremental_cross_fork_override( void ) {
   test_snapshot_write_one( accdb, SENTINEL, pk0, 10UL, 100UL, 1024UL, 0, &replaced );
   test_snapshot_write_one( accdb, SENTINEL, pk1, 10UL, 200UL, 1024UL, 0, &replaced );
   test_snapshot_write_one( accdb, SENTINEL, pk2, 10UL, 300UL, 1024UL, 0, &replaced );
-  fd_accdb_snapshot_load_end( accdb );
 
-  /* Save whead. */
+  /* Save whead while compaction is suspended. */
   fd_accdb_snapshot_recovery_t recovery;
   fd_accdb_snapshot_save_whead( accdb, &recovery );
 
@@ -2427,21 +2491,22 @@ test_incremental_cross_fork_override( void ) {
   fd_accdb_fork_id_t incr_fork = fd_accdb_attach_child( accdb, root );
 
   /* Incremental snapshot load: override pk0 and pk1 with new lamports. */
-  fd_accdb_snapshot_load_begin( accdb );
   test_snapshot_write_one( accdb, incr_fork, pk0, 20UL, 111UL, 1024UL, 0, &replaced );
   test_snapshot_write_one( accdb, incr_fork, pk1, 20UL, 222UL, 1024UL, 0, &replaced );
-  fd_accdb_snapshot_load_end( accdb );
+  fd_accdb_flush_metrics( accdb );
 
   /* Verify accounts_total reflects the cross-fork overrides: 3 original
      entries + 2 cross-fork entries = 5. */
   FD_TEST( shmetrics->accounts_total==5UL );
 
-  /* Simulate failure: purge the incremental fork. */
+  /* Simulate failure: purge the incremental fork and revert before
+     ending the snapshot load. */
   fd_accdb_purge( accdb, incr_fork );
   drain_background( accdb );
 
   /* Revert whead. */
   fd_accdb_snapshot_revert_whead( accdb, &recovery );
+  fd_accdb_snapshot_load_end( accdb );
 
   /* Assert prior state restored on root fork. */
   FD_TEST( accdb_read( accdb, root, pk0, &lamports, NULL, &data_len, owner ) );
