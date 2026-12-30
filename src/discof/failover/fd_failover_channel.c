@@ -37,6 +37,12 @@
 #define PHASE_HELLO          (13)
 #define PHASE_READY          (14)
 
+struct admission_offer {
+  fd_failover_admission_start_t start;
+  uchar                         client_hello[ FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t) ];
+};
+typedef struct admission_offer admission_offer_t;
+
 /* Bounds. */
 FD_STATIC_ASSERT( FD_FAILOVER_CHANNEL_CANDIDATE_MAX>UNAUTHENTICATED_IDX, admission_pool_capacity );
 FD_STATIC_ASSERT( FD_FAILOVER_CHANNEL_SESSION_MAX>=2UL, session_pool_capacity );
@@ -44,7 +50,9 @@ FD_STATIC_ASSERT( FD_FAILOVER_CHANNEL_KEEPALIVE_NANOS>=2L && FD_FAILOVER_CHANNEL
 
 FD_STATIC_ASSERT( FD_KEYGUARD_FAILOVER_PROOF_SZ<=FD_TLS_CV_SIGN_SZ, admission_sign_mtu );
 FD_STATIC_ASSERT( FD_FAILOVER_ADMISSION_SIG_SZ==FD_ED25519_SIG_SZ, admission_sig_size );
-FD_STATIC_ASSERT( FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t)+sizeof(fd_failover_admission_start_t)<=FD_FAILOVER_ADMISSION_MAX, admission_buffer );
+FD_STATIC_ASSERT( offsetof(admission_offer_t,client_hello)==sizeof(fd_failover_admission_start_t), admission_layout );
+FD_STATIC_ASSERT( sizeof(admission_offer_t)<=FD_FAILOVER_ADMISSION_MAX, admission_buffer );
+FD_STATIC_ASSERT( FD_FAILOVER_ADMISSION_MAX<=FD_FAILOVER_FRAME_MAX, response_buffer );
 
 /* A HELLO whose identity does not match the key that was TLS authenticated */
 #define HELLO_ERR_TLS_KEY  (-1)
@@ -74,14 +82,11 @@ struct candidate {
   long                              deadline;
   long                              admission_until;
   fd_failover_hello_t               local_hello;
-  fd_failover_admission_start_t     start;
+  admission_offer_t                 offer;
   fd_failover_admission_challenge_t challenge;
-  uchar                             client_hello[ FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t) ];
   uchar                             transcript[ FD_FAILOVER_TRANSCRIPT_SZ ];
   uchar                             client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
   fd_failover_hello_t               hello;
-  uchar                             rx[ FD_FAILOVER_ADMISSION_MAX ];
-  uchar                             tx[ FD_FAILOVER_ADMISSION_MAX ];
   ulong                             rx_used;
   ulong                             tx_used;
   ulong                             tx_sent;
@@ -633,31 +638,30 @@ connect_candidate( fd_failover_channel_t * ch,
   }
 
   /* Only operator-initiated outbound work prepares a TLS key share here. */
-  ulong hello_sz = sizeof(c->client_hello);
+  admission_offer_t * offer = &c->offer;
+  ulong hello_sz = sizeof(offer->client_hello);
   if( acquire_session( ch, idx, 1 )<=0 ) {
     drop( ch, idx, now );
     return 0;
   }
 
-  if( fd_failover_tls_client_hello( &ch->sessions[ c->session ].tls, c->client_hello, &hello_sz ) ||
-      hello_sz>sizeof(c->client_hello) ) {
+  if( fd_failover_tls_client_hello( &ch->sessions[ c->session ].tls, offer->client_hello, &hello_sz ) ||
+      hello_sz>sizeof(offer->client_hello) ) {
     drop( ch, idx, now );
     return 0;
   }
 
-  c->start = (fd_failover_admission_start_t){
+  offer->start = (fd_failover_admission_start_t){
     .magic=FD_FAILOVER_ADMISSION_MAGIC,
     .hello=c->local_hello,
     .client_hello_sz=(ushort)hello_sz
   };
-  c->start.hello.version = FD_FAILOVER_ADMISSION_VERSION_DEFAULT;
-  if( !fd_rng_secure( c->start.nonce, sizeof(c->start.nonce) ) ) {
+  offer->start.hello.version = FD_FAILOVER_ADMISSION_VERSION_DEFAULT;
+  if( !fd_rng_secure( offer->start.nonce, sizeof(offer->start.nonce) ) ) {
     drop( ch, idx, now );
     return 0;
   }
-  fd_memcpy( c->tx, &c->start, sizeof(c->start) );
-  fd_memcpy( c->tx+sizeof(c->start), c->client_hello, hello_sz );
-  c->tx_used = sizeof(c->start)+hello_sz;
+  c->tx_used = sizeof(offer->start)+hello_sz;
   c->phase = PHASE_START_SEND;
   return 1;
 }
@@ -755,10 +759,10 @@ pair_candidate( fd_failover_channel_t * ch,
 }
 
 static int
-read_admission( struct candidate * c, ulong goal, int * busy ) {
-  if( FD_UNLIKELY( goal>FD_FAILOVER_ADMISSION_MAX || c->rx_used>goal ) ) return -1;
+read_admission( struct candidate * c, void * buf, ulong buf_sz, ulong goal, int * busy ) {
+  if( FD_UNLIKELY( goal>buf_sz || goal>FD_FAILOVER_ADMISSION_MAX || c->rx_used>goal ) ) return -1;
   if( c->rx_used==goal ) return 1;
-  long n = recv( c->fd, c->rx+c->rx_used, goal-c->rx_used, MSG_DONTWAIT|MSG_NOSIGNAL );
+  long n = recv( c->fd, (uchar *)buf+c->rx_used, goal-c->rx_used, MSG_DONTWAIT|MSG_NOSIGNAL );
   if( n<0L ) return ( errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR ) ? 0 : -1;
   if( !n )   return -1;
 
@@ -768,8 +772,22 @@ read_admission( struct candidate * c, ulong goal, int * busy ) {
 }
 
 static int
-write_admission( struct candidate * c, int * busy ) {
-  long n = send( c->fd, c->tx+c->tx_sent, c->tx_used-c->tx_sent, MSG_DONTWAIT|MSG_NOSIGNAL );
+write_admission( fd_failover_channel_t * ch, struct candidate * c, int * busy ) {
+  void const * buf;
+  ulong        buf_sz;
+  switch( c->phase ) {
+  case PHASE_START_SEND:     buf = &c->offer;       buf_sz = sizeof(c->offer);        break;
+  case PHASE_CHALLENGE_SEND: buf = &c->challenge;   buf_sz = sizeof(c->challenge);    break;
+  case PHASE_REQUEST_SEND:   buf = c->client_proof; buf_sz = sizeof(c->client_proof); break;
+  case PHASE_RESPONSE_SEND:
+    if( FD_UNLIKELY( (ulong)c->session>=FD_FAILOVER_CHANNEL_SESSION_MAX ) ) return -1;
+    buf    = ch->sessions[ c->session ].tx;
+    buf_sz = sizeof(ch->sessions[ c->session ].tx);
+    break;
+  default: return -1;
+  }
+  if( FD_UNLIKELY( c->tx_used>buf_sz || c->tx_used>FD_FAILOVER_ADMISSION_MAX || c->tx_sent>=c->tx_used ) ) return -1;
+  long n = send( c->fd, (uchar const *)buf+c->tx_sent, c->tx_used-c->tx_sent, MSG_DONTWAIT|MSG_NOSIGNAL );
   if( n<0L ) return ( errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR ) ? 0 : -1;
   if( !n )   return -1;
   c->tx_sent += (ulong)n;
@@ -787,14 +805,11 @@ verify_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int se
 }
 
 static int
-sign_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int server ) {
+sign_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int server, uchar sig[ FD_FAILOVER_ADMISSION_SIG_SZ ] ) {
   uchar msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ];
   fd_failover_proof_msg( msg, server, c->transcript );
-  ch->proof_signer.sign_fn( ch->proof_signer.ctx, c->tx, msg );
-  if( fd_ed25519_verify( msg, sizeof(msg), c->tx, c->local_hello.staked_pubkey, ch->sha )!=FD_ED25519_SUCCESS ) return 0;
-  c->tx_used = FD_FAILOVER_ADMISSION_SIG_SZ;
-  c->tx_sent = 0UL;
-  return 1;
+  ch->proof_signer.sign_fn( ch->proof_signer.ctx, sig, msg );
+  return fd_ed25519_verify( msg, sizeof(msg), sig, c->local_hello.staked_pubkey, ch->sha )==FD_ED25519_SUCCESS;
 }
 
 /* One Ed25519 operation per poll, within the global rate. */
@@ -809,6 +824,7 @@ verify_credit( fd_failover_channel_t * ch, long now ) {
 static void
 service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy ) {
   struct candidate * c = &ch->candidates[idx];
+  admission_offer_t * offer = &c->offer;
   int          rc        = 1;
   int          hello_err = FD_FAILOVER_HELLO_OK;
   char const * why       = NULL;
@@ -817,7 +833,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
   case PHASE_CHALLENGE_SEND:
   case PHASE_REQUEST_SEND:
   case PHASE_RESPONSE_SEND:
-    rc = write_admission( c, busy );
+    rc = write_admission( ch, c, busy );
     if( rc<0 ) break;
     if( !rc ) return;
     c->rx_used = 0UL;
@@ -837,29 +853,26 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     return;
   case PHASE_START_RECV: {
     /* Read only the fixed header until its length is checked. */
-    ulong goal = c->rx_used<sizeof(c->start) ? sizeof(c->start) : sizeof(c->start)+c->start.client_hello_sz;
-    rc = read_admission( c, goal, busy );
+    ulong goal = c->rx_used<sizeof(offer->start) ? sizeof(offer->start) : sizeof(offer->start)+offer->start.client_hello_sz;
+    rc = read_admission( c, offer, sizeof(*offer), goal, busy );
     if( rc<0 ) break;
     if( !rc ) return;
-    if( goal==sizeof(c->start) ) {
-      fd_memcpy( &c->start, c->rx, sizeof(c->start) );
-      if( c->start.magic!=FD_FAILOVER_ADMISSION_MAGIC ) break;
-      hello_err = c->start.client_hello_sz<=sizeof(fd_tlsrec_hdr_t) || c->start.client_hello_sz>sizeof(c->client_hello)
+    if( goal==sizeof(offer->start) ) {
+      if( offer->start.magic!=FD_FAILOVER_ADMISSION_MAGIC ) break;
+      hello_err = offer->start.client_hello_sz<=sizeof(fd_tlsrec_hdr_t) || offer->start.client_hello_sz>sizeof(offer->client_hello)
                 ? FD_FAILOVER_HELLO_ERR_TLS_PARSE
-                : fd_failover_start_hello_check( &c->local_hello, &c->start.hello );
+                : fd_failover_start_hello_check( &c->local_hello, &offer->start.hello );
       if( hello_err ) break;
       return;
     }
-    fd_memcpy( c->client_hello, c->rx+sizeof(c->start), c->start.client_hello_sz );
     ushort version;
-    hello_err = fd_failover_tls_negotiate( &ch->tls_ctx, c->client_hello, c->start.client_hello_sz, &version );
+    hello_err = fd_failover_tls_negotiate( &ch->tls_ctx, offer->client_hello, offer->start.client_hello_sz, &version );
     if( hello_err ) break;
-    c->hello = c->start.hello;
+    c->hello = offer->start.hello;
     c->hello.version = c->local_hello.version = version;
     c->challenge = (fd_failover_admission_challenge_t){ .magic=FD_FAILOVER_ADMISSION_MAGIC, .hello=c->local_hello };
     if( !fd_rng_secure( c->challenge.nonce, sizeof(c->challenge.nonce) ) ) break;
-    fd_failover_admission_hash( &c->start, c->client_hello, &c->challenge, c->transcript );
-    fd_memcpy( c->tx, &c->challenge, sizeof(c->challenge) );
+    fd_failover_admission_hash( &offer->start, offer->client_hello, &c->challenge, c->transcript );
     c->tx_used = sizeof(c->challenge);
     c->rx_used = 0UL;
     c->admission_until = fd_long_min( c->deadline, fd_long_sat_add( now, FD_FAILOVER_ADMISSION_START_NANOS ) );
@@ -867,10 +880,9 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     return;
   }
   case PHASE_CHALLENGE_RECV: {
-    rc = read_admission( c, sizeof(c->challenge), busy );
+    rc = read_admission( c, &c->challenge, sizeof(c->challenge), sizeof(c->challenge), busy );
     if( rc<0 ) break;
     if( !rc ) return;
-    fd_memcpy( &c->challenge, c->rx, sizeof(c->challenge) );
     if( c->challenge.magic!=FD_FAILOVER_ADMISSION_MAGIC ) break;
     ushort version = c->challenge.hello.version;
     if( fd_failover_tls_select( &ch->sessions[ c->session ].tls, version ) ) {
@@ -881,7 +893,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     hello_err = fd_failover_hello_check( &c->local_hello, &c->challenge.hello );
     if( hello_err ) break;
     c->hello = c->challenge.hello;
-    fd_failover_admission_hash( &c->start, c->client_hello, &c->challenge, c->transcript );
+    fd_failover_admission_hash( &offer->start, offer->client_hello, &c->challenge, c->transcript );
     c->rx_used = 0UL;
     c->phase = PHASE_REQUEST_SIGN;
     *busy = 1;
@@ -889,46 +901,46 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
   }
   case PHASE_REQUEST_SIGN:
     if( !verify_credit( ch, now ) ) return;
-    if( !sign_admission_proof( ch, c, 0 ) ) { why = "this machine could not sign the admission proof"; break; }
-    fd_memcpy( c->client_proof, c->tx, sizeof(c->client_proof) );
+    if( !sign_admission_proof( ch, c, 0, c->client_proof ) ) { why = "this machine could not sign the admission proof"; break; }
+    c->tx_used = sizeof(c->client_proof);
     c->phase = PHASE_REQUEST_SEND;
     *busy = 1;
     return;
   case PHASE_RESPONSE_RECV: {
+    struct session * session = &ch->sessions[ c->session ];
     fd_failover_admission_response_t response;
     if( c->rx_used<sizeof(response) ) {
-      rc = read_admission( c, sizeof(response), busy );
+      rc = read_admission( c, session->rx, sizeof(session->rx), sizeof(response), busy );
       if( rc<0 ) break;
       if( !rc ) return;
-      fd_memcpy( &response, c->rx, sizeof(response) );
+      fd_memcpy( &response, session->rx, sizeof(response) );
       if( !response.server_flight_sz || response.server_flight_sz>FD_FAILOVER_SERVER_FLIGHT_MAX ) break;
       return;
     }
-    fd_memcpy( &response, c->rx, sizeof(response) );
-    rc = read_admission( c, sizeof(response)+response.server_flight_sz, busy );
+    fd_memcpy( &response, session->rx, sizeof(response) );
+    rc = read_admission( c, session->rx, sizeof(session->rx), sizeof(response)+response.server_flight_sz, busy );
     if( rc<0 ) break;
     if( !rc || !verify_credit( ch, now ) ) return;
-    fd_failover_response_hash( c->transcript, c->client_proof, c->rx+sizeof(response),
+    fd_failover_response_hash( c->transcript, c->client_proof, session->rx+sizeof(response),
                                response.server_flight_sz, c->transcript );
     if( !verify_admission_proof( ch, c, 1, response.proof ) ) {
       hello_err = FD_FAILOVER_HELLO_ERR_PROOF;
       break;
     }
-    if( fd_failover_tls_accept_flight( &ch->sessions[ c->session ].tls, c->rx+sizeof(response), response.server_flight_sz ) ) { why = "its TLS server flight was rejected"; break; }
+    if( fd_failover_tls_accept_flight( &session->tls, session->rx+sizeof(response), response.server_flight_sz ) ) { why = "its TLS server flight was rejected"; break; }
     c->phase = PHASE_TLS;
     c->rx_used = 0UL;
     *busy = 1;
     return;
   }
   case PHASE_REQUEST_RECV:
-    rc = read_admission( c, sizeof(c->client_proof), busy );
+    rc = read_admission( c, c->client_proof, sizeof(c->client_proof), sizeof(c->client_proof), busy );
     if( rc<0 ) break;
     if( !rc || !verify_credit( ch, now ) ) return;
-    if( !verify_admission_proof( ch, c, 0, c->rx ) ) {
+    if( !verify_admission_proof( ch, c, 0, c->client_proof ) ) {
       hello_err = FD_FAILOVER_HELLO_ERR_PROOF;
       break;
     }
-    fd_memcpy( c->client_proof, c->rx, sizeof(c->client_proof) );
     c->rx_used         = 0UL;
     c->admission_until = c->deadline;
     c->phase           = PHASE_TLS_START;
@@ -937,10 +949,8 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
   case PHASE_RESPONSE_SIGN: {
     if( !verify_credit( ch, now ) ) return;
     fd_failover_admission_response_t response = { .server_flight_sz=(ushort)(c->tx_used-sizeof(fd_failover_admission_response_t)) };
-    if( !sign_admission_proof( ch, c, 1 ) ) break;
-    fd_memcpy( response.proof, c->tx, sizeof(response.proof) );
-    fd_memcpy( c->tx, &response, sizeof(response) );
-    c->tx_used = sizeof(response)+response.server_flight_sz;
+    if( !sign_admission_proof( ch, c, 1, response.proof ) ) break;
+    fd_memcpy( ch->sessions[ c->session ].tx, &response, sizeof(response) );
     c->phase = PHASE_RESPONSE_SEND;
     *busy = 1;
     return;
@@ -951,11 +961,11 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     if( got<0 ) break;
     struct session * s = &ch->sessions[ c->session ];
     if( fd_failover_tls_select( &s->tls, c->local_hello.version ) ) break;
-    if( fd_failover_tls_accept_flight( &s->tls, c->client_hello, c->start.client_hello_sz ) ) break;
+    if( fd_failover_tls_accept_flight( &s->tls, offer->client_hello, offer->start.client_hello_sz ) ) break;
     if( !s->tls.sock.tx_sz || s->tls.sock.tx_sz>FD_FAILOVER_SERVER_FLIGHT_MAX ) break;
     fd_failover_response_hash( c->transcript, c->client_proof, s->tls.sock.tx_buf,
                                (ushort)s->tls.sock.tx_sz, c->transcript );
-    fd_memcpy( c->tx+sizeof(fd_failover_admission_response_t), s->tls.sock.tx_buf, s->tls.sock.tx_sz );
+    fd_memcpy( s->tx+sizeof(fd_failover_admission_response_t), s->tls.sock.tx_buf, s->tls.sock.tx_sz );
     c->tx_used = sizeof(fd_failover_admission_response_t)+s->tls.sock.tx_sz;
     s->tls.sock.tx_off = s->tls.sock.tx_sz = 0UL;
     c->phase = PHASE_RESPONSE_SIGN;

@@ -70,7 +70,7 @@ test_pair( char const * local, char const * remote, ushort expected ) {
     FD_TEST( listener->paired_idx>=0 && dialer->paired_idx>=0 );
     FD_TEST( proof_cnt==2UL && tls_cnt==2UL );
     struct candidate const * inbound = &listener->candidates[ listener->paired_idx ];
-    FD_TEST( inbound->start.hello.version==FD_FAILOVER_ADMISSION_VERSION_V1 );
+    FD_TEST( inbound->offer.start.hello.version==FD_FAILOVER_ADMISSION_VERSION_V1 );
     FD_TEST( inbound->challenge.hello.version==expected );
     FD_TEST( listener->peer_hello.version==expected && dialer->peer_hello.version==expected );
     FD_TEST( fd_failover_start_hello_check( &inbound->local_hello, &listener->peer_hello )==FD_FAILOVER_HELLO_ERR_VERSION );

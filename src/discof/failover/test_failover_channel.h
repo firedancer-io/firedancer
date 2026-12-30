@@ -64,7 +64,7 @@ poll_handshake( fd_failover_channel_t * listener, fd_failover_channel_t * dialer
 static void
 replace_challenge_version( struct candidate * inbound, ushort version ) {
   FD_TEST( inbound->phase==PHASE_CHALLENGE_SEND && !inbound->tx_sent && inbound->tx_used==sizeof(inbound->challenge) );
-  fd_memcpy( inbound->tx+offsetof(fd_failover_admission_challenge_t,hello.version), &version, sizeof(version) );
+  inbound->challenge.hello.version = version;
 }
 
 static fd_failover_handoff_request_t const handoff_request = { .handoff_id=42UL, .target_boot_id=1UL };

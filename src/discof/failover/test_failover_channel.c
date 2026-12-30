@@ -1,4 +1,65 @@
+#define _GNU_SOURCE
+#include "../../util/fd_util.h"
+#include <errno.h>
+#include <sys/socket.h>
+
+static ulong send_limit = ULONG_MAX;
+
+static long
+test_send( int fd, void const * buf, ulong sz, int flags ) {
+  if( !send_limit ) { errno = EAGAIN; return -1L; }
+  return send( fd, buf, fd_ulong_min( sz, send_limit ), flags );
+}
+
+#define send test_send
 #include "test_failover_channel.h"
+#undef send
+
+static void
+test_admission_bounds( void ) {
+  int sockets[2];
+  FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, 0, sockets ) );
+  struct candidate candidate = { .fd=sockets[0] };
+  int busy = 0;
+  uchar buf[2] = {0};
+  FD_TEST( send( sockets[1], "ab", sizeof(buf), MSG_NOSIGNAL )==2L );
+  FD_TEST( read_admission( &candidate, buf, 1UL, sizeof(buf), &busy )==-1 );
+  FD_TEST( !busy && !candidate.rx_used );
+  FD_TEST( read_admission( &candidate, buf, sizeof(buf), 1UL, &busy )==1 );
+  FD_TEST( read_admission( &candidate, buf, sizeof(buf), sizeof(buf), &busy )==1 );
+  FD_TEST( fd_memeq( buf, "ab", sizeof(buf) ) );
+  FD_TEST( read_admission( &candidate, buf, sizeof(buf), 1UL, &busy )==-1 );
+
+  fd_failover_channel_t * channel = fd_failover_channel_join( fd_failover_channel_new( scratch[0] ) );
+  FD_TEST( channel );
+  busy = 0;
+  candidate.phase   = PHASE_START_SEND;
+  candidate.tx_used = sizeof(candidate.offer)+1UL;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.phase   = PHASE_CHALLENGE_SEND;
+  candidate.tx_used = sizeof(candidate.challenge)+1UL;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.phase   = PHASE_REQUEST_SEND;
+  candidate.tx_used = sizeof(candidate.client_proof)+1UL;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.phase   = PHASE_RESPONSE_SEND;
+  candidate.tx_used = FD_FAILOVER_ADMISSION_MAX+1UL;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.tx_used = FD_FAILOVER_ADMISSION_MAX;
+  candidate.session = -1;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.session = 0;
+  send_limit = 0UL;
+  candidate.tx_sent = candidate.tx_used;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  candidate.tx_sent = candidate.tx_used+1UL;
+  FD_TEST( write_admission( channel, &candidate, &busy )==-1 );
+  send_limit = ULONG_MAX;
+  FD_TEST( !busy && recv( sockets[1], buf, sizeof(buf), MSG_DONTWAIT )==-1 && errno==EAGAIN );
+  fd_failover_channel_fini( channel );
+  close( sockets[0] );
+  close( sockets[1] );
+}
 
 static void
 test_negotiation( void ) {
@@ -69,14 +130,14 @@ test_incompatible_offer( void ) {
 static void
 reject_before_challenge( fd_failover_channel_t * listener, fd_failover_channel_t * dialer, long until ) {
   struct candidate * inbound = &listener->candidates[ UNAUTHENTICATED_IDX ];
-  uchar nonce[ sizeof(inbound->start.nonce) ];
+  uchar nonce[ sizeof(inbound->offer.start.nonce) ];
   for( int attempt=0; attempt<2; attempt++ ) {
-    while( inbound->fd==-1 || inbound->rx_used!=sizeof(inbound->start) ) poll_handshake( listener, dialer, until );
+    while( inbound->fd==-1 || inbound->rx_used!=sizeof(inbound->offer.start) ) poll_handshake( listener, dialer, until );
     FD_TEST( inbound->phase==PHASE_START_RECV && inbound->session==-1 );
-    FD_TEST( inbound->start.client_hello_sz>1024UL+sizeof(fd_tlsrec_hdr_t) );
-    if( !attempt ) fd_memcpy( nonce, inbound->start.nonce, sizeof(nonce) );
+    FD_TEST( inbound->offer.start.client_hello_sz>1024UL+sizeof(fd_tlsrec_hdr_t) );
+    if( !attempt ) fd_memcpy( nonce, inbound->offer.start.nonce, sizeof(nonce) );
     else {
-      FD_TEST( !fd_memeq( nonce, inbound->start.nonce, sizeof(nonce) ) );
+      FD_TEST( !fd_memeq( nonce, inbound->offer.start.nonce, sizeof(nonce) ) );
       while( inbound->phase!=PHASE_CHALLENGE_SEND ) poll_handshake( listener, dialer, until );
     }
     close_candidate( listener, inbound );
@@ -91,7 +152,7 @@ check_server_key_share( fd_failover_channel_t const * listener, int hybrid ) {
   struct candidate const * inbound = &listener->candidates[ UNAUTHENTICATED_IDX ];
   FD_TEST( inbound->session>=0 );
   FD_TEST( inbound->tx_used>=sizeof(fd_failover_admission_response_t)+sizeof(fd_tlsrec_hdr_t)+sizeof(fd_tls_msg_hdr_t) );
-  uchar const * record = inbound->tx + sizeof(fd_failover_admission_response_t);
+  uchar const * record = listener->sessions[ inbound->session ].tx + sizeof(fd_failover_admission_response_t);
   fd_tlsrec_hdr_t hdr;
   fd_memcpy( &hdr, record, sizeof(hdr) );
   fd_tlsrec_hdr_bswap( &hdr );
@@ -132,7 +193,7 @@ test_pair_and_transfer( enum pair_type peer ) {
     poll_handshake( a, b, until );
   }
   FD_TEST( proof_cnt==2UL && tls_cnt==2UL );
-  struct candidate const * offer = &a->candidates[ a->paired_idx ];
+  admission_offer_t const * offer = &a->candidates[ a->paired_idx ].offer;
   FD_TEST( offer->start.hello.version==FD_FAILOVER_ADMISSION_VERSION_DEFAULT );
   FD_TEST( sizeof(offer->start)+offer->start.client_hello_sz<=V1_ADMISSION_MAX );
   fd_tls_client_hello_t hello = {0};
@@ -146,6 +207,42 @@ test_pair_and_transfer( enum pair_type peer ) {
   test_handoff_request( a, b, until );
   fd_failover_channel_fini( a );
   fd_failover_channel_fini( b );
+}
+
+static void
+test_partial_response( void ) {
+  fd_failover_channel_t * listener = member( 0UL, 2UL );
+  fd_failover_channel_t * dialer   = member( 1UL, 2UL );
+  fd_failover_channel_init_dialer( dialer, FD_IP4_ADDR(127,0,0,1), fd_failover_channel_listen_port( listener ) );
+  struct candidate * inbound  = &listener->candidates[ UNAUTHENTICATED_IDX ];
+  struct candidate * outbound = &dialer->candidates[ OUTBOUND_IDX ];
+  long until = fd_failover_clock()+5000000000L;
+  ulong const chunk_sz = 17UL;
+  send_limit = chunk_sz;
+  while( inbound->phase!=PHASE_RESPONSE_SEND || inbound->tx_sent<=sizeof(fd_failover_admission_response_t) )
+    poll_handshake( listener, dialer, until );
+  int   session = inbound->session;
+  ulong sent    = inbound->tx_sent;
+  FD_TEST( session>=0 && sent<inbound->tx_used );
+  send_limit = 0UL;
+  do poll_handshake( listener, dialer, until ); while( outbound->rx_used<sent );
+  FD_TEST( inbound->tx_sent==sent && outbound->phase==PHASE_RESPONSE_RECV && outbound->rx_used==sent );
+  close_candidate( listener, inbound );
+  while( fd_failover_channel_state( dialer )!=FD_FAILOVER_SESSION_BACKOFF ) poll_handshake( listener, dialer, until );
+  FD_TEST( listener->sessions[ session ].owner==-1 && dialer->sessions[ OUTBOUND_IDX ].owner==-1 );
+  FD_TEST( !inbound->tx_sent && !inbound->tx_used && !outbound->rx_used );
+  FD_TEST( !listener->generation && !dialer->generation );
+
+  dialer->retry_at = 0L;
+  proof_cnt = tls_cnt = 0UL;
+  send_limit = chunk_sz;
+  while( listener->paired_idx<0 || dialer->paired_idx<0 ) poll_handshake( listener, dialer, until );
+  send_limit = ULONG_MAX;
+  FD_TEST( inbound->session==session && outbound->session==OUTBOUND_IDX );
+  FD_TEST( proof_cnt==2UL && tls_cnt==2UL );
+  test_handoff_request( listener, dialer, until );
+  fd_failover_channel_fini( listener );
+  fd_failover_channel_fini( dialer );
 }
 
 enum fault {
@@ -172,24 +269,24 @@ test_rejected( enum fault fault,
   FD_TEST( inbound->session==-1 );
   switch( fault ) {
   case PARTIAL_CHALLENGE:
-    FD_TEST( send( inbound->fd, inbound->tx, 1UL, MSG_NOSIGNAL )==1L );
+    FD_TEST( send( inbound->fd, &inbound->challenge, 1UL, MSG_NOSIGNAL )==1L );
     close_candidate( listener, inbound );
     break;
   case BAD_VERSION:
     replace_challenge_version( inbound, 2U );
     break;
   case CHANGED_OFFER:
-    outbound->client_hello[ outbound->start.client_hello_sz-1UL ] ^= 1U;
+    outbound->offer.client_hello[ outbound->offer.start.client_hello_sz-1UL ] ^= 1U;
     break;
   case BAD_CLIENT_PROOF:
     while( outbound->phase!=PHASE_REQUEST_SEND ) poll_handshake( listener, dialer, until );
-    outbound->tx[ FD_FAILOVER_ADMISSION_SIG_SZ-1UL ] ^= 1U;
+    outbound->client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ-1UL ] ^= 1U;
     break;
   case BAD_SERVER_PROOF:
   case BAD_FLIGHT_SIZE:
   case BAD_FLIGHT: {
     while( inbound->phase!=PHASE_RESPONSE_SEND ) poll_handshake( listener, dialer, until );
-    uchar * response = inbound->tx;
+    uchar * response = listener->sessions[ inbound->session ].tx;
     if( fault==BAD_SERVER_PROOF )     response[ offsetof(fd_failover_admission_response_t,proof) ] ^= 1U;
     else if( fault==BAD_FLIGHT_SIZE ) fd_memset( response, 0xFF, sizeof(ushort) );
     else                              response[ inbound->tx_used-1UL ] ^= 1U;
@@ -237,6 +334,7 @@ int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
   init_members();
+  test_admission_bounds();
   test_negotiation();
   test_incompatible_offer();
   test_pair_and_transfer( HYBRID );
@@ -244,6 +342,7 @@ main( int argc, char ** argv ) {
   test_pair_and_transfer( X25519_DIALER );
   test_pair_and_transfer( REPEATED_CLOSE );
   test_pair_and_transfer( MULTIPLE_ALPNS );
+  test_partial_response();
   test_rejected( PARTIAL_CHALLENGE,  0UL, 0UL );
   test_rejected( BAD_VERSION,        0UL, 0UL );
   test_rejected( CHANGED_OFFER,      1UL, 0UL );
