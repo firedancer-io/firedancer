@@ -322,7 +322,7 @@ main( int     argc,
   FD_TEST( shmem_mem!=MAP_FAILED );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( shmem_mem, max_accounts, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
-                          BENCH_PARTITION_SZ, cache_fp, BENCH_ACQUIRE_ACCT_MAX, 0, 42UL, joiner_cnt, 0UL ) );
+                          BENCH_PARTITION_SZ, cache_fp, BENCH_ACQUIRE_ACCT_MAX, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 
   /* One join per worker, plus the background join (compaction). */

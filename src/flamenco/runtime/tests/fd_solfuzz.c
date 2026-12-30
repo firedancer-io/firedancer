@@ -95,7 +95,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong const writes_per_slot      = 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
-  ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max( 1 );
+  ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max();
   ulong cache_footprint = 0UL;
   for( ulong class_idx=0UL; class_idx<FD_ACCDB_CACHE_CLASS_CNT; class_idx++ ) {
     cache_footprint += fd_accdb_cache_class_min_reserved( acquire_acct_max, class_idx ) * fd_accdb_cache_slot_sz[ class_idx ];
@@ -137,7 +137,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, max_accounts, max_live_slots,
                           writes_per_slot, partition_cnt,
-                          partition_sz, cache_footprint, acquire_acct_max, 1, 42UL, 1UL, 0UL ) );
+                          partition_sz, cache_footprint, acquire_acct_max, 42UL, 1UL, 0UL ) );
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 0 ) );
   if( FD_UNLIKELY( !accdb ) ) goto bail1;

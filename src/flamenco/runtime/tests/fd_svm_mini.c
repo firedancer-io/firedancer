@@ -219,7 +219,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, limits->max_accounts, limits->max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 0, 42UL, joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 1 ) );
   FD_TEST( accdb );
@@ -498,7 +498,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( mini->accdb_shmem_mem, mini->accdb_max_accounts, mini->accdb_max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 0, 42UL, mini->accdb_joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 42UL, mini->accdb_joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 
   /* Re-truncate memfd */

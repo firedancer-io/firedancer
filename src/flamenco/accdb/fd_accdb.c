@@ -172,7 +172,6 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   ulong * cred;
   ulong   res_held [ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong   res_extra[ FD_ACCDB_CACHE_CLASS_CNT ];
-  ulong   largest_class_acct_max;                  /* fd_accdb_cache_largest_class_acct_max */
 
   /* Track account addresses changed since a full snap.
      Used to determine which accounts should be packed into an incremental
@@ -375,8 +374,6 @@ fd_accdb_new( void *              ljoin,
     accdb->ring     [ c ] = &shmem->cache_ring[ epoch_idx ][ c ];
     accdb->stash_cnt[ c ] = 0UL;
   }
-
-  accdb->largest_class_acct_max = fd_accdb_cache_largest_class_acct_max( shmem->acquire_acct_max );
 
   accdb->cred              = shmem->join_cred[ epoch_idx ].val;
   accdb->hazard_cnt        = 0UL;
@@ -2446,8 +2443,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   (void)reserved_cnt;  /* acquire_a remembered what it took for us */
   accdb->metrics->acquire_calls++;
 
-  ulong max_acquire_cnt = accdb->shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
-  FD_TEST( pubkeys_cnt<=max_acquire_cnt );
+  FD_TEST( pubkeys_cnt<=FD_ACCDB_MAX_ACQUIRE_CNT );
 
   FD_TEST( FD_VOLATILE_CONST( *accdb->my_epoch_slot )==ULONG_MAX );
   FD_COMPILER_MFENCE();
@@ -2513,19 +2509,16 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   // PHASE 2.
   //   Reserve a line per found account and a staging line per writer.
   //   acquire_a also reserves one per account in every class for
-  //   programdata (fewer in the largest class, see
-  //   fd_accdb_largest_class_acct_max); acquire_b keeps what it needs
-  //   and gives back the rest.
+  //   programdata; acquire_b keeps what it needs and gives back the
+  //   rest.
 
   /* Count what each class needs */
   ulong need[ FD_ACCDB_CACHE_CLASS_CNT ] = {0};
   ulong largest_class                    = FD_ACCDB_CACHE_CLASS_CNT-1UL;
-  ulong largest_class_reads              = 0UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
     if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) {
       ulong cls = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) );
       need[ cls ]++;
-      largest_class_reads += (ulong)(cls==largest_class);
     }
     need[ largest_class ] += (ulong)!!writable[ i ];
   }
@@ -2545,12 +2538,6 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     ulong take[ FD_ACCDB_CACHE_CLASS_CNT ];
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra, 0UL );
 
-    /* Limit the number of programdata slots we reserve in the largest
-       cache class by the loaded accounts data size limit. */
-    if( FD_LIKELY( res_tracked( accdb, largest_class ) ) ) {
-      ulong programdata_max = fd_ulong_sat_sub( accdb->largest_class_acct_max, largest_class_reads );
-      take[ largest_class ] = need[ largest_class ] + fd_ulong_min( extra, programdata_max );
-    }
     for(;;) {
       ulong failed = ULONG_MAX;
       for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
@@ -3019,11 +3006,6 @@ fd_accdb_release( fd_accdb_t * accdb,
   FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_OPEN );
   release_inner( accdb, accs_cnt, accs );
   release_end( accdb );
-}
-
-ulong
-fd_accdb_largest_class_acct_max( fd_accdb_t const * accdb ) {
-  return accdb->largest_class_acct_max;
 }
 
 void
