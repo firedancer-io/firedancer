@@ -22,7 +22,7 @@ from pathlib import Path
 
 INDENT = '    '
 TOP    = ( 'enum', 'tile', 'common', 'linkin' )
-ORDER  = ( 'value', 'name', 'telemetry', 'enum', 'states', 'values',
+ORDER  = ( 'value', 'name', 'prefix', 'telemetry', 'enum', 'states', 'values',
            'min', 'max', 'source', 'ambiguous-kind', 'renamed_from', 'deprecated', 'label', 'summary', 'lint-allow' )
 
 ATTR_RE = re.compile( r'([\w:-]+)\s*=\s*"([^"]*)"' )

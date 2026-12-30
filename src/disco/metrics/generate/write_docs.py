@@ -6,18 +6,16 @@ def camel2snake(str):
     return re.sub(r'(?<!^)(?=[A-Z])', '_', str).lower()
 
 def _write_metric(f: TextIO, metric: Metric, prefix: str):
+    full_name = metric.prometheus_name(prefix, camel2snake(metric.name))
+    full_name = '<span class="metrics-name">' + full_name.replace("_", "_&#8203;") + '</span>'
     if isinstance(metric, CounterEnumMetric) or isinstance(metric, GaugeEnumMetric):
         for value in metric.enum.live():
-            full_name = prefix + "_" + camel2snake(metric.name)
             tag = camel2snake(value.name)
             tag = '<span class="metrics-enum">' + tag + '</span>'
             full_tag = "{" + camel2snake(metric.enum.name) + "=\"" + tag + "\"}"
             full_tag = full_tag.replace("_", "_&#8203;")
-            full_name = '<span class="metrics-name">' + full_name.replace("_", "_&#8203;") + '</span>'
             f.write(f'| {full_name}<br/>{full_tag} | {metric.type.name.lower()} | {metric.description} ({value.label}) |\n')
     else:
-        full_name = prefix + "_" + camel2snake(metric.name)
-        full_name = '<span class="metrics-name">' + full_name.replace("_", "_&#8203;") + '</span>'
         f.write(f'| {full_name} | {metric.type.name.lower()} | {metric.description} |\n')
 
 def write_docs(metrics: Metrics):

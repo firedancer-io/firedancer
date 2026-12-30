@@ -118,6 +118,11 @@ class Metric:
         self.description = description
         self.offset = 0
         self.telemetry = True
+        self.prefix = None
+
+    def prometheus_name(self, prefix: str, name: str) -> str:
+        # Only the exported name can share a prefix across tile kinds.
+        return f'{self.prefix or prefix}_{name}'
 
     def footprint(self) -> int:
         return 8
@@ -296,6 +301,7 @@ def _parse_section(tile: Optional[Tile], section: ET.Element, enums: Dict[str, M
     for el in section:
         if is_deprecated(el): continue
         m = parse_metric(tile, el, enums)
+        m.prefix = el.attrib.get('prefix')
         m.telemetry = el.attrib.get('telemetry') != 'false'
         out.append(m)
     return out
