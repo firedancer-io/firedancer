@@ -137,7 +137,13 @@ consume( fd_repair_t *     self,
     }
   }
 
-  if( FD_UNLIKELY( self->reconsume && blk->cons_fec_cnt<blk->buff_fec_cnt ) ) { /* replay evicted, need to specially redeliver from the root */
+  /* Our own leader blk never spends a reconsume: replay skips all but
+     its slot-complete FEC set, and its ancestry is what we built on, so
+     redelivering it ends no drain.  The chain replay lost is elsewhere,
+     e.g. an equivocating parent a ParentReady switches us to. */
+
+  int leader = meta->leader && meta->eager_blk_idx==idx;
+  if( FD_UNLIKELY( self->reconsume && blk->cons_fec_cnt<blk->buff_fec_cnt && !leader ) ) { /* replay evicted, need to specially redeliver from the root */
 
     /* We have to be careful to clear reconsume only when we can be sure
        we deliver replay something replayable: current blk's ancestry
@@ -157,7 +163,7 @@ consume( fd_repair_t *     self,
       }
     }
   }
-  if( FD_UNLIKELY( meta->leader && meta->eager_blk_idx==idx ) ) { /* our leader blk goes first, in FEC order */
+  if( FD_UNLIKELY( leader ) ) { /* our leader blk goes first, in FEC order */
     for( uint k=blk->buff_fec_cnt; k>blk->cons_fec_cnt; k-- ) fd_repair_deque_push_head( self->reasm_deque, (fd_repair_deque_t){ .blk_idx = (uint)idx, .fec_idx = k-1U } );
     blk->cons_fec_cnt = blk->buff_fec_cnt;
     return;

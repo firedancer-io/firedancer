@@ -915,6 +915,40 @@ test_fec_reconsume_cut_off( void ) {
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
 }
 
+/* Replay lost a bank while we lead slot 2 on slot 1.  Our own FEC sets
+   do not spend the reconsume: replay skips them and already holds the
+   chain we built on, so redelivering it would leave replay draining
+   with nothing left to ask.  They go out alone, and the next push of
+   another blk, here slot 3 on slot 1, redelivers its chain. */
+
+static void
+test_fec_reconsume_leader( void ) {
+  fd_mr32_t     root   = hash( 0xEE ), m10 = hash( 0x11 ), m20 = hash( 0x21 ), m30 = hash( 0x31 );
+  ulong         one    = 1UL, two = 2UL, three = 3UL;
+  fd_repair_t * repair = setup();
+
+  shred0  ( repair, 1UL, 0UL, &root, &m10 );
+  complete( repair, 1UL, 0UL, 0U, 1, &m10 );
+  fd_repair_blk_t * e1 = fd_repair_blk_map_ele_query( repair->blk_map, &one, NULL, repair->blk_pool );
+  fd_mr32_t         d1 = e1->dmr;
+  expect( repair, e1, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+
+  repair->reconsume = 1; /* MISSING_FEC */
+  shred0     ( repair, 2UL, 1UL, &d1, &m20 );
+  complete_as( repair, 2UL, 1UL, 0U, 1, &m20, 1 ); /* our leader blk */
+  fd_repair_blk_t * e2 = fd_repair_blk_map_ele_query( repair->blk_map, &two, NULL, repair->blk_pool );
+  expect( repair, e2, 0U ); /* alone, nothing of slot 1 */
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && repair->reconsume );
+
+  shred0  ( repair, 3UL, 1UL, &d1, &m30 );
+  complete( repair, 3UL, 1UL, 0U, 1, &m30 );
+  fd_repair_blk_t * e3 = fd_repair_blk_map_ele_query( repair->blk_map, &three, NULL, repair->blk_pool );
+  expect( repair, e1, 0U ); expect( repair, e3, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
+  orphan_cnt( repair );
+}
+
 /* Repair's root lags the root replay notified: replay rooted slot 2 and
    abandoned fork 3, which branches off slot 1 below it, but repair still
    has the root at slot 0.  The MISSING_FEC names slot 2, so a push on
@@ -2465,8 +2499,8 @@ test_perm_eager_chain( void ) {
 }
 
 /* Our leader FEC sets are delivered before FEC sets already queued,
-   including the chain a reconsume delivers again, and in FEC order when
-   several become deliverable at once. */
+   and in FEC order when several become deliverable at once.  They do
+   not spend a pending reconsume (see test_fec_reconsume_leader). */
 
 static void
 test_leader_first(  void ) {
@@ -2493,8 +2527,7 @@ test_leader_first(  void ) {
   complete_as( repair, 2UL, 1UL, 2U, 1, &m22, 1 );
   expect( repair, e2, 2U );
   expect( repair, a,  0U ); expect( repair, a,  1U );
-  expect( repair, a,  0U ); expect( repair, a,  1U );
-  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && repair->reconsume );
   orphan_cnt( repair );
 }
 
@@ -4653,6 +4686,7 @@ main( int     argc,
   test_fec_reconsume();
   test_fec_reconsume_incomplete();
   test_fec_reconsume_cut_off();
+  test_fec_reconsume_leader();
   test_fec_reconsume_notified_root();
   test_blk_dead();
   test_blk_dead_renamed();
