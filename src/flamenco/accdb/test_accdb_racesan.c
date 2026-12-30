@@ -3922,6 +3922,153 @@ test_walk_vs_deferred_stack( void ) {
   test_shmem_delete();
 }
 
+/* test_snap_keep_vs_read: concurrent snapshot read mid-line-copy while
+   root_level marks SNAP_ONLY, and concurrent normal read while
+   root_level marks SNAP_ONLY on the old version and unlinks a
+   tombstone. */
+
+typedef struct {
+  fd_accdb_t * accdb;
+  uint         snap_gen;
+  uchar        pubkey[ 32UL ];
+  ulong        lamports;
+  int          res;
+} snap_read_ctx_t;
+
+static void
+fiber_snap_read_exec( void * _ctx ) {
+  snap_read_ctx_t * c = _ctx;
+  int exec; uchar owner[ 32UL ]; uchar data[ 64UL ]; ulong data_len;
+  c->res = fd_accdb_read_one_snap( c->accdb, c->snap_gen, c->pubkey,
+                                   &c->lamports, &exec, owner, data, &data_len );
+}
+
+static void
+test_snap_keep_vs_read( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jr   = join_new();
+  fd_accdb_t *       jb   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+
+  uchar K[ 32UL ] = { 'S' };
+  uchar owner[ 32UL ] = { 0xAB };
+  seq_write_data( ctl, root, K, 1000UL, owner, 32UL, 0x11 );
+
+  /* Start snapshot at root's generation. */
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( jb );
+  uint snap_gen = g_shmem->snap_gen;
+
+  /* Prepare a child that closes K (tombstone) and request rooting. */
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( ctl, f1 );
+  seq_write( ctl, f1, K, 0UL, owner );
+  fd_accdb_advance_root( ctl, f1 );
+
+  /* Snapshot reader copies from the cache line and parks before recheck;
+     normal reader on f2 parks mid-walk on the tombstone before T2 runs.
+     T2 roots f1, setting SNAP_ONLY on K's old version and unlinking the
+     tombstone.  Snapshot unheld recheck must ignore SNAP_ONLY and
+     succeed, while normal reader must see MISS (never resurrect K). */
+  snap_read_ctx_t sctx = { .accdb = jr, .snap_gen = snap_gen };
+  fd_memcpy( sctx.pubkey, K, 32UL );
+  fd_racesan_async_t sr[1];
+  fd_racesan_async_new( sr, g_fiber[0].stack, sizeof(g_fiber[0].stack), fiber_snap_read_exec, &sctx );
+  FD_TEST( fd_racesan_async_step_until( sr, "accdb_nocache:post_copy", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  fd_accdb_t * jn = join_new();
+  fd_racesan_async_t * nr = fiber_acquire_expect( &g_fiber[1], jn, f2, K, 0UL );
+  FD_TEST( fd_racesan_async_step_until( nr, "accdb_acquire:post_next", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  drain_background( jb );
+  async_finish( sr );
+  fd_racesan_async_delete( sr );
+  async_finish( nr );
+  fiber_done( &g_fiber[1] );
+  FD_TEST( sctx.res==FD_ACCDB_READ_ONE_NOCACHE_CACHE && sctx.lamports==1000UL );
+
+  /* Evicting a SNAP_ONLY line must preserve SNAP_ONLY and write a clean
+     disk offset so snapshot disk fallback works without resurrecting K. */
+  ulong lam = 99UL; int exec = 0; ulong dlen = 0UL; uchar o2[ 32UL ]; uchar d2[ 64UL ];
+  ulong cls, idx;
+  FD_TEST( line_find( ctl, K, &cls, &idx ) );
+  FD_TEST( evict_line( ctl, cls, idx ) );
+  FD_TEST( !fd_accdb_exists( jr, f2, K ) );
+  FD_TEST( fd_accdb_read_one_snap( jr, snap_gen, K, &lam, &exec, o2, d2, &dlen )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  FD_TEST( lam==1000UL && dlen==32UL && d2[ 0 ]==0x11 );
+
+  /* Finish snapshot cleanup. */
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  while( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) drain_background( jb );
+  FD_TEST( !fd_accdb_exists( jr, f2, K ) );
+
+  join_delete( jn );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_snap_keep_overflow_vs_reuse: kept_idx overflows during a
+   snapshot, DONE sweeps the listed entries and returns their acc_pool
+   slots, and a concurrent writer immediately reuses those slots for new
+   live accounts while T2 runs the acc_map overflow scan.  No newly
+   allocated live account may be unlinked, and every SNAP_ONLY entry
+   must be reclaimed. */
+
+static void
+test_snap_keep_overflow_vs_reuse( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jw   = join_new();
+  fd_accdb_t *       jb   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+
+  uchar owner[ 32UL ] = { 0xCD };
+  uchar keys[ 8 ][ 32UL ];
+  for( ulong i=0UL; i<8UL; i++ ) {
+    mk_key( 710000UL+i, keys[ i ] );
+    seq_write_data( ctl, root, keys[ i ], 1000UL+i, owner, 32UL, (uchar)(0x10+i) );
+  }
+
+  g_shmem->kept_cap = 2UL;
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( jb );
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( ctl, root );
+  for( ulong i=0UL; i<8UL; i++ ) seq_write_data( ctl, f1, keys[ i ], 2000UL+i, owner, 32UL, (uchar)(0x20+i) );
+  fd_accdb_advance_root( ctl, f1 );
+  catch_up( jb );
+  FD_TEST( g_shmem->kept_cnt==2UL && g_shmem->kept_overflow );
+
+  /* First DONE pass frees the 2 listed entries and releases them back
+     to acc_pool; writer reuses those slots mid-overflow-scan. */
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( jb ); /* sweeps kept_idx[0..2) and releases them */
+  FD_TEST( !g_shmem->kept_cnt && g_shmem->kept_overflow );
+
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( ctl, f1 );
+  uchar fresh[ 4 ][ 32UL ];
+  for( ulong i=0UL; i<4UL; i++ ) {
+    mk_key( 720000UL+i, fresh[ i ] );
+    fd_racesan_async_t * w = fiber_io( &g_fiber[0], fiber_write_exec, jw, f2, fresh[ i ], 3000UL+i, 0xCD, 32UL, (uchar)(0x30+i) );
+    FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_chain_cas", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    drain_background( jb ); /* runs acc_map overflow scan while fresh[i] is acquired but unlinked */
+    async_finish( w );
+    fiber_done( &g_fiber[0] );
+  }
+  while( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) drain_background( jb );
+
+  for( ulong i=0UL; i<8UL; i++ ) FD_TEST( fd_accdb_lamports( ctl, f2, keys[ i ]  )==2000UL+i );
+  for( ulong i=0UL; i<4UL; i++ ) FD_TEST( fd_accdb_lamports( ctl, f2, fresh[ i ] )==3000UL+i );
+
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -3980,6 +4127,8 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_snap_keep_vs_read ),
+    TEST( test_snap_keep_overflow_vs_reuse ),
     {0}
   };
 # undef TEST

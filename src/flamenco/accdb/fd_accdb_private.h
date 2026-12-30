@@ -281,10 +281,11 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_OFF_CLEAN(o)  ( !( (o) & FD_ACCDB_OFF_DIRTY_BIT ) )
 
 /* The in-memory executable_size field in fd_accdb_accmeta_t packs
-   five things into 32 bits:
+   six things into 32 bits:
 
      bit  31     executable flag                       (FD_ACCDB_SIZE_EXEC_BIT)
      bit  30     cache_valid flag, in-memory only      (FD_ACCDB_SIZE_CACHE_VALID_BIT)
+     bit  29     snap_only flag,   in-memory only      (FD_ACCDB_SIZE_SNAP_ONLY_BIT)
      bit  28     pd_write flag,    in-memory only      (FD_ACCDB_SIZE_PD_WRITE_BIT)
      bit  27     unlinked flag,    in-memory only      (FD_ACCDB_SIZE_UNLINKED_BIT)
      bits 26..0  data length in bytes                  (FD_ACCDB_SIZE_MASK)
@@ -320,6 +321,7 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 
 #define FD_ACCDB_SIZE_EXEC_BIT        (1U<<31)
 #define FD_ACCDB_SIZE_CACHE_VALID_BIT (1U<<30)
+#define FD_ACCDB_SIZE_SNAP_ONLY_BIT   (1U<<29)
 #define FD_ACCDB_SIZE_PD_WRITE_BIT    (1U<<28)
 #define FD_ACCDB_SIZE_UNLINKED_BIT    (1U<<27)
 #define FD_ACCDB_SIZE_MASK            ((1U<<27)-1U)
@@ -327,10 +329,20 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_SIZE_DATA(packed)    ((packed) & FD_ACCDB_SIZE_MASK)
 #define FD_ACCDB_SIZE_EXEC(packed)    (!!((packed) & FD_ACCDB_SIZE_EXEC_BIT))
 #define FD_ACCDB_SIZE_CACHE_VALID(p)  (!!((p) & FD_ACCDB_SIZE_CACHE_VALID_BIT))
+#define FD_ACCDB_SIZE_SNAP_ONLY(p)    (!!((p) & FD_ACCDB_SIZE_SNAP_ONLY_BIT))
 #define FD_ACCDB_SIZE_PD_WRITE(p)     (!!((p) & FD_ACCDB_SIZE_PD_WRITE_BIT))
 #define FD_ACCDB_SIZE_UNLINKED(p)     (!!((p) & FD_ACCDB_SIZE_UNLINKED_BIT))
 
 FD_STATIC_ASSERT( (10UL<<20) < (1UL<<27), unlinked_bit_collides_with_len );
+
+/* fd_accdb_acc_snap_only returns 1 if acc was superseded by a newer
+   root while a snapshot runs and is kept in acc_map for snapshot
+   readers only.  Sticky until the accmeta is reinitialized on reuse. */
+
+static inline int
+fd_accdb_acc_snap_only( fd_accdb_accmeta_t const * acc ) {
+  return FD_ACCDB_SIZE_SNAP_ONLY( FD_VOLATILE_CONST( acc->executable_size ) );
+}
 
 /* fd_accdb_acc_unlinked returns 1 if acc was unlinked from its hash
    chain after the caller loaded its map.next (see the unlinked bit
@@ -466,7 +478,9 @@ fd_accdb_line_read_unheld( fd_accdb_cache_line_t const * line,
   fd_racesan_hook( "accdb_nocache:post_copy" );
 
   FD_COMPILER_MFENCE();                      /* the copy before the rechecks */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( *data_word )!=d ) ) return 0;
+  /* Marking a version snap-only does not unbind its cache line */
+  ulong snap_only = FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_SNAP_ONLY_BIT );
+  if( FD_UNLIKELY( ( FD_VOLATILE_CONST( *data_word )^d )&~snap_only ) ) return 0;
   fd_racesan_hook( "accdb_nocache:mid_recheck" );
   FD_COMPILER_MFENCE();                      /* the word before seq */
   return FD_VOLATILE_CONST( line->seq )==s;
@@ -577,9 +591,10 @@ struct fd_accdb_shmem_private {
      recycled.
 
      Any rooted fork is by definition an ancestor of all live forks, so
-     entries with generation <= root_fork->generation are
-     unconditionally visible without consulting descends_set.  For
-     entries with generation > root_fork->generation, the fork_id is
+     entries with generation <= root_fork->generation are visible
+     without consulting descends_set (except SNAP_ONLY versions
+     superseded during a running snapshot, which normal readers skip).
+     For entries with generation > root_fork->generation, the fork_id is
      still valid and descends_set is used to check ancestry.
 
      KEY INVARIANT: descends_set is ONLY consulted when generation >
@@ -677,6 +692,19 @@ struct fd_accdb_shmem_private {
      Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
 
+  /* Snapshot-retained versions (T2-only, off hot writer cache lines).
+     snap_gen is the snapshot root's generation (UINT_MAX when idle).
+     kept_idx (at kept_off, capacity kept_cap) lists acc_pool indices
+     marked SNAP_ONLY in acc_map to unlink on DONE; kept_overflow and
+     kept_scan fall back to a bounded acc_map chain scan if kept_idx
+     fills. */
+  uint  snap_gen __attribute__((aligned(64)));
+  ulong kept_off;
+  ulong kept_cap;
+  ulong kept_cnt;
+  int   kept_overflow;
+  ulong kept_scan;
+
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
   struct __attribute__((aligned(64))) { ulong val; } joiner_epochs[ FD_ACCDB_MAX_JOINERS ];
@@ -717,7 +745,8 @@ struct fd_accdb_shmem_private {
      set while T2 holds a batch of retired accounts / fork slots it
      will release to the pools once concurrent readers drain.  When
      done matches req and retiring is clear, T2 does not touch the
-     fork, acc or chunk pools until the next request. */
+     fork, acc or chunk pools until the next request, except to free
+     what a snapshot kept. */
 
   fd_accdb_req_t  req  __attribute__((aligned(64)));
   fd_accdb_done_t done __attribute__((aligned(64)));
@@ -733,6 +762,7 @@ struct fd_accdb_shmem_private {
 
   uint  deferred_acc_head;
   uint  deferred_acc_tail;
+  ulong deferred_acc_cnt; /* retired, not back in acc_pool yet */
   ulong deferred_epoch; /* epoch tag of the retired batch (accs and fork slots) */
 
   /* T2-only chain (through pool.next) of fork pool slots retired with
@@ -771,6 +801,22 @@ struct fd_accdb_shmem_private {
 
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
+
+/* fd_accdb_shmem_acc_used returns acc_pool entries in use, including
+   retired entries waiting for reader epochs to drain.  An entry being
+   retired may count twice briefly, never zero. */
+
+static inline ulong
+fd_accdb_shmem_acc_used( fd_accdb_shmem_t const * shmem ) {
+  ulong used = FD_VOLATILE_CONST( shmem->shmetrics->accounts_total );
+  FD_COMPILER_MFENCE();
+  return used + FD_VOLATILE_CONST( shmem->deferred_acc_cnt );
+}
+
+static inline uint *
+fd_accdb_shmem_kept_idx( fd_accdb_shmem_t const * shmem ) {
+  return (uint *)( (ulong)shmem + shmem->kept_off );
+}
 
 /* fd_accdb_shmem_cache_alloc_reset makes every cache line FREE and
    empty, with no hints, holds or idle reservation credits.

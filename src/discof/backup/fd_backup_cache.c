@@ -67,9 +67,9 @@ cache_line( fd_backup_cache_t * backup,
 /* filter_batch is called with arbitrary acc_idx found in cache.
    Filter out acc_idx that:
    - are not rooted (generation too new)
-   - have been freed since then (not visible in map) -- these are
-     guaranteed to have not been rooted, since rooted acc_idx are stable
-     while compaction and advance_root is disabled */
+   - have been freed since then (not visible in map) -- snapshot-visible
+     versions stay linked in acc_map (marked SNAP_ONLY if superseded by
+     a newer root) while compaction is disabled */
 
 #define SET_NAME found_set
 #define SET_MAX  FD_BACKUP_CACHE_PARA

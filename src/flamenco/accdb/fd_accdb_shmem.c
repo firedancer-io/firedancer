@@ -101,6 +101,8 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) return 0UL;
   ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
 
+  ulong kept_cap = fd_ulong_min( max_accounts, 4UL<<20 ); /* <= 16 MiB */
+
   ulong l;
   l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
@@ -119,6 +121,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(uint),            kept_cap*sizeof(uint)                                   );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -278,6 +281,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
+  ulong kept_cap = fd_ulong_min( max_accounts, 4UL<<20 );
+
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_accdb_shmem_t * accdb = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
   void * _fork_pool_ele    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t)      );
@@ -297,6 +302,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _kept_idx   = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             kept_cap*sizeof(uint)                             );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -392,12 +398,19 @@ fd_accdb_shmem_new( void * shmem,
 
   accdb->deferred_acc_head    = UINT_MAX;
   accdb->deferred_acc_tail    = UINT_MAX;
+  accdb->deferred_acc_cnt     = 0UL;
   accdb->deferred_epoch       = 0UL;
   accdb->deferred_fork_head   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   accdb->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
 
-  accdb->epoch          = 1UL;
-  accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->epoch         = 1UL;
+  accdb->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->snap_gen      = UINT_MAX;
+  accdb->kept_off      = (ulong)_kept_idx - (ulong)shmem;
+  accdb->kept_cap      = kept_cap;
+  accdb->kept_cnt      = 0UL;
+  accdb->kept_overflow = 0;
+  accdb->kept_scan     = 0UL;
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 
@@ -546,6 +559,13 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   uchar compacting       = FD_VOLATILE_CONST( p->compacting_now );
   uchar queued           = FD_VOLATILE_CONST( p->queued );
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
+}
+
+int
+fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb,
+                            int                      start ) {
+  ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, 1UL ) * ( start ? 2UL : 1UL );
+  return fd_accdb_shmem_acc_used( accdb )+reserve>=accdb->max_accounts;
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
