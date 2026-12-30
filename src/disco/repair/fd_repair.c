@@ -138,9 +138,7 @@ consume( fd_repair_t *     self,
   }
 
   /* Our own leader blk never spends a reconsume: replay skips all but
-     its slot-complete FEC set, and its ancestry is what we built on, so
-     redelivering it ends no drain.  The chain replay lost is elsewhere,
-     e.g. an equivocating parent a ParentReady switches us to. */
+     its slot-complete FEC set, and redelivering it ends no drain. */
 
   int leader = meta->leader && meta->eager_blk_idx==idx;
   if( FD_UNLIKELY( self->reconsume && blk->cons_fec_cnt<blk->buff_fec_cnt && !leader ) ) { /* replay evicted, need to specially redeliver from the root */
