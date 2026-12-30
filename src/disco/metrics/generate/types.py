@@ -63,7 +63,7 @@ class Tile(Enum):
 
     @property
     def kind(self):
-        # Keep the existing net_* metrics and metrics_net event schema for XDP.
+        # XDP uses the existing metrics_net event schema.
         return "xdp" if self is Tile.NET else self.name.lower()
 
 class MetricType(Enum):
@@ -122,7 +122,10 @@ class Metric:
 
     def prometheus_name(self, prefix: str, name: str) -> str:
         # Only the exported name can share a prefix across tile kinds.
-        return f'{self.prefix or prefix}_{name}'
+        prefix = self.prefix or prefix
+        if prefix == 'xdp':
+            name = name.removeprefix('xdp_')
+        return f'{prefix}_{name}'
 
     def footprint(self) -> int:
         return 8
@@ -301,7 +304,7 @@ def _parse_section(tile: Optional[Tile], section: ET.Element, enums: Dict[str, M
     for el in section:
         if is_deprecated(el): continue
         m = parse_metric(tile, el, enums)
-        m.prefix = el.attrib.get('prefix')
+        m.prefix = el.attrib.get('prefix', tile.kind if tile else None)
         m.telemetry = el.attrib.get('telemetry') != 'false'
         out.append(m)
     return out

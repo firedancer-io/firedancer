@@ -236,19 +236,19 @@ deliberate exception with lint-allow="<rule id>")
 </enum>
 
 <tile name="net">
-    <counter name="PktRx" summary="Packets successfully published to output links" />
-    <counter name="PktRxBytes" summary="Bytes of packets successfully published to output links" />
-    <counter name="PktRxDropped" enum="PktRxDropReason" summary="Received packets dropped, by reason" />
+    <counter name="PktRx" prefix="net" summary="Packets successfully published to output links" />
+    <counter name="PktRxBytes" prefix="net" summary="Bytes of packets successfully published to output links" />
+    <counter name="PktRxDropped" prefix="net" enum="PktRxDropReason" summary="Received packets dropped, by reason" />
     <counter name="RxFillRingStalled" summary="Times RX stalled because the fill ring had no room; the packet stays in the RX ring and is retried (kernel drops are XdpRxRingFullDropped)" />
     <gauge name="RxBufferUsed" summary="Receive buffers currently in use" />
     <gauge name="RxBufferFree" summary="Receive buffers currently free" />
 
     <counter name="PktTxSubmitted" summary="Packet transmit jobs submitted" />
-    <counter name="PktTxCompleted" summary="Packet transmit jobs marked as completed by the kernel" />
+    <counter name="PktTxCompleted" prefix="net" summary="Packet transmit jobs marked as completed by the kernel" />
     <counter name="PktTxSubmittedBytes" summary="Bytes of packets submitted for transmission" />
-    <counter name="PktTxDropped" enum="PktTxDropReason" summary="Transmit jobs dropped, by reason" />
-    <counter name="PktTxRouted" enum="PktTxRouteResult" summary="Transmit jobs accepted after route resolution, by result" />
-    <counter name="PktTxSlowPathRouted" enum="PktTxSlowPathReason" summary="Transmit jobs that failed userland routing and selected the kernel fallback, by reason" />
+    <counter name="PktTxDropped" prefix="net" enum="PktTxDropReason" summary="Transmit jobs dropped, by reason" />
+    <counter name="PktTxRouted" prefix="net" enum="PktTxRouteResult" summary="Transmit jobs accepted after route resolution, by result" />
+    <counter name="PktTxSlowPathRouted" prefix="net" enum="PktTxSlowPathReason" summary="Transmit jobs that failed userland routing and selected the kernel fallback, by reason" />
     <gauge name="TxBufferUsed" summary="Transmit buffers currently in use" />
     <gauge name="TxBufferFree" summary="Transmit buffers currently free" />
 
@@ -264,15 +264,15 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="XdpTxRingEmpty" ambiguous-kind="true" summary="Times the kernel found the TX ring empty (xdp_statistics_v1.tx_ring_empty_descs)" lint-allow="action" />
 
     <!-- GRE metrics -->
-    <counter name="GrePktRx" summary="GRE packets decapsulated and published; subset of PktRx" />
-    <counter name="GrePktTxSubmitted" summary="GRE packet transmit jobs submitted; subset of PktTxSubmitted" />
+    <counter name="GrePktRx" prefix="net" summary="GRE packets decapsulated and published; subset of PktRx" />
+    <counter name="GrePktTxSubmitted" prefix="net" summary="GRE packet transmit jobs submitted; subset of PktTxSubmitted" />
 
     <!-- Slow path metrics -->
-    <counter name="PktTxSlowPathSubmitted" summary="Packets submitted to a kernel socket on the slow path; subset of PktTxSubmitted" />
+    <counter name="PktTxSlowPathSubmitted" prefix="net" summary="Packets submitted to a kernel socket on the slow path; subset of PktTxSubmitted" />
     <gauge name="RouteCount" enum="RouteTableType" summary="IPv4 routes installed in the forwarding table" />
 
     <!-- VLAN metrics -->
-    <counter name="VlanPktRx" summary="VLAN-tagged packets with the tag stripped in software and published; subset of PktRx" />
+    <counter name="VlanPktRx" prefix="net" summary="VLAN-tagged packets with the tag stripped in software and published; subset of PktRx" />
 </tile>
 
 <tile name="mlx5">

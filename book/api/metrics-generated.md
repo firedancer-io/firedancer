@@ -201,12 +201,12 @@
 | <span class="metrics-name">net_&#8203;pkt_&#8203;rx_&#8203;dropped</span><br/>{pkt_&#8203;rx_&#8203;drop_&#8203;reason="<span class="metrics-enum">dst_&#8203;port_&#8203;unbound</span>"} | counter | Received packets dropped, by reason (No output link for the destination UDP port) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;rx_&#8203;dropped</span><br/>{pkt_&#8203;rx_&#8203;drop_&#8203;reason="<span class="metrics-enum">gre_&#8203;invalid</span>"} | counter | Received packets dropped, by reason (GRE tunnel peer or headers invalid) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;rx_&#8203;dropped</span><br/>{pkt_&#8203;rx_&#8203;drop_&#8203;reason="<span class="metrics-enum">gre_&#8203;unconfigured</span>"} | counter | Received packets dropped, by reason (GRE packet with no GRE tunnel configured) |
-| <span class="metrics-name">net_&#8203;rx_&#8203;fill_&#8203;ring_&#8203;stalled</span> | counter | Times RX stalled because the fill ring had no room; the packet stays in the RX ring and is retried (kernel drops are XdpRxRingFullDropped) |
-| <span class="metrics-name">net_&#8203;rx_&#8203;buffer_&#8203;used</span> | gauge | Receive buffers currently in use |
-| <span class="metrics-name">net_&#8203;rx_&#8203;buffer_&#8203;free</span> | gauge | Receive buffers currently free |
-| <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;submitted</span> | counter | Packet transmit jobs submitted |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;fill_&#8203;ring_&#8203;stalled</span> | counter | Times RX stalled because the fill ring had no room; the packet stays in the RX ring and is retried (kernel drops are XdpRxRingFullDropped) |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;buffer_&#8203;used</span> | gauge | Receive buffers currently in use |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;buffer_&#8203;free</span> | gauge | Receive buffers currently free |
+| <span class="metrics-name">xdp_&#8203;pkt_&#8203;tx_&#8203;submitted</span> | counter | Packet transmit jobs submitted |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;completed</span> | counter | Packet transmit jobs marked as completed by the kernel |
-| <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;submitted_&#8203;bytes</span> | counter | Bytes of packets submitted for transmission |
+| <span class="metrics-name">xdp_&#8203;pkt_&#8203;tx_&#8203;submitted_&#8203;bytes</span> | counter | Bytes of packets submitted for transmission |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;dropped</span><br/>{pkt_&#8203;tx_&#8203;drop_&#8203;reason="<span class="metrics-enum">invalid</span>"} | counter | Transmit jobs dropped, by reason (Invalid packet headers, or GRE packet exceeding the MTU) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;dropped</span><br/>{pkt_&#8203;tx_&#8203;drop_&#8203;reason="<span class="metrics-enum">source_&#8203;ip_&#8203;missing</span>"} | counter | Transmit jobs dropped, by reason (No source IP address chosen) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;dropped</span><br/>{pkt_&#8203;tx_&#8203;drop_&#8203;reason="<span class="metrics-enum">ring_&#8203;full</span>"} | counter | Transmit jobs dropped, by reason (TX ring full or no TX buffer available) |
@@ -219,21 +219,21 @@
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;routed</span><br/>{pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;reason="<span class="metrics-enum">interface_&#8203;missing</span>"} | counter | Transmit jobs that failed userland routing and selected the kernel fallback, by reason (Interface not available) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;routed</span><br/>{pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;reason="<span class="metrics-enum">unsupported_&#8203;interface</span>"} | counter | Transmit jobs that failed userland routing and selected the kernel fallback, by reason (Interface type not supported) |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;routed</span><br/>{pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;reason="<span class="metrics-enum">no_&#8203;neighbor</span>"} | counter | Transmit jobs that failed userland routing and selected the kernel fallback, by reason (Next-hop neighbor unresolved or inactive) |
-| <span class="metrics-name">net_&#8203;tx_&#8203;buffer_&#8203;used</span> | gauge | Transmit buffers currently in use |
-| <span class="metrics-name">net_&#8203;tx_&#8203;buffer_&#8203;free</span> | gauge | Transmit buffers currently free |
-| <span class="metrics-name">net_&#8203;xsk_&#8203;syscall_&#8203;tx</span> | counter | XSK sendto syscalls dispatched; in busy-poll mode each also counts in XskSyscallRx |
-| <span class="metrics-name">net_&#8203;xsk_&#8203;syscall_&#8203;rx</span> | counter | XSK recvmsg syscalls dispatched |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;rx_&#8203;other_&#8203;dropped</span> | counter | Dropped for other reasons (xdp_statistics_v0.rx_dropped) |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;rx_&#8203;invalid_&#8203;descriptor_&#8203;dropped</span> | counter | Dropped due to invalid descriptor (xdp_statistics_v0.rx_invalid_descs) |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;tx_&#8203;invalid_&#8203;descriptor_&#8203;dropped</span> | counter | Dropped due to invalid descriptor (xdp_statistics_v0.tx_invalid_descs) |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;rx_&#8203;ring_&#8203;full_&#8203;dropped</span> | counter | Dropped due to rx ring being full (xdp_statistics_v1.rx_ring_full) |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;rx_&#8203;fill_&#8203;ring_&#8203;empty</span> | counter | Times the kernel found the fill ring empty (xdp_statistics_v1.rx_fill_ring_empty_descs) |
-| <span class="metrics-name">net_&#8203;xdp_&#8203;tx_&#8203;ring_&#8203;empty</span> | counter | Times the kernel found the TX ring empty (xdp_statistics_v1.tx_ring_empty_descs) |
+| <span class="metrics-name">xdp_&#8203;tx_&#8203;buffer_&#8203;used</span> | gauge | Transmit buffers currently in use |
+| <span class="metrics-name">xdp_&#8203;tx_&#8203;buffer_&#8203;free</span> | gauge | Transmit buffers currently free |
+| <span class="metrics-name">xdp_&#8203;xsk_&#8203;syscall_&#8203;tx</span> | counter | XSK sendto syscalls dispatched; in busy-poll mode each also counts in XskSyscallRx |
+| <span class="metrics-name">xdp_&#8203;xsk_&#8203;syscall_&#8203;rx</span> | counter | XSK recvmsg syscalls dispatched |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;other_&#8203;dropped</span> | counter | Dropped for other reasons (xdp_statistics_v0.rx_dropped) |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;invalid_&#8203;descriptor_&#8203;dropped</span> | counter | Dropped due to invalid descriptor (xdp_statistics_v0.rx_invalid_descs) |
+| <span class="metrics-name">xdp_&#8203;tx_&#8203;invalid_&#8203;descriptor_&#8203;dropped</span> | counter | Dropped due to invalid descriptor (xdp_statistics_v0.tx_invalid_descs) |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;ring_&#8203;full_&#8203;dropped</span> | counter | Dropped due to rx ring being full (xdp_statistics_v1.rx_ring_full) |
+| <span class="metrics-name">xdp_&#8203;rx_&#8203;fill_&#8203;ring_&#8203;empty</span> | counter | Times the kernel found the fill ring empty (xdp_statistics_v1.rx_fill_ring_empty_descs) |
+| <span class="metrics-name">xdp_&#8203;tx_&#8203;ring_&#8203;empty</span> | counter | Times the kernel found the TX ring empty (xdp_statistics_v1.tx_ring_empty_descs) |
 | <span class="metrics-name">net_&#8203;gre_&#8203;pkt_&#8203;rx</span> | counter | GRE packets decapsulated and published; subset of PktRx |
 | <span class="metrics-name">net_&#8203;gre_&#8203;pkt_&#8203;tx_&#8203;submitted</span> | counter | GRE packet transmit jobs submitted; subset of PktTxSubmitted |
 | <span class="metrics-name">net_&#8203;pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;submitted</span> | counter | Packets submitted to a kernel socket on the slow path; subset of PktTxSubmitted |
-| <span class="metrics-name">net_&#8203;route_&#8203;count</span><br/>{route_&#8203;table_&#8203;type="<span class="metrics-enum">local</span>"} | gauge | IPv4 routes installed in the forwarding table (Local) |
-| <span class="metrics-name">net_&#8203;route_&#8203;count</span><br/>{route_&#8203;table_&#8203;type="<span class="metrics-enum">main</span>"} | gauge | IPv4 routes installed in the forwarding table (Main) |
+| <span class="metrics-name">xdp_&#8203;route_&#8203;count</span><br/>{route_&#8203;table_&#8203;type="<span class="metrics-enum">local</span>"} | gauge | IPv4 routes installed in the forwarding table (Local) |
+| <span class="metrics-name">xdp_&#8203;route_&#8203;count</span><br/>{route_&#8203;table_&#8203;type="<span class="metrics-enum">main</span>"} | gauge | IPv4 routes installed in the forwarding table (Main) |
 | <span class="metrics-name">net_&#8203;vlan_&#8203;pkt_&#8203;rx</span> | counter | VLAN-tagged packets with the tag stripped in software and published; subset of PktRx |
 
 </div>
