@@ -221,8 +221,8 @@ struct __attribute__((packed)) fd_bundle_crank_3 {
   /* Change Tip Receiver */
   struct __attribute__((packed)) {
   uchar prog_id; /* = 17 */
-  uchar acct_cnt; /* = 13 */
-  uchar acct_idx[13]; /* = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0} */
+  uchar acct_cnt; /* = 14 */
+  uchar acct_idx[14]; /* = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15} */
   uchar data_sz; /* = 8 */
   uchar ix_discriminator[8]; /* = {456316470be7568f} */
   } change_tip_receiver;
@@ -265,8 +265,6 @@ struct __attribute__((packed)) fd_bundle_crank_2 {
   /* 12  */ uchar old_block_builder[32];
   /* 13  */ uchar new_tip_receiver[32];
   /* 14  */ uchar new_block_builder[32];
-  /* We don't actually need the vote account, but it's simpler to keep
-     this the same as crank_3 */
   /* 15  */ uchar validator_vote_account[32];
 
   /* Readonly non-signers */
@@ -289,8 +287,8 @@ struct __attribute__((packed)) fd_bundle_crank_2 {
   /* Change Tip Receiver */
   struct __attribute__((packed)) {
   uchar prog_id; /* = 17 */
-  uchar acct_cnt; /* = 13 */
-  uchar acct_idx[13]; /* = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0} */
+  uchar acct_cnt; /* = 14 */
+  uchar acct_idx[14]; /* = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15} */
   uchar data_sz; /* = 8 */
   uchar ix_discriminator[8]; /* = {456316470be7568f} */
   } change_tip_receiver;

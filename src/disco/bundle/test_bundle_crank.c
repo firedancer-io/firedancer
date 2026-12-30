@@ -132,13 +132,17 @@ test_repro_onchain( void ) {
   for( ulong i=0UL; i<txn_2ni->instr_cnt; i++ ) {
     FD_TEST( fd_memeq( addr + txn->instr[i+1UL].program_id, addr_2ni + txn_2ni->instr[i].program_id, 32UL ) );
     ASSERT_PUBKEY_EQ( txn->instr[i+1UL].program_id, txn_2ni->instr[i].program_id );
-    FD_TEST( txn->instr[i+1UL].acct_cnt == txn_2ni->instr[i].acct_cnt );
+    /* The on-chain sample predates change_tip_receiver (i==0) taking the
+       validator vote account as an additional last account. */
+    FD_TEST( txn->instr[i+1UL].acct_cnt == txn_2ni->instr[i].acct_cnt+(i==0UL) );
     FD_TEST( txn->instr[i+1UL].data_sz  == txn_2ni->instr[i].data_sz  );
-    for( ulong j=0UL; j<txn->instr[i+1UL].acct_cnt; j++ ) {
+    for( ulong j=0UL; j<txn_2ni->instr[i].acct_cnt; j++ ) {
       ASSERT_PUBKEY_EQ( payload[ txn->instr[i+1UL].acct_off+j ], payload_2ni[ txn_2ni->instr[i].acct_off+j ] );
     }
     FD_TEST( fd_memeq( payload + txn->instr[i+1UL].data_off, payload_2ni + txn_2ni->instr[i].data_off, txn->instr[i].data_sz ) );
   }
+
+  FD_TEST( fd_memeq( addr + payload[ txn->instr[1].acct_off+13UL ], _3iPuTgpWaaC6jYEY7kd993QBthGsQTK3yPCrNJyPMhCD, 32UL ) );
 
   do {
     uchar _txn2[ FD_TXN_MAX_SZ ];
@@ -326,8 +330,8 @@ test_masks( void ) {
 
     .change_tip_receiver = {
         .prog_id = 17,
-        .acct_cnt = 13,
-        .acct_idx = { 10, 0, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+        .acct_cnt = 14,
+        .acct_idx = { 10, 0, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15 },
         .data_sz = 8,
         .ix_discriminator = { FD_BUNDLE_CRANK_DISC_CHANGE_TIP_RCV }
     },
@@ -380,7 +384,7 @@ test_masks( void ) {
     .change_tip_receiver = {
         .prog_id = 0xFF,
         .acct_cnt = 0xFF,
-        .acct_idx = { 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+        .acct_idx = { 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
         .data_sz = 0xFF,
         .ix_discriminator = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }
     },
@@ -424,8 +428,8 @@ test_masks( void ) {
 
     .change_tip_receiver = {
         .prog_id = 17,
-        .acct_cnt = 13,
-        .acct_idx = { 10, 0, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+        .acct_cnt = 14,
+        .acct_idx = { 10, 0, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15 },
         .data_sz = 8,
         .ix_discriminator = { FD_BUNDLE_CRANK_DISC_CHANGE_TIP_RCV }
     },
@@ -468,7 +472,7 @@ test_masks( void ) {
     .change_tip_receiver = {
         .prog_id = 0xFF,
         .acct_cnt = 0xFF,
-        .acct_idx = { 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+        .acct_idx = { 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
         .data_sz = 0xFF,
         .ix_discriminator = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }
     },
