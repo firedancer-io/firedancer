@@ -19,6 +19,13 @@ offers_alpn( uchar const * list, ulong list_sz, char const * alpn ) {
 }
 
 static int
+allows_version( fd_failover_tls_ctx_t const * ctx,
+                fd_failover_version_t const * spec ) {
+  return spec->alpn && fd_failover_auth_ok( spec->auth, ctx->min_auth ) &&
+         offers_alpn( ctx->tls.alpn, ctx->tls.alpn_sz, spec->alpn );
+}
+
+static int
 append_alpn( fd_tls_t * tls, char const * alpn ) {
   ulong sz = strlen( alpn );
   if( FD_UNLIKELY( !sz || sz>UCHAR_MAX || 1UL+sz>sizeof(tls->alpn)-tls->alpn_sz ) ) return -1;
@@ -26,6 +33,17 @@ append_alpn( fd_tls_t * tls, char const * alpn ) {
   fd_memcpy( tls->alpn+tls->alpn_sz, alpn, sz );
   tls->alpn_sz += sz;
   return 0;
+}
+
+static int
+offer_allowed_versions( fd_tls_t *                    tls,
+                        fd_failover_tls_ctx_t const * ctx ) {
+  tls->alpn_sz = 0UL;
+  for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ ) {
+    fd_failover_version_t const * spec = &fd_failover_versions[idx];
+    if( allows_version( ctx, spec ) && append_alpn( tls, spec->alpn ) ) return -1;
+  }
+  return tls->alpn_sz ? 0 : -1;
 }
 
 static int
@@ -49,13 +67,13 @@ fd_failover_tls_negotiate( fd_failover_tls_ctx_t const * ctx,
                            ulong                         record_sz,
                            ushort *                      out_version ) {
   *out_version = 0U;
+  if( FD_UNLIKELY( !ctx->ready ) ) return FD_FAILOVER_HELLO_ERR_VERSION;
   fd_tls_client_hello_t offer = {0};
   if( !decode_client_hello( &offer, record, record_sz ) ) return FD_FAILOVER_HELLO_ERR_TLS_PARSE;
   if( !offer.supported_versions.tls13 ) return FD_FAILOVER_HELLO_ERR_TLS_VER;
   for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ ) {
     fd_failover_version_t const * spec = &fd_failover_versions[idx];
-    if( !offers_alpn( ctx->tls.alpn, ctx->tls.alpn_sz, spec->alpn ) ||
-        !offers_alpn( offer.alpn.buf, offer.alpn.bufsz, spec->alpn ) ) continue;
+    if( !allows_version( ctx, spec ) || !offers_alpn( offer.alpn.buf, offer.alpn.bufsz, spec->alpn ) ) continue;
     switch( spec->auth ) {
     case FD_FAILOVER_AUTH_ED25519:
       if( !offer.signature_algorithms.ed25519 ) return FD_FAILOVER_HELLO_ERR_TLS_SIG;
@@ -101,6 +119,7 @@ fd_failover_tls_ctx_init( fd_failover_tls_ctx_t * ctx,
   for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ ) {
     fd_failover_version_t const * spec = &fd_failover_versions[idx];
     if( FD_UNLIKELY( !spec->version || (idx && spec->version>=fd_failover_versions[idx-1UL].version) ) ) return -1;
+    if( FD_UNLIKELY( idx && spec->auth>fd_failover_versions[idx-1UL].auth ) ) return -1; /* a newer version never has weaker auth */
     if( FD_UNLIKELY( spec->auth!=FD_FAILOVER_AUTH_ED25519 || !spec->alpn || offers_alpn( tls->alpn, tls->alpn_sz, spec->alpn ) ) ) return -1;
     if( FD_UNLIKELY( append_alpn( tls, spec->alpn ) ) ) return -1;
   }
@@ -129,6 +148,7 @@ fd_failover_tls_new( fd_failover_tls_t *     tls,
   fd_memset( tls, 0, sizeof(*tls) );
   tls->fd = fd;
   fd_tlsrec_conn_init( &tls->conn, &ctx->tls, !dial_peer );
+  if( ctx->min_auth && offer_allowed_versions( &tls->conn.tls, ctx ) ) return -1;
   /* Fresh X25519 key share per connection, straight from the kernel. */
   uchar seed[ 32 ];
   if( FD_UNLIKELY( !fd_rng_secure( seed, 32UL ) ) ) return -1;

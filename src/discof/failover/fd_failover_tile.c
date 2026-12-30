@@ -95,21 +95,19 @@ typedef struct fd_failover_history fd_failover_history_t;
 /* A peer is a boot of the other machine.  Both authenticate as the
    identity they hand off, so only the boot id tells them apart. */
 struct fd_failover_peer {
-  ulong boot_id; /* the peer's boot */
+  ulong  boot_id; /* the peer's boot */
+  ushort auth;    /* minimum auth scheme this peer must use on reconnect */
 };
 
 typedef struct fd_failover_peer fd_failover_peer_t;
 
-static inline int
-is_same_peer( fd_failover_peer_t const * bound,
-              ulong                      boot_id ) {
-  return bound->boot_id==boot_id;
-}
+/* A session paired below our min_auth.  The controller does not treat it
+   as FD_FAILOVER_SESSION_PAIRED. */
+#define FD_FAILOVER_SESSION_WEAK FD_FAILOVER_SESSION_CNT
 
 struct fd_failover_session {
-  ulong state;            /* last seen session state */
+  ulong state;            /* last seen FD_FAILOVER_SESSION_*, or FD_FAILOVER_SESSION_WEAK */
   ulong generation;       /* catches a replacement paired during one poll */
-  ulong peer_boot_id;     /* boot of the peer on this session */
   int   close_after_send; /* hang up once the queued message is sent */
 };
 

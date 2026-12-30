@@ -120,11 +120,73 @@ get_dial_port( fd_failover_tile_ctx_t const * ctx ) {
   return ctx->cmd_port ? ctx->cmd_port : FD_FAILOVER_DEFAULT_PORT;
 }
 
-/* The peer on the current session is the bound one. */
+/* The peer on the current session, 0 if none. */
+static inline fd_failover_peer_t
+current_peer( fd_failover_tile_ctx_t const * ctx ) {
+  return (fd_failover_peer_t){
+    .boot_id = fd_failover_channel_peer_hello( ctx->channel )->boot_id,
+    .auth    = fd_failover_channel_peer_auth ( ctx->channel )
+  };
+}
+
+/* Returns if the peer is the one on the current session. */
 static inline int
 is_bound_peer( fd_failover_tile_ctx_t const * ctx,
                fd_failover_peer_t const *     bound ) {
-  return is_same_peer( bound, fd_failover_channel_peer_hello( ctx->channel )->boot_id );
+  fd_failover_peer_t peer = current_peer( ctx );
+  if( !bound->boot_id || !bound->auth ) return 0;
+  return peer.boot_id==bound->boot_id && peer.auth>=bound->auth;
+}
+
+/* Permanently upgrades the given peer to a stronger auth scheme when possible. */
+static inline void
+ratchet_peer( fd_failover_tile_ctx_t const * ctx,
+              fd_failover_peer_t *           bound ) {
+  if( is_bound_peer( ctx, bound ) ) bound->auth = fd_failover_channel_peer_auth( ctx->channel );
+}
+
+/* Permanently upgrades every peer in a ctx to stronger auth schemes when possible. */
+static void
+ratchet_bound_peers( fd_failover_tile_ctx_t * ctx ) {
+  ratchet_peer( ctx, &ctx->request.peer   );
+  ratchet_peer( ctx, &ctx->promotion.peer );
+  if( is_promoting( ctx ) && !ctx->promotion.from_peer ) {
+    ctx->promotion.peer.auth = fd_ushort_max( ctx->promotion.peer.auth, fd_failover_channel_peer_auth( ctx->channel ) );
+  }
+  ratchet_peer( ctx, &ctx->handoff.target );
+  ratchet_peer( ctx, &ctx->reply.peer     );
+  ratchet_peer( ctx, &ctx->tx.to          );
+}
+
+/* The weakest auth scheme we now accept from the peer. This is the strongest one
+   that anything is bound to, 0 when nothing is. */
+static inline ushort
+min_auth( fd_failover_tile_ctx_t const * ctx ) {
+  ushort auth = 0U;
+  if( ctx->request.id )                                  auth = fd_ushort_max( auth, ctx->request.peer.auth   );
+  if( is_promoting( ctx ) )                              auth = fd_ushort_max( auth, ctx->promotion.peer.auth );
+  if( ctx->handoff.delivery!=FD_FAILOVER_DELIVERY_NONE ) auth = fd_ushort_max( auth, ctx->handoff.target.auth );
+  if( ctx->reply.state==FD_FAILOVER_REPLY_PENDING )      auth = fd_ushort_max( auth, ctx->reply.peer.auth     );
+  if( ctx->tx.valid || ctx->session.close_after_send )   auth = fd_ushort_max( auth, ctx->tx.to.auth          );
+  return auth;
+}
+
+/* Whether the session's peer has authenticated (on any auth level). */
+static inline int
+is_peer_authenticated( fd_failover_tile_ctx_t const * ctx ) {
+  return !!fd_failover_channel_peer_auth( ctx->channel );
+}
+
+/* Whether the session's peer has authenticated on min_auth or stronger. */
+static inline int
+is_session_usable( fd_failover_tile_ctx_t const * ctx ) {
+  return fd_failover_auth_ok( fd_failover_channel_peer_auth( ctx->channel ), min_auth( ctx ) );
+}
+
+/* Whether the session's peer authenticated below min_auth. */
+static inline int
+is_session_weak( fd_failover_tile_ctx_t const * ctx ) {
+  return is_peer_authenticated( ctx ) && !is_session_usable( ctx );
 }
 
 static void
@@ -142,6 +204,7 @@ static void
 sync_session( fd_failover_tile_ctx_t * ctx ) {
   ulong state      = fd_failover_channel_state( ctx->channel );
   ulong generation = fd_failover_channel_generation( ctx->channel );
+  if( FD_UNLIKELY( state==FD_FAILOVER_SESSION_PAIRED && !is_session_usable( ctx ) ) ) state = FD_FAILOVER_SESSION_WEAK;
   if( FD_LIKELY( state==ctx->session.state && generation==ctx->session.generation ) ) return;
 
   /* new generation */
@@ -154,12 +217,15 @@ sync_session( fd_failover_tile_ctx_t * ctx ) {
                        ( ctx->tx.type==(ushort)FD_FAILOVER_MSG_DEMOTED && ctx->action!=FD_FAILOVER_ACTION_DEMOTE_WAIT_ACK ) ) ) {
     ctx->tx.valid = 0;
   }
+  /* a holder is considered "seen" on a weak session too */
+  if( FD_UNLIKELY( is_peer_authenticated( ctx ) && fd_failover_channel_peer_hello( ctx->channel )->holds && is_promoting( ctx ) ) ) {
+    ctx->promotion.holder_seen = 1;
+  }
   if( FD_LIKELY( state!=FD_FAILOVER_SESSION_PAIRED ) ) return;
   fd_failover_hello_t const * peer = fd_failover_channel_peer_hello( ctx->channel );
-  ctx->session.peer_boot_id = peer->boot_id;
+  ratchet_bound_peers( ctx );
   if( ctx->handoff.delivery==FD_FAILOVER_DELIVERY_SENT ) ctx->handoff.delivery = FD_FAILOVER_DELIVERY_PENDING;
   if( FD_UNLIKELY( peer->holds ) ) {
-    if( is_promoting( ctx ) ) ctx->promotion.holder_seen = 1;
     if( ctx->peer_history.valid ) FD_LOG_NOTICE(( "peer boot %016lx runs the identity, discarding the saved final state, keeping the coverage floors", peer->boot_id ));
     ctx->peer_history.valid = 0;
   }
@@ -208,9 +274,10 @@ queue_handoff_result( fd_failover_tile_ctx_t *   ctx,
   /* => HANDOFF_RESULT */
   fd_failover_peer_t peer;
   if( !to ) {
-    peer.boot_id = fd_failover_channel_peer_hello( ctx->channel )->boot_id;
+    peer = current_peer( ctx );
     to = &peer;
   }
+  if( FD_UNLIKELY( !is_bound_peer( ctx, to ) ) ) return;
   fd_failover_handoff_result_t response = { .handoff_id=id, .result=result };
   if( FD_LIKELY( !queue_control( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, to, &response, sizeof(response) ) ) ) {
     ctx->session.close_after_send = 1;
@@ -563,7 +630,7 @@ accept_handoff( fd_failover_tile_ctx_t * ctx,
   fd_memset( &ctx->handoff, 0, sizeof(ctx->handoff) );
   ctx->handoff.id             = handoff_id;
   ctx->handoff.delivery       = FD_FAILOVER_DELIVERY_PENDING;
-  ctx->handoff.target.boot_id = ctx->session.peer_boot_id;
+  ctx->handoff.target         = current_peer( ctx );
   ctx->stuck                  = 0;
   FD_LOG_NOTICE(( "handoff %lu: accepted the request from peer boot %016lx, giving up the identity", handoff_id, ctx->handoff.target.boot_id ));
 
@@ -982,10 +1049,13 @@ on_handoff_request_msg( fd_failover_tile_ctx_t * ctx,
                         ulong                    payload_sz ) {
   fd_failover_handoff_request_t request;
   if( FD_UNLIKELY( !fd_failover_handoff_request_decode( &request, ctx->rx, payload_sz ) ) ) return 0;
+  fd_failover_peer_t peer = current_peer( ctx );
+  if( FD_UNLIKELY( !peer.boot_id || !peer.auth ) ) return 0; /* a handoff binds to an authenticated boot */
   ulong result = FD_ADMINCTL_RESULT_SUCCESS;
   if( FD_UNLIKELY( request.target_boot_id!=ctx->hello.boot_id ) ) {
     result = FD_FAILOVER_CONTROL_RESULT_PEER_RESTARTED;
-  } else if( FD_UNLIKELY( request.handoff_id==ctx->handoff.id && is_bound_peer( ctx, &ctx->handoff.target ) ) ) {
+  } else if( FD_UNLIKELY( request.handoff_id==ctx->handoff.id && peer.boot_id==ctx->handoff.target.boot_id ) ) {
+    if( FD_UNLIKELY( !is_bound_peer( ctx, &ctx->handoff.target ) ) ) return 1; /* the same boot may not replay it on weaker auth */
     if( is_switching_out( ctx ) ) return 1;
     if( ctx->handoff.delivery!=FD_FAILOVER_DELIVERY_NONE ) {
       if( !ctx->tx.valid ) (void)queue_demoted( ctx );
@@ -1081,12 +1151,14 @@ on_demoted_answer_msg( fd_failover_tile_ctx_t * ctx,
   return 1;
 }
 
-/* Handles a control message.  Anything malformed drops the session. */
+/* Handles a control message.  Anything malformed drops the session.  A
+   weak session is ignored. */
 static void
 handle_control( fd_failover_tile_ctx_t * ctx,
                 ushort                   type,
                 ulong                    payload_sz,
                 long                     now ) {
+  if( FD_UNLIKELY( is_session_weak( ctx ) ) ) return;
   int handled;
   switch( type ) {
   case (ushort)FD_FAILOVER_MSG_HANDOFF_REQUEST:  handled = on_handoff_request_msg( ctx, payload_sz );       break;
@@ -1118,14 +1190,14 @@ is_holder_fresh( fd_failover_tile_ctx_t const * ctx,
 
 static void
 note_holder_heard( fd_failover_tile_ctx_t * ctx ) {
-  if( fd_failover_channel_state( ctx->channel )!=FD_FAILOVER_SESSION_PAIRED || !fd_failover_channel_peer_hello( ctx->channel )->holds ) return;
+  if( !is_peer_authenticated( ctx ) || !fd_failover_channel_peer_hello( ctx->channel )->holds ) return;
   ctx->holder_seen_at = fd_long_max( ctx->holder_seen_at, fd_failover_channel_peer_heard_at( ctx->channel ) );
 }
 
 static int
 is_holder_live( fd_failover_tile_ctx_t const * ctx,
                 long                           now ) {
-  if( fd_failover_channel_state( ctx->channel )==FD_FAILOVER_SESSION_PAIRED && fd_failover_channel_peer_hello( ctx->channel )->holds ) return 1;
+  if( is_peer_authenticated( ctx ) && fd_failover_channel_peer_hello( ctx->channel )->holds ) return 1;
   if( now>=ctx->target_since && now-ctx->target_since<FD_FAILOVER_GOSSIP_FRESH_NANOS ) return 1;
   return is_holder_fresh( ctx, now ) || is_recent( ctx->holder_seen_at, now );
 }
@@ -1155,14 +1227,20 @@ poll_peer( fd_failover_tile_ctx_t * ctx,
   }
   ushort type;
   ulong  payload_sz;
-  int delivered = fd_failover_channel_poll( ctx->channel, now, charge_busy, &type, ctx->rx, &payload_sz );
+  ushort ch_min_auth = is_promoting( ctx ) && ctx->promotion.soft ? 0U : min_auth( ctx );
+  int delivered = fd_failover_channel_poll( ctx->channel, now, ch_min_auth, charge_busy, &type, ctx->rx, &payload_sz );
   sync_session( ctx );
   note_holder_heard( ctx );
-  if( FD_UNLIKELY( delivered ) ) {
+  if( FD_UNLIKELY( is_session_weak( ctx ) ) ) {
+    fd_failover_channel_hangup( ctx->channel, now );
+    sync_session( ctx );
+    *charge_busy = 1;
+  }
+  if( FD_UNLIKELY( delivered && is_session_usable( ctx ) ) ) {
     handle_control( ctx, type, payload_sz, now );
     sync_session( ctx );
   }
-  if( FD_LIKELY( !ctx->request.id || fd_failover_channel_state( ctx->channel )!=FD_FAILOVER_SESSION_PAIRED ) ) return;
+  if( FD_LIKELY( !ctx->request.id || !is_session_usable( ctx ) ) ) return;
   fd_failover_hello_t const * peer = fd_failover_channel_peer_hello( ctx->channel );
   if( FD_UNLIKELY( ctx->request.peer.boot_id && !is_bound_peer( ctx, &ctx->request.peer ) ) ) {
     if( ctx->action==FD_FAILOVER_ACTION_HANDOFF_WAIT_RESULT && !is_switch_pending( ctx ) ) {
@@ -1183,7 +1261,12 @@ poll_peer( fd_failover_tile_ctx_t * ctx,
       end_request( ctx, now, FD_FAILOVER_HANDOFF_NOT_HOLDER );
       return;
     }
-    ctx->request.peer.boot_id = peer->boot_id;
+    if( FD_UNLIKELY( !peer->boot_id ) ) {
+      fd_failover_channel_protocol_error( ctx->channel, now );
+      sync_session( ctx );
+      return;
+    }
+    ctx->request.peer = current_peer( ctx );
   }
 
   /* send the HANDOFF_REQUEST over the channel */
@@ -1292,6 +1375,8 @@ run_promote_cmd( fd_failover_tile_ctx_t *           ctx,
     return FD_FAILOVER_CONTROL_RESULT_HANDED_OFF;
   }
   if( FD_UNLIKELY( !force && is_holder_live( ctx, now ) ) ) return FD_FAILOVER_CONTROL_RESULT_HOLDER_LIVE;
+  /* The takeover inherits min_auth and the current session's auth scheme. */
+  ushort prior_auth = fd_ushort_max( min_auth( ctx ), fd_failover_channel_peer_auth( ctx->channel ) );
   if( ctx->request.id && is_requesting( ctx ) ) end_request( ctx, now, FD_FAILOVER_HANDOFF_CANCELLED );
   int gave_up = ctx->handoff.delivery!=FD_FAILOVER_DELIVERY_NONE;
   if( gave_up ) {
@@ -1299,7 +1384,8 @@ run_promote_cmd( fd_failover_tile_ctx_t *           ctx,
     resolve_handoff( ctx, FD_FAILOVER_HANDOFF_CANCELLED );
   }
   start_promotion( ctx, FD_FAILOVER_SOURCE_EMPTY, NULL, 0UL, req->flags & (FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE) );
-  ctx->promotion.gave_up = gave_up;
+  ctx->promotion.peer.auth = prior_auth;
+  ctx->promotion.gave_up   = gave_up;
   return FD_FAILOVER_CMD_PENDING;
 }
 

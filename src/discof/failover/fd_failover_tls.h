@@ -20,7 +20,8 @@
 struct fd_failover_tls_ctx {
   fd_tls_t        tls;
   fd_chacha_rng_t rng[ 1 ];
-  int             ready; /* set by init and wiped by fini, fd_failover_tls_new fails without it */
+  int             ready;    /* set by init and wiped by fini, fd_failover_tls_new fails without it */
+  ushort          min_auth; /* weakest FD_FAILOVER_AUTH_* a connection can negotiate, 0 for any */
 };
 typedef struct fd_failover_tls_ctx fd_failover_tls_ctx_t;
 
@@ -67,7 +68,7 @@ fd_failover_tls_ctx_fini( fd_failover_tls_ctx_t * ctx );
 
 /* fd_failover_tls_new binds a fresh connection to fd.  The listener
    requires a client cert.  Returns 0 on success, -1 if ctx is not
-   initialized or entropy fails. */
+   initialized, no version meets ctx->min_auth, or entropy fails. */
 
 int
 fd_failover_tls_new( fd_failover_tls_t *     tls,

@@ -205,6 +205,27 @@ test_pair_and_transfer( enum pair_type peer ) {
   FD_TEST( a->peer_hello.version==FD_FAILOVER_VERSION_V1 && b->peer_hello.version==FD_FAILOVER_VERSION_V1 );
   FD_TEST( fd_failover_channel_generation( a )==1UL && fd_failover_channel_generation( b )==1UL );
   test_handoff_request( a, b, until );
+  if( peer==HYBRID ) {
+    long    due = a->keepalive->ts_next_tx;
+    int     busy = 0;
+    ushort  type = 0U;
+    ulong   sz   = 0UL;
+    uchar   payload[ FD_FAILOVER_PAYLOAD_MAX ];
+    FD_TEST( !fd_failover_channel_send( b, due, FD_FAILOVER_MSG_HANDOFF_REQUEST,
+                                        (uchar const *)&handoff_request, sizeof(handoff_request) ) );
+    while( !fd_failover_channel_poll( a, due, 0U, &busy, &type, payload, &sz ) ) {
+      FD_TEST( fd_failover_clock()<until );
+      FD_TEST( !fd_failover_channel_poll( b, due, 0U, &busy, &type, payload, &sz ) );
+    }
+    FD_TEST( type==FD_FAILOVER_MSG_HANDOFF_REQUEST && a->keepalive->ts_next_tx>due );
+    while( b->keepalive->ts_last_rx<due ) {
+      FD_TEST( fd_failover_clock()<until );
+      FD_TEST( !fd_failover_channel_poll( b, due, 0U, &busy, &type, payload, &sz ) );
+      FD_TEST( !fd_failover_channel_poll( a, due, 0U, &busy, &type, payload, &sz ) );
+    }
+    FD_TEST( !fd_failover_channel_poll( b, due+FD_FAILOVER_CHANNEL_IDLE_NANOS, 0U, &busy, &type, payload, &sz ) );
+    FD_TEST( fd_failover_channel_state( b )==FD_FAILOVER_SESSION_PAIRED );
+  }
   fd_failover_channel_fini( a );
   fd_failover_channel_fini( b );
 }

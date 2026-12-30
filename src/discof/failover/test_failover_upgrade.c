@@ -21,6 +21,7 @@ test_invalid_versions( void ) {
     { 3U, FD_FAILOVER_AUTH_ED25519, "fd-fo/2" },
     { 2U, FD_FAILOVER_AUTH_ED25519, "fd-fo/3" },
     { 0U, FD_FAILOVER_AUTH_ED25519, "fd-fo/2" },
+    { 2U, 0U,                       "fd-fo/2" },
     { 2U, USHORT_MAX,               "fd-fo/2" },
     { 2U, FD_FAILOVER_AUTH_ED25519, NULL      },
     { 2U, FD_FAILOVER_AUTH_ED25519, ""        }
@@ -110,11 +111,108 @@ test_changed_selection( ushort replacement, ulong expected_proofs ) {
   fd_failover_channel_fini( dialer );
 }
 
+static void
+test_min_auth_eviction( void ) {
+  fd_failover_channel_t * listener = upgrade_member( 0UL, ALPN_V4 ALPN_V3 ALPN_V2 );
+  fd_failover_channel_t * dialer   = upgrade_member( 1UL, ALPN_V4 ALPN_V3 ALPN_V2 );
+
+  /* Uninitialized ctx rejects negotiation; impossible min_auth fails tls_new. */
+  fd_failover_tls_ctx_t unready = { .tls={ .alpn=ALPN_V4, .alpn_sz=sizeof(ALPN_V4)-1UL } };
+  uchar record[ sizeof(fd_tlsrec_hdr_t)+FD_FAILOVER_CLIENT_HELLO_MAX ];
+  ulong record_sz = test_client_hello( record, sizeof(record), (uchar const *)ALPN_V4, sizeof(ALPN_V4)-1UL, 1 );
+  ushort neg_ver = 99U;
+  FD_TEST( fd_failover_tls_negotiate( &unready, record, record_sz, &neg_ver )==FD_FAILOVER_HELLO_ERR_VERSION && !neg_ver );
+
+  fd_failover_tls_t tmp_tls[1];
+  listener->tls_ctx.min_auth = USHORT_MAX;
+  FD_TEST( fd_failover_tls_new( tmp_tls, &listener->tls_ctx, -1, 1 )==-1 );
+  FD_TEST( fd_failover_tls_new( tmp_tls, &listener->tls_ctx, -1, 0 )==-1 );
+
+  /* Mixed auth table: min_auth is a floor so ED25519 still offers v4 (auth 2)
+     for graceful upgrade, while min_auth=2 strips weaker v3/v2 offers and
+     rejects downgrade ClientHellos. */
+  fd_failover_version_t mixed[ sizeof(fd_failover_versions)/sizeof(fd_failover_versions[0]) ];
+  fd_memcpy( mixed, fd_failover_versions, sizeof(mixed) );
+  mixed[0].auth = 2U; /* v4 uses auth 2, v3 and v2 use ED25519 */
+  tls_versions = mixed;
+  static struct { ushort min_auth; char const * alpn; ulong sz; } const offers[] = {
+    { FD_FAILOVER_AUTH_ED25519, ALPN_V4 ALPN_V3 ALPN_V2, sizeof(ALPN_V4 ALPN_V3 ALPN_V2)-1UL },
+    { 2U,                       ALPN_V4,                 sizeof(ALPN_V4)-1UL                 }
+  };
+  for( ulong i=0UL; i<sizeof(offers)/sizeof(offers[0]); i++ ) {
+    listener->tls_ctx.min_auth = offers[i].min_auth;
+    FD_TEST( !fd_failover_tls_new( tmp_tls, &listener->tls_ctx, -1, 1 ) );
+    FD_TEST( tmp_tls->conn.tls.alpn_sz==offers[i].sz && fd_memeq( tmp_tls->conn.tls.alpn, offers[i].alpn, offers[i].sz ) );
+    uchar ch_rec[ sizeof(fd_tlsrec_hdr_t)+FD_FAILOVER_CLIENT_HELLO_MAX ];
+    ulong ch_rec_sz = sizeof(ch_rec);
+    fd_tls_client_hello_t ch_decoded = {0};
+    FD_TEST( !fd_failover_tls_client_hello( tmp_tls, ch_rec, &ch_rec_sz ) );
+    check_client_offer( &ch_decoded, ch_rec, ch_rec_sz, (uchar const *)offers[i].alpn, offers[i].sz );
+    fd_failover_tls_fini( tmp_tls );
+  }
+  record_sz = test_client_hello( record, sizeof(record), (uchar const *)(ALPN_V3 ALPN_V2), sizeof(ALPN_V3 ALPN_V2)-1UL, 1 );
+  FD_TEST( fd_failover_tls_negotiate( &listener->tls_ctx, record, record_sz, &neg_ver )==FD_FAILOVER_HELLO_ERR_VERSION && !neg_ver );
+  tls_versions = fd_failover_versions;
+  listener->tls_ctx.min_auth = 0U;
+
+  /* Eagerly evict weaker-auth candidates squatting on shared inbound TLS
+     sessions while keeping candidates at or above min_auth. */
+  long now = fd_failover_clock();
+  int  peers[ FD_FAILOVER_CHANNEL_SESSION_MAX ];
+  for( ulong s=OUTBOUND_IDX+1UL; s<FD_FAILOVER_CHANNEL_SESSION_MAX; s++ ) {
+    int sv[2];
+    FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sv ) );
+    peers[s] = sv[1];
+    ulong idx = FD_FAILOVER_CHANNEL_CANDIDATE_MAX-s;
+    start( listener, idx, sv[0], FD_IP4_ADDR(10,8,0,(uint)s), now, PHASE_TLS );
+    FD_TEST( acquire_session( listener, idx, 0 )==1 );
+    listener->candidates[idx].auth = s==OUTBOUND_IDX+1UL ? 2U : FD_FAILOVER_AUTH_ED25519;
+  }
+  int    busy = 0;
+  ushort type;
+  ulong  sz;
+  uchar  payload[ FD_FAILOVER_PAYLOAD_MAX ];
+  FD_TEST( !fd_failover_channel_poll( listener, now, FD_FAILOVER_AUTH_ED25519, &busy, &type, payload, &sz ) );
+  FD_TEST( listener->live==FD_FAILOVER_CHANNEL_SESSION_MAX-1UL );
+  FD_TEST( !fd_failover_channel_poll( listener, now, 2U, &busy, &type, payload, &sz ) );
+  FD_TEST( busy && listener->live==1UL && listener->sessions[OUTBOUND_IDX+1UL].owner!=-1 );
+  for( ulong s=OUTBOUND_IDX+2UL; s<FD_FAILOVER_CHANNEL_SESSION_MAX; s++ ) {
+    FD_TEST( listener->sessions[s].owner==-1 );
+  }
+  FD_TEST( !fd_failover_channel_poll( listener, now, USHORT_MAX, &busy, &type, payload, &sz ) );
+  FD_TEST( !listener->live && listener->sessions[OUTBOUND_IDX+1UL].owner==-1 );
+  for( ulong s=OUTBOUND_IDX+1UL; s<FD_FAILOVER_CHANNEL_SESSION_MAX; s++ ) close( peers[s] );
+
+  /* Changing min_auth while an outbound dial is pre-selection restarts the
+     dial immediately without backoff so ClientHello reflects the new floor. */
+  fd_failover_channel_init_dialer( dialer, FD_IP4_ADDR(127,0,0,1), fd_failover_channel_listen_port( listener ) );
+  long until = fd_failover_clock()+5000000000L;
+  while( dialer->candidates[ OUTBOUND_IDX ].phase!=PHASE_CHALLENGE_RECV &&
+         dialer->candidates[ OUTBOUND_IDX ].phase!=PHASE_START_SEND ) {
+    FD_TEST( fd_failover_clock()<until );
+    busy = 0;
+    FD_TEST( !fd_failover_channel_poll( dialer, fd_failover_clock(), 0U, &busy, &type, payload, &sz ) );
+  }
+  busy = 0;
+  FD_TEST( !fd_failover_channel_poll( dialer, fd_failover_clock(), FD_FAILOVER_AUTH_ED25519, &busy, &type, payload, &sz ) );
+  FD_TEST( dialer->candidates[ OUTBOUND_IDX ].phase==PHASE_CONNECT );
+  FD_TEST( !dialer->retry_at && dialer->backoff==FD_FAILOVER_CHANNEL_BACKOFF_MIN_NANOS );
+
+  fd_failover_channel_fini( listener );
+  fd_failover_channel_fini( dialer );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
   init_members();
   test_invalid_versions();
+  test_min_auth_eviction();
+  struct candidate candidate = {0};
+  FD_TEST( !select_admission( &candidate, 4U, USHORT_MAX ) );
+  FD_TEST( !candidate.proof_sz );
+  FD_TEST( select_admission( &candidate, 2U, FD_FAILOVER_AUTH_ED25519 ) );
+  FD_TEST( select_admission( &candidate, 4U, candidate.auth ) );
   FD_TEST( fd_failover_admission_version_supported( FD_FAILOVER_ADMISSION_VERSION_V1 ) );
   FD_TEST( !fd_failover_version_supported( FD_FAILOVER_VERSION_V1 ) );
   static char const * const offers[] = {

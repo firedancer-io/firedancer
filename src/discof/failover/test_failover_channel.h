@@ -48,7 +48,7 @@ member( ulong idx, ulong staked_idx ) {
 static int
 poll_one( fd_failover_channel_t * ch, ushort * type, uchar * payload, ulong * sz ) {
   int busy = 0;
-  return fd_failover_channel_poll( ch, fd_failover_clock(), &busy, type, payload, sz );
+  return fd_failover_channel_poll( ch, fd_failover_clock(), 0U, &busy, type, payload, sz );
 }
 
 static void

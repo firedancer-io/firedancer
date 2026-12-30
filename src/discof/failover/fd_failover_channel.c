@@ -124,6 +124,7 @@ struct fd_failover_channel {
   struct session                 sessions[ FD_FAILOVER_CHANNEL_SESSION_MAX ];     /* TLS state, only for the dialer and verified candidates */
   ulong                          live;               /* candidates with an open socket */
   uint                           known_addr;         /* the last address that authenticated, gets the ADMITTED slot ahead of admission */
+  ushort                         known_auth;         /* auth scheme of that session */
   long                           known_until;        /* until when */
 
   /* Rate limits */
@@ -217,8 +218,10 @@ close_candidate( fd_failover_channel_t * ch, struct candidate * c ) {
   }
   /* Closing a candidate frees its slot. */
   if( c->fd!=-1 ) { close( c->fd ); c->fd = -1; ch->live--; }
-  c->dialed  = 0;
-  c->rx_used = c->tx_used = c->tx_sent = 0UL;
+  c->dialed   = 0;
+  c->auth     = 0U;
+  c->proof_sz = 0U;
+  c->rx_used  = c->tx_used = c->tx_sent = 0UL;
 }
 
 /* Discards every candidate and the pairing. */
@@ -300,6 +303,7 @@ fd_failover_channel_set_identity( fd_failover_channel_t *     ch,
   discard( ch );
   /* An identity change requires a fresh session. */
   ch->known_addr   = 0U;
+  ch->known_auth   = 0U;
   ch->known_until  = 0L;
   ch->self_hello   = *hello;
   ch->proof_signer = proof_signer;
@@ -347,6 +351,7 @@ fd_failover_channel_tx_pending( fd_failover_channel_t const * ch ) {
 FD_FN_PURE fd_failover_hello_t const *           fd_failover_channel_peer_hello( fd_failover_channel_t const * ch ) { return &ch->peer_hello; }
 FD_FN_PURE ulong fd_failover_channel_generation( fd_failover_channel_t const * ch ) { return ch->generation; }
 FD_FN_PURE long  fd_failover_channel_peer_heard_at( fd_failover_channel_t const * ch ) { return ch->paired_idx<0 ? 0L : ch->keepalive->ts_last_rx; }
+FD_FN_PURE ushort fd_failover_channel_peer_auth( fd_failover_channel_t const * ch ) { return ch->paired_idx<0 ? (ushort)0 : ch->candidates[ ch->paired_idx ].auth; }
 
 ushort
 fd_failover_channel_listen_port( fd_failover_channel_t const * ch ) {
@@ -431,12 +436,13 @@ has_proof( struct candidate const * c ) {
 
 static int
 known_source( fd_failover_channel_t const * ch, uint address, long now ) {
-  return address==ch->known_addr && now<ch->known_until;
+  return address==ch->known_addr && fd_failover_auth_ok( ch->known_auth, ch->tls_ctx.min_auth ) && now<ch->known_until;
 }
 
 static void
-remember_source( fd_failover_channel_t * ch, uint address, long now ) {
+remember_source( fd_failover_channel_t * ch, uint address, ushort auth, long now ) {
   ch->known_addr  = address;
+  ch->known_auth  = auth;
   ch->known_until = fd_long_sat_add( now, FD_FAILOVER_CHANNEL_IDLE_NANOS );
 }
 
@@ -572,8 +578,13 @@ refuse_hello( fd_failover_channel_t * ch,
   char suppressed[ 96 ] = "";
   if( !proven && ch->refused_cnt )
     fd_cstr_printf( suppressed, sizeof(suppressed), NULL, ", suppressed %lu other unproven peer refusals", ch->refused_cnt );
+  char const * why = hello_err_cstr( err );
+  /* A min_auth above Ed25519 rules out versions as well. */
+  if( err==FD_FAILOVER_HELLO_ERR_VERSION && ch->tls_ctx.min_auth>FD_FAILOVER_AUTH_ED25519 ) {
+    why = "it offered no compatible failover protocol version with the authentication the failover in progress requires";
+  }
   FD_LOG_WARNING(( "rejected the failover peer at `" FD_IP4_ADDR_FMT "`, %s%s",
-                   FD_IP4_ADDR_FMT_ARGS( c->address ), hello_err_cstr( err ), suppressed ));
+                   FD_IP4_ADDR_FMT_ARGS( c->address ), why, suppressed ));
   if( !proven ) {
     ch->refused_cnt    = 0UL;
     ch->refused_log_at = fd_long_sat_add( now, FD_FAILOVER_LOG_INTERVAL_NANOS );
@@ -715,7 +726,8 @@ read_candidate_hello( fd_failover_channel_t * ch,
 
   /* HELLO and TLS must match admission. */
   int err;
-  if( !fd_memeq( payload, &c->hello, sizeof(c->hello) ) ) err = HELLO_ERR_MISMATCH;
+  if( !fd_failover_auth_ok( c->auth, ch->tls_ctx.min_auth ) ) err = FD_FAILOVER_HELLO_ERR_VERSION;
+  else if( !fd_memeq( payload, &c->hello, sizeof(c->hello) ) ) err = HELLO_ERR_MISMATCH;
   else if( !fd_memeq( c->hello.staked_pubkey, ch->sessions[ c->session ].tls.peer_pubkey, 32UL ) ) err = HELLO_ERR_TLS_KEY;
   else err = fd_failover_hello_check( &c->local_hello, &c->hello );
   if( err!=FD_FAILOVER_HELLO_OK ) {
@@ -749,7 +761,7 @@ pair_candidate( fd_failover_channel_t * ch,
   ch->sessions[ c->session ].tls.paired = 1;
   ch->peer_hello = c->hello;
   ch->generation++;
-  remember_source( ch, c->address, now );
+  remember_source( ch, c->address, c->auth, now );
 
   fd_keepalive_init( ch->keepalive, ch->rng, FD_FAILOVER_CHANNEL_KEEPALIVE_NANOS, FD_FAILOVER_CHANNEL_IDLE_NANOS, now );
   fd_keepalive_rx(   ch->keepalive, now );
@@ -802,9 +814,9 @@ write_admission( fd_failover_channel_t * ch, struct candidate * c, int * busy ) 
 }
 
 static int
-select_admission( struct candidate * c, ushort version ) {
+select_admission( struct candidate * c, ushort version, ushort min_auth ) {
   fd_failover_version_t const * spec = fd_failover_version_query( version );
-  if( !spec ) return 0;
+  if( !spec || !fd_failover_auth_ok( spec->auth, min_auth ) ) return 0;
   ulong proof_sz = fd_failover_proof_sz( spec->auth );
   if( !proof_sz || proof_sz>sizeof(c->client_proof) || sizeof(ushort)+proof_sz>=FD_FAILOVER_ADMISSION_MAX ) return 0;
   c->auth                = spec->auth;
@@ -886,7 +898,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     ushort version;
     hello_err = fd_failover_tls_negotiate( &ch->tls_ctx, offer->client_hello, offer->start.client_hello_sz, &version );
     if( hello_err ) break;
-    if( !select_admission( c, version ) ) break;
+    if( !select_admission( c, version, ch->tls_ctx.min_auth ) ) { hello_err = FD_FAILOVER_HELLO_ERR_VERSION; break; }
     c->hello = offer->start.hello;
     c->hello.version = version;
     c->challenge = (fd_failover_admission_challenge_t){ .magic=FD_FAILOVER_ADMISSION_MAGIC, .hello=c->local_hello };
@@ -908,7 +920,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
       why = "it selected a session version we did not offer";
       break;
     }
-    if( !select_admission( c, version ) ) break;
+    if( !select_admission( c, version, ch->tls_ctx.min_auth ) ) { hello_err = FD_FAILOVER_HELLO_ERR_VERSION; break; }
     hello_err = fd_failover_hello_check( &c->local_hello, &c->challenge.hello );
     if( hello_err ) break;
     c->hello = c->challenge.hello;
@@ -1066,7 +1078,7 @@ service_paired( fd_failover_channel_t * ch,
       }
       else {
         fd_keepalive_rx( ch->keepalive, now );
-        remember_source( ch, ch->candidates[idx].address, now );
+        remember_source( ch, ch->candidates[idx].address, ch->candidates[idx].auth, now );
         delivered = *type!=FD_FAILOVER_MSG_KEEPALIVE;
       }
     } else if( !rc && silent( ch, now ) ) {
@@ -1085,7 +1097,7 @@ service_paired( fd_failover_channel_t * ch,
       *busy = 1;
     }
   }
-  return delivered;
+  return delivered && ch->paired_idx>=0;
 }
 
 static void
@@ -1113,18 +1125,55 @@ dial( fd_failover_channel_t * ch,
   start( ch, OUTBOUND_IDX, fd, ch->peer_addr, now, PHASE_CONNECT );
 }
 
+/* Dials again on the next poll without backoff. */
+static void
+redial_now( fd_failover_channel_t * ch ) {
+  ch->backoff  = FD_FAILOVER_CHANNEL_BACKOFF_MIN_NANOS;
+  ch->retry_at = 0L;
+}
+
+/* Sets the weakest auth scheme the channel accepts and closes the
+   session and the candidates below it. */
+static void
+enforce_min_auth( fd_failover_channel_t * ch,
+                  ushort                  min_auth,
+                  long                    now,
+                  int *                   busy ) {
+  int changed = min_auth!=ch->tls_ctx.min_auth;
+  ch->tls_ctx.min_auth = min_auth;
+
+  if( FD_UNLIKELY( ch->paired_idx>=0 && !fd_failover_auth_ok( ch->candidates[ ch->paired_idx ].auth, min_auth ) ) ) {
+    lose( ch, (ulong)ch->paired_idx, now, "its authentication is weaker than the failover in progress requires" );
+    fd_failover_channel_hangup( ch, now );
+    if( changed ) redial_now( ch );
+    *busy = 1;
+  }
+
+  if( ch->live <= (ulong)( ch->paired_idx>=0 ) ) return;
+  for( ulong i=0; i<FD_FAILOVER_CHANNEL_CANDIDATE_MAX; i++ ) {
+    struct candidate * c = &ch->candidates[i];
+    if( c->fd==-1 || (int)i==ch->paired_idx ) continue;
+    int picked = c->auth || c->phase>=PHASE_TLS;                             /* admission picked its auth scheme */
+    int weak   = picked && !fd_failover_auth_ok( c->auth, min_auth );
+    int stale  = changed && c->dialed && c->phase>PHASE_CONNECT && !c->auth; /* we offered for another min_auth */
+    if( FD_LIKELY( !weak && !stale ) ) continue;
+    if( c->dialed && changed ) { close_candidate( ch, c ); redial_now( ch ); }
+    else                       drop( ch, i, now );
+    *busy = 1;
+  }
+}
+
 int
 fd_failover_channel_poll( fd_failover_channel_t * ch,
                           long                    now,
+                          ushort                  min_auth,
                           int *                   busy,
                           ushort *                type,
                           uchar *                 payload,
                           ulong *                 payload_sz ) {
-  int delivered = 0;
   ch->verify_budget = 1;
-  if( ch->paired_idx>=0 ) {
-    delivered = service_paired( ch, now, busy, type, payload, payload_sz );
-  }
+  enforce_min_auth( ch, min_auth, now, busy );
+  if( ch->paired_idx>=0 && service_paired( ch, now, busy, type, payload, payload_sz ) ) return 1;
 
   /* Expire every slot each poll, independently of round-robin service. */
   if( ch->live > (ulong)( ch->paired_idx>=0 ) ) {
@@ -1147,7 +1196,7 @@ fd_failover_channel_poll( fd_failover_channel_t * ch,
   }
 
   if( FD_UNLIKELY( !ch->tls_ctx.ready ) || ch->paired_idx>=0 ) {
-    return delivered;
+    return 0;
   }
   dial( ch, now, busy );
 
@@ -1156,7 +1205,7 @@ fd_failover_channel_poll( fd_failover_channel_t * ch,
     if( ch->candidates[idx].fd==-1 ) continue;
     service_candidate( ch, idx, now, busy, payload );
     serviced++;
-    if( ch->paired_idx>=0 ) return delivered;
+    if( ch->paired_idx>=0 ) return 0;
   }
 
   /* Round-robin the shared pool. */
@@ -1170,13 +1219,13 @@ fd_failover_channel_poll( fd_failover_channel_t * ch,
     service_candidate( ch, idx, now, busy, payload );
     serviced++;
     if( ch->paired_idx>=0 ) {
-      return delivered;
+      return 0;
     }
   }
   if( ch->listen_fd!=-1 ) {
     accept_candidates( ch, now, busy );
   }
-  return delivered;
+  return 0;
 }
 
 int

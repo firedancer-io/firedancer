@@ -20,7 +20,15 @@ fd_failover_admission_version_supported( ushort version ) {
 #define FD_FAILOVER_VERSION_V1      (1U)
 #define FD_FAILOVER_VERSION_DEFAULT (fd_failover_versions[0].version)
 
+/* Authentication schemes.  Zero is reserved, larger values are stronger. */
 #define FD_FAILOVER_AUTH_ED25519 (1U)
+
+/* Whether auth is at least as strong as min_auth. */
+static inline int
+fd_failover_auth_ok( ushort auth,
+                     ushort min_auth ) {
+  return auth && auth>=min_auth;
+}
 
 struct fd_failover_version {
   ushort       version;

@@ -10,10 +10,11 @@ controller_fini( fd_failover_tile_ctx_t * ctx ) {
 }
 
 static void
-pair( fd_failover_tile_ctx_t * ctx,
-      ulong                    boot_id,
-      ulong                    peer_holds,
-      long                     now ) {
+pair_auth( fd_failover_tile_ctx_t * ctx,
+           ulong                    boot_id,
+           ulong                    peer_holds,
+           ushort                   auth,
+           long                     now ) {
   fd_failover_channel_t * ch = ctx->channel;
   struct candidate *      c  = &ch->candidates[ ADMITTED_IDX ];
   struct session *        s  = &ch->sessions[ ADMITTED_IDX ];
@@ -33,6 +34,8 @@ pair( fd_failover_tile_ctx_t * ctx,
     fake_peer_fd = sv[ 1 ];
   }
   ch->paired_idx         = (int)ADMITTED_IDX;
+  c->auth                = auth;
+  ch->peer_hello.version = ctx->hello.version;
   ch->peer_hello.boot_id = boot_id;
   ch->peer_hello.holds   = (uchar)peer_holds;
   ch->generation++;
@@ -40,6 +43,14 @@ pair( fd_failover_tile_ctx_t * ctx,
   fd_keepalive_rx( ch->keepalive, now );
   ch->paired_at = now;
   sync_session( ctx );
+}
+
+static void
+pair( fd_failover_tile_ctx_t * ctx,
+      ulong                    boot_id,
+      ulong                    peer_holds,
+      long                     now ) {
+  pair_auth( ctx, boot_id, peer_holds, FD_FAILOVER_AUTH_ED25519, now );
 }
 
 /* Ends the paired session; the next pair() is a new session. */
@@ -117,6 +128,7 @@ test_handoff( void ) {
   fd_failover_handoff_request_t req = { .handoff_id=42UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=99UL };
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
   FD_TEST( holds_identity( ctx ) && ctx->action==FD_FAILOVER_ACTION_DEMOTE_SWITCH );
+  FD_TEST( ctx->handoff.target.auth==FD_FAILOVER_AUTH_ED25519 );
   step_controller( ctx, stem );
   FD_TEST( ctx->id_switch.pending_key==FD_FAILOVER_SWITCH_KEY_JUNK && !ctx->tx.valid );
   switch_ok( ctx, 0UL );
@@ -131,6 +143,12 @@ test_handoff( void ) {
   FD_TEST( operator_cmd( ctx, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, 0U, 0 )==FD_FAILOVER_CONTROL_RESULT_HANDED_OFF );
   FD_TEST( ctx->action==FD_FAILOVER_ACTION_DEMOTE_WAIT_ACK && ctx->handoff.delivery==FD_FAILOVER_DELIVERY_SENT );
   ctx->holder_seen_at = 0L;
+  unpair_session( ctx );
+  pair( ctx, 77UL, 0, 1001L );
+  ctx->handoff.target.auth = USHORT_MAX;
+  deliver_ack( ctx, 42UL );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_DEMOTE_WAIT_ACK && !ctx->holder_seen_at );
+  ctx->handoff.target.auth = FD_FAILOVER_AUTH_ED25519;
   deliver_ack( ctx, 42UL );
   FD_TEST( ctx->handoff.result==FD_FAILOVER_HANDOFF_TAKEN );
   /* The taker's ACK is a sign of life: a takeover right after it is refused. */
@@ -585,7 +603,188 @@ open_request( fd_failover_tile_ctx_t * ctx,
   ctx->request.addr         = FD_IP4_ADDR(10,0,0,2);
   ctx->request.until        = fd_long_sat_add( 1000L, FD_FAILOVER_CHANNEL_IDLE_NANOS );
   ctx->request.peer.boot_id = 77UL;
+  ctx->request.peer.auth    = FD_FAILOVER_AUTH_ED25519;
   ctx->action               = action;
+}
+
+static void
+test_reconnect_auth( void ) {
+  int busy = 0;
+  fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_RESULT );
+  ctx->request.peer.auth = USHORT_MAX;
+  ctx->peer_history.valid = 1;
+  pair( ctx, 77UL, 1, 1000L );
+  FD_TEST( ctx->peer_history.valid ); /* weaker-auth session is ignored until min_auth relaxes */
+  ctx->channel->candidates[ ADMITTED_IDX ].address = FD_IP4_ADDR(10,0,0,9);
+  remember_source( ctx->channel, FD_IP4_ADDR(10,0,0,9), FD_FAILOVER_AUTH_ED25519, 1000L );
+  poll_peer( ctx, 1001L, &busy );
+  FD_TEST( busy && ctx->channel->paired_idx<0 && !ctx->request.peer_restarted );
+  FD_TEST( listen_slot( ctx->channel, FD_IP4_ADDR(10,0,0,9), 1001L )==UNAUTHENTICATED_IDX );
+  FD_TEST( ctx->request.id==900UL && ctx->request.peer.auth==USHORT_MAX );
+  pair( ctx, 77UL, 1, 1002L );
+  ctx->request.peer.auth = FD_FAILOVER_AUTH_ED25519;
+  sync_session( ctx );
+  FD_TEST( !ctx->peer_history.valid );
+
+  /* min_auth takes the max across active obligations and carries into takeover. */
+  reset_controller( ctx );
+  ctx->handoff.delivery    = FD_FAILOVER_DELIVERY_SENT;
+  ctx->handoff.target.auth = 2U;
+  FD_TEST( min_auth( ctx )==2U );
+  FD_TEST( operator_cmd( ctx, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, FD_IP4_ADDR(10,0,0,3), 0 )==FD_FAILOVER_CMD_PENDING );
+  FD_TEST( min_auth( ctx )==2U );
+  pause_request( ctx, 1000L, FD_FAILOVER_CONTROL_RESULT_NO_PEER, "test" );
+  FD_TEST( min_auth( ctx )==2U );
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE, 1001L )==FD_FAILOVER_CMD_PENDING );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_WAIT_REPLAY && min_auth( ctx )==2U );
+
+  /* Soft takeover preserves authenticated holder-liveness evidence below the
+     exchange floor without accepting downgraded handoff messages. */
+  reset_controller( ctx );
+  ctx->cmd_nonce = 0UL;
+  FD_TEST( operator_cmd( ctx, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, FD_IP4_ADDR(10,0,0,3), 0 )==FD_FAILOVER_CMD_PENDING );
+  pause_request( ctx, 1000L, FD_FAILOVER_CONTROL_RESULT_NO_PEER, "test" );
+  ctx->cmd_nonce = 0UL;
+  ctx->cmd_done  = 0;
+  ctx->request.peer = (fd_failover_peer_t){ .boot_id=79UL, .auth=USHORT_MAX };
+  ctx->peer_history.valid = 1;
+  ctx->target_since = 1000L-FD_FAILOVER_GOSSIP_FRESH_NANOS;
+  ctx->holder_seen_at = 0L;
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, 1000L+FD_FAILOVER_GOSSIP_FRESH_NANOS )==FD_FAILOVER_CMD_PENDING );
+  ctx->cmd_nonce = 2UL;
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_WAIT_REPLAY && min_auth( ctx )==USHORT_MAX );
+  pair( ctx, 79UL, 1, 2000L );
+  FD_TEST( ctx->promotion.holder_seen && ctx->peer_history.valid && !is_session_usable( ctx ) );
+  fd_failover_handoff_request_t soft_req = { .handoff_id=91UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=99UL };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &soft_req, sizeof(soft_req) );
+  FD_TEST( !ctx->tx.valid );
+  poll_peer( ctx, 2001L, &busy );
+  FD_TEST( ctx->channel->paired_idx<0 && ctx->promotion.holder_seen && ctx->holder_seen_at==2000L && is_holder_live( ctx, 2001L ) );
+  ctx->replay_slot = 100UL;
+  step_promote_wait_replay( ctx, stem );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_WAIT_ADOPT );
+  ctx->adopt_in_idx = 0UL;
+  ctx->adopt_result = (fd_votor_adopt_result_t){ .result=FD_VOTOR_ADOPT_SUCCESS, .root=ULONG_MAX, .vote_slot=FD_FAILOVER_SLOT_NULL, .vote_bound=100UL };
+  after_frag( ctx, 0UL, 0UL, ctx->promotion.adopt_id, sizeof(ctx->adopt_result), 0UL, 0UL, stem );
+  step_promote_wait_adopt( ctx, stem );
+  FD_TEST( ctx->cmd_done && ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_PEER_HOLDS && ctx->action==FD_FAILOVER_ACTION_IDLE && !holds_identity( ctx ) );
+
+  /* Operator takeover ratchets its auth floor across 1->2->1 reconnects even
+     though promotion.peer.boot_id is zero. */
+  reset_controller( ctx );
+  ctx->cmd_nonce      = 0UL;
+  ctx->cmd_done       = 0;
+  ctx->target_since   = 1000L-FD_FAILOVER_GOSSIP_FRESH_NANOS;
+  ctx->holder_seen_at = 0L;
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, 1000L+FD_FAILOVER_GOSSIP_FRESH_NANOS )==FD_FAILOVER_CMD_PENDING );
+  FD_TEST( !ctx->promotion.peer.boot_id && !min_auth( ctx ) );
+  pair_auth( ctx, 81UL, 0, FD_FAILOVER_AUTH_ED25519, 1000L );
+  FD_TEST( is_session_usable( ctx ) && min_auth( ctx )==FD_FAILOVER_AUTH_ED25519 );
+  pair_auth( ctx, 82UL, 0, 2U, 1001L );
+  FD_TEST( is_session_usable( ctx ) && !ctx->promotion.peer.boot_id && min_auth( ctx )==2U );
+  pair_auth( ctx, 81UL, 0, FD_FAILOVER_AUTH_ED25519, 1002L );
+  FD_TEST( !is_session_usable( ctx ) && ctx->session.state==FD_FAILOVER_SESSION_WEAK );
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &soft_req, sizeof(soft_req) );
+  FD_TEST( !ctx->tx.valid );
+  poll_peer( ctx, 1003L, &busy );
+  FD_TEST( ctx->channel->paired_idx<0 );
+
+  /* Graceful upgrade: ratchets upward on same-boot reconnect, rejects subsequent
+     downgrades, ratchets promotion/reply/tx, and detects stronger-auth restart. */
+  reset_controller( ctx );
+  ctx->cmd_nonce = 0UL;
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+  pair_auth( ctx, 77UL, 1, 2U, 1000L );
+  poll_peer( ctx, 1001L, &busy );
+  FD_TEST( ctx->channel->paired_idx>=0 && ctx->request.sent && ctx->request.peer.auth==2U && min_auth( ctx )==2U );
+  pair( ctx, 77UL, 1, 1002L );
+  poll_peer( ctx, 1003L, &busy );
+  FD_TEST( ctx->channel->paired_idx<0 && !ctx->request.peer_restarted );
+
+  reset_controller( ctx );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+  make_peer_history( &ctx->peer_history, 90UL, 99UL, 6UL );
+  start_promotion( ctx, FD_FAILOVER_SOURCE_PEER, &ctx->request.peer, 900UL, 0 );
+  pair_auth( ctx, 77UL, 0, 2U, 1000L );
+  FD_TEST( ctx->promotion.peer.auth==2U && min_auth( ctx )==2U );
+  reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 );
+  FD_TEST( ctx->reply.peer.auth==2U && ctx->tx.to.auth==2U );
+  pair_auth( ctx, 77UL, 0, 3U, 1001L );
+  FD_TEST( ctx->reply.peer.auth==3U && ctx->tx.to.auth==3U );
+
+  reset_controller( ctx );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+  pair_auth( ctx, 78UL, 1, 2U, 1000L );
+  poll_peer( ctx, 1001L, &busy );
+  FD_TEST( ctx->request.peer_restarted && is_request_paused( ctx ) );
+
+  /* Unauthenticated session (auth==0) fails closed on request path. */
+  reset_controller( ctx );
+  ctx->staked_addr = FD_IP4_ADDR(10,0,0,2);
+  FD_TEST( operator_cmd( ctx, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, 0U, 0 )==FD_FAILOVER_CMD_PENDING );
+  pair_auth( ctx, 77UL, 1, 0U, 1000L );
+  poll_peer( ctx, 1000L, &busy );
+  FD_TEST( !ctx->request.peer.boot_id && !ctx->request.sent && ctx->channel->paired_idx<0 );
+  pair( ctx, 0UL, 1, 1001L ); /* a holder without a boot id */
+  poll_peer( ctx, 1001L, &busy );
+  FD_TEST( !ctx->request.peer.boot_id && !ctx->request.sent && ctx->channel->paired_idx<0 );
+  controller_fini( ctx );
+
+  /* Holder-side: close_after_send floor, WAIT_RESULT upgrade restart, auth==0 fail-closed,
+     and abort_demotion when another peer replaced the requester. */
+  ctx = controller_init( 1 );
+  ctx->tx.to = (fd_failover_peer_t){ .boot_id=77UL, .auth=USHORT_MAX };
+  ctx->session.close_after_send = 1;
+  FD_TEST( min_auth( ctx )==USHORT_MAX );
+
+  reset_controller( ctx );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_RESULT );
+  pair_auth( ctx, 78UL, 0, 2U, 1000L );
+  poll_peer( ctx, 1001L, &busy );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && !ctx->request.id && !ctx->stuck );
+
+  pair_auth( ctx, 77UL, 0, 0U, 1000L );
+  ctx->last_vote_slot = 99UL;
+  make_history( &ctx->current_history, 99UL );
+  fd_failover_handoff_request_t req = { .handoff_id=42UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=99UL };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && ctx->channel->paired_idx<0 && holds_identity( ctx ) );
+
+  pair( ctx, 77UL, 0, 1000L );
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  step_controller( ctx, stem );
+  pair( ctx, 78UL, 0, 1001L );
+  ctx->id_switch.result.result = FD_FAILOVER_SWITCH_ERR_DISABLED;
+  FD_TEST( on_switch_resp_msg( ctx, ctx->id_switch.request_id ) );
+  step_controller( ctx, stem );
+  FD_TEST( !ctx->tx.valid && !ctx->session.close_after_send );
+
+  /* Disconnected abort_demotion releases min_auth, but a weaker reconnect from
+     the cached boot_id cannot replay that handoff_id into a new demotion. */
+  reset_controller( ctx );
+  make_history( &ctx->current_history, 99UL );
+  ctx->last_vote_slot = 99UL;
+  pair( ctx, 77UL, 0, 1000L );
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  pair_auth( ctx, 77UL, 0, 2U, 1001L ); /* a stronger reconnect ratchets the target */
+  FD_TEST( ctx->handoff.target.auth==2U && min_auth( ctx )==2U );
+  step_controller( ctx, stem );
+  unpair_session( ctx );
+  ctx->id_switch.result.result = FD_FAILOVER_SWITCH_ERR_DISABLED;
+  FD_TEST( on_switch_resp_msg( ctx, ctx->id_switch.request_id ) );
+  step_controller( ctx, stem );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && ctx->handoff.delivery==FD_FAILOVER_DELIVERY_NONE && !min_auth( ctx ) );
+  pair( ctx, 77UL, 0, 1002L );
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && !ctx->tx.valid && ctx->handoff.target.auth==2U && holds_identity( ctx ) );
+  pair_auth( ctx, 77UL, 0, 2U, 1003L );
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  fd_failover_handoff_result_t abort_ans;
+  FD_TEST( ctx->tx.valid && ctx->tx.type==(ushort)FD_FAILOVER_MSG_HANDOFF_RESULT );
+  fd_memcpy( &abort_ans, ctx->tx.payload, sizeof(abort_ans) );
+  FD_TEST( abort_ans.handoff_id==42UL && abort_ans.result==FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED );
+  controller_fini( ctx );
 }
 
 /* test_result_wait_peer_restart: the peer restarts before it confirms
@@ -865,6 +1064,7 @@ test_request_address( void ) {
   FD_TEST( ctx->cmd_done && ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_NO_HOLDER_ADDRESS && is_request_paused( ctx ) && ctx->request.id==id );
   ctx->cmd_nonce = 0UL; ctx->cmd_done = 0;
   ctx->request.peer.boot_id = 77UL;
+  ctx->request.peer.auth    = FD_FAILOVER_AUTH_ED25519;
   FD_TEST( operator_cmd( ctx, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, FD_IP4_ADDR(10,0,0,6), 0 )==FD_FAILOVER_CMD_PENDING );
   FD_TEST( ctx->request.addr==FD_IP4_ADDR(10,0,0,6) && ctx->request.peer.boot_id==77UL && ctx->request.id==id );
 
@@ -1140,7 +1340,7 @@ test_adopt_capacity_retry( void ) {
   ctx->id_switch.epoch = 17UL;
   ctx->own_floor = 99UL;
   make_peer_history( &ctx->peer_history, 90UL, 99UL, 6UL );
-  fd_failover_peer_t peer = { .boot_id = 77UL };
+  fd_failover_peer_t peer = { .boot_id=77UL, .auth=FD_FAILOVER_AUTH_ED25519 };
   start_promotion( ctx, FD_FAILOVER_SOURCE_PEER, &peer, 42UL, 0 );
   uchar encoded[ FD_VOTOR_HIST_SER_MAX ];
   ulong encoded_sz;
@@ -1472,6 +1672,7 @@ test_quick_wait_reaches_holder( void ) {
   pair( ctx, 77UL, 1, 2000L );
   poll_peer( ctx, 2000L, &busy );
   FD_TEST( ctx->request.send_cnt==1UL && ctx->request.peer.boot_id==77UL );
+  FD_TEST( ctx->request.peer.auth==FD_FAILOVER_AUTH_ED25519 );
   FD_TEST( ctx->request.until==2000L+FD_FAILOVER_DEADLINE_NANOS );
   /* Not yet overdue at what was the quick deadline. */
   ctx->cmd_nonce = 1UL;
@@ -1517,8 +1718,12 @@ test_listen_slot( void ) {
   long now      = FD_FAILOVER_ADMISSION_START_NANOS;
   uint stranger = FD_IP4_ADDR(10,2,0,1);
   uint known    = FD_IP4_ADDR(10,2,0,2);
-  remember_source( ch, known, now );
+  remember_source( ch, known, FD_FAILOVER_AUTH_ED25519, now );
   FD_TEST( listen_slot( ch, stranger, now )==UNAUTHENTICATED_IDX );
+  FD_TEST( listen_slot( ch, known,    now )==ADMITTED_IDX );
+  ch->tls_ctx.min_auth = 2U;
+  FD_TEST( listen_slot( ch, known,    now )==UNAUTHENTICATED_IDX );
+  ch->tls_ctx.min_auth = 0U;
   FD_TEST( listen_slot( ch, known,    now )==ADMITTED_IDX );
   for( ulong i=0UL; i<FD_FAILOVER_CHANNEL_CANDIDATE_MAX; i++ ) fill( ch, i, FD_IP4_ADDR(10,1,0,(uint)i), now+100L+(long)i );
   FD_TEST( listen_slot( ch, stranger, now )==FD_FAILOVER_CHANNEL_CANDIDATE_MAX );
@@ -1550,6 +1755,7 @@ main( int argc, char ** argv ) {
   test_operator_switch();
   test_operator_failover_identity();
   test_standby_vote_counts();
+  test_reconnect_auth();
   test_result_wait_peer_restart();
   test_result_wait_deadline();
   test_demote_wait_ack_deadline();

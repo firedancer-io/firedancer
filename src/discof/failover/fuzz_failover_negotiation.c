@@ -68,6 +68,14 @@ LLVMFuzzerTestOneInput( uchar const * data,
   FD_TEST( fd_failover_tls_negotiate( ctx, record, record_sz, &version )==expected );
   FD_TEST( version==(expected ? 0U : FD_FAILOVER_VERSION_V1) );
   FD_TEST( fd_memeq( ctx, &configs[local_v1], sizeof(*ctx) ) );
+  ctx->min_auth = FD_FAILOVER_AUTH_ED25519;
+  ushort pinned = USHORT_MAX;
+  FD_TEST( fd_failover_tls_negotiate( ctx, record, record_sz, &pinned )==expected );
+  FD_TEST( pinned==version );
+  ctx->min_auth = USHORT_MAX;
+  pinned = USHORT_MAX;
+  int mismatch = record_sz>sizeof(fd_tlsrec_hdr_t)+FD_FAILOVER_CLIENT_HELLO_MAX ? FD_FAILOVER_HELLO_ERR_TLS_PARSE : FD_FAILOVER_HELLO_ERR_VERSION;
+  FD_TEST( fd_failover_tls_negotiate( ctx, record, record_sz, &pinned )==mismatch && !pinned );
   if( !expected ) {
     FD_FUZZ_MUST_BE_COVERED;
     FD_TEST( fd_failover_version_supported( version ) );

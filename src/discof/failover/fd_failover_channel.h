@@ -99,10 +99,14 @@ fd_failover_channel_set_holds( fd_failover_channel_t * channel,
 /* Drives the channel, now is the caller's clock in nanos.  Sets
    *charge_busy when it made progress.  Returns 1 with *out_type,
    out_payload and *out_payload_sz filled when a verified post HELLO frame
-   arrived, else 0.  out_payload must hold FD_FAILOVER_PAYLOAD_MAX bytes. */
+   arrived, else 0.  out_payload must hold FD_FAILOVER_PAYLOAD_MAX bytes.
+   min_auth is the weakest FD_FAILOVER_AUTH_* the channel accepts, 0 for
+   any.  It closes a session or a handshake below min_auth and does not
+   negotiate anything weaker. */
 int
 fd_failover_channel_poll( fd_failover_channel_t * channel,
                           long                    now,
+                          ushort                  min_auth,
                           int *                   charge_busy,
                           ushort *                out_type,
                           uchar *                 out_payload,
@@ -130,6 +134,9 @@ FD_FN_PURE ulong fd_failover_channel_generation( fd_failover_channel_t const * c
 
 /* When the paired peer last sent a frame.  Zero without a paired session. */
 FD_FN_PURE long fd_failover_channel_peer_heard_at( fd_failover_channel_t const * channel );
+
+/* The FD_FAILOVER_AUTH_* the paired peer used.  Zero without a paired session. */
+FD_FN_PURE ushort fd_failover_channel_peer_auth( fd_failover_channel_t const * channel );
 
 /* Gets the bound port from the listen socket. */
 ushort
