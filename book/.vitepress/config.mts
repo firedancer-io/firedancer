@@ -79,7 +79,7 @@ export default defineConfig({
           items: [
             { text: 'Agave Snapshots', link: 'internals/agave_snapshots' },
             { text: 'Fork Management', link: 'internals/fork_management' },
-            { text: 'Net Tile', link: 'internals/net_tile' },
+            { text: 'XDP Tile', link: 'internals/net_tile' },
             { text: 'Netlink', link: 'internals/netlink' },
             { text: 'Supply Chain', link: 'internals/supply_chain' },
           ]

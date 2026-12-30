@@ -26,8 +26,7 @@ receiver, remove it from any configured lists and restart the validator.
 
 ## `xdp` network provider
 
-Firedancer's default network provider is XDP, which is an advanced Linux
-kernel API for fast networking.
+The `xdp` provider uses Linux AF_XDP sockets for fast networking.
 
 ### Recommendations
 
@@ -39,7 +38,7 @@ Firedancer XDP works best with the following system configuration:
 ### Native XDP
 
 XDP is implemented twice in the Linux kernel:
-- `skb`: a slow but stable generic code path (Firedancer default)
+- `skb`: a slow but stable generic code path
 - `drv`: driver-specific code by the hardware vendor
 
 The `drv` mode is recommended for optimal performance (several times
@@ -122,5 +121,5 @@ It can be enabled as follows:
 ### Internals
 
 Further documentation on network stack internals:
-- [net tile internals](./internals/net_tile.md)
+- [XDP tile internals](./internals/net_tile.md)
 - [netlnk tile internals](./internals/netlink.md)

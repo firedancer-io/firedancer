@@ -1,18 +1,15 @@
-# Net Tile
+# XDP Tile
 
-At a high level, a net tile acts as a translation layer between the
-Internet (IPv4) and the Firedancer messaging subsystem ("tango").
+The `xdp` tile moves IPv4 packets between Linux AF_XDP sockets and
+Firedancer’s messaging subsystem (Tango). Each tile receives packets
+from its assigned queue and routes outgoing packets from application
+tiles. In zero-copy mode, the NIC can DMA packet data directly into
+shared memory.
 
-Currently, all versions of Firedancer use the Linux AF_XDP APIs, which
-bypass most of the Linux network stack.  AF_XDP bypasses large parts of
-the kernel's routing code, avoids expensive context switches, and most
-notably offloads (most) data copies to network hardware (often called
-"zero copy" I/O).
-
-A net tile never sleeps (busy polling).  It consists of a simple event
-loop that passes incoming packets down to app tiles, and routes outgoing
-packets to the right network interface.  Internally, it wakes up the
-kernel ~20k times a second to do batches of RX and TX.
+The `net.provider` setting selects the network implementation. The
+`xdp`, `mlx5`, `iavf`, and `socket` providers use tiles named `xdp`,
+`mlx5`, `iavf`, and `sock`, respectively. All use `layout.net_tile_count`
+to set the number of network tiles. This chapter covers XDP.
 
 ### Terminology
 
@@ -48,12 +45,12 @@ kernel and support for new devices being added to drivers).
 
 The performance target for XDP RX is ~20 million packets per second.
 
-A proof-of-concept net tile rewrite achieved this number on an Ivy
+A proof-of-concept XDP tile rewrite achieved this number on an Ivy
 Bridge CPU and an Intel XL710 that was flooded with externally generated
 packets.  The kernel configuration was a recent Linux version with i40e
 running in XDP drv mode, preferred busy polling, and zero copy I/O.
 
-The net tile achieves far less currently but is being optimized
+The XDP tile achieves far less currently but is being optimized
 incrementally.
 
 :::
@@ -79,25 +76,16 @@ Linux has some undocumented problems with ethtool offloads like GRO and
 UDP segmentation.  Those speed up regular sockets I/O, so are often
 enabled by default, but cause packet corruption in XDP sockets.
 
-The NIC is configured to steer all Firedancer traffic to a single queue
-per net tile.  This is because one XDP socket is required per NIC
-channel.  Multiple XDP sockets per net tile does not scale well.
-
-In the future, the net tile may also reconfigure /sys/class/net params
-such as `gro_flush_timeout` and `napi_defer_hard_irqs`.  Those change
-the scheduling of kernel networking code.
+Firedancer configures one queue per XDP tile on its assigned device.
+See [ethtool-channels](../initializing.md#ethtool-channels) for queue
+selection and bonding.
 
 ### Ephemeral config
 
 Running `firedancer run` sets up the following ephemeral kernel config.
-This part of the setup is scoped to the lifetime of the Firedancer net
-tile processes:
-
-- Installs an XDP program
-- Deploys various supporting eBPF maps
-- Creates AF_XDP sockets and XDP metadata rings
-- Binds UMEM regions to AF_XDP sockets
-- Creates an rtnetlink socket to monitor for config changes
+The launcher installs the XDP programs and maps before the tiles start.
+Each XDP tile sets up its own sockets and rings. The netlink tile
+monitors changes to the Linux network configuration.
 
 When a Firedancer instance exits gracefully or gets killed, the kernel
 will undo this config:
@@ -113,7 +101,7 @@ will undo this config:
 
 ### TX Links
 
-The net tile is mostly agnostic to the TX topology.  It only expects
+The XDP tile is mostly agnostic to the TX topology.  It only expects
 tango standard practices:
 
 - The metadata ring is an mcache
@@ -121,7 +109,7 @@ tango standard practices:
 - The data region is a dcache
 - Chunk addressing with base in
 
-The net tile exports flow control information (fseq, fctl) allowing app
+The XDP tile exports flow control information (fseq, fctl) allowing app
 tiles to be configured for backpressuring TX, although this is not
 recommended.
 
@@ -130,24 +118,22 @@ recommended.
 RX links are inherently unreliable (don't backpressure).  Each app tile
 *should* be able to sift through packets at line rate.
 
-The RX topology is created by the `fd_net_tile_topo` API.
+The topology builder creates a `net_shred` link per pair of XDP and
+shred tiles. When QUIC is enabled, it creates a `net_quic` link per
+XDP tile.
+All QUIC tiles read each `net_quic` link. Each shred tile reads its
+own `net_shred` link from each XDP tile.
 
-For each combination of (net tile, app tile kind) there is one RX mcache.
-
-Multiple app tiles of the same kind will each read from the same RX
-mcache but "take turns" picking out packets based on a load balancing
-policy.
-
-So, if there are 2 net tiles, 3 quic tiles, and 1 shred tile, the
-following RX links exist.
+Two XDP tiles, three QUIC tiles and one shred tile use four RX links
+for QUIC and shred traffic.
 
 - `xdp:0` → `quic`
 - `xdp:0` → `shred`
 - `xdp:1` → `quic`
 - `xdp:1` → `shred`
 
-There is one UMEM dcache object per net tile.  All RX mcaches of each
-net tile share that same dcache.
+There is one UMEM dcache object per XDP tile.  All RX mcaches of each
+XDP tile share that same dcache.
 
 - `xdp:0` → `UMEM:0`
 - `xdp:1` → `UMEM:1`
@@ -160,7 +146,7 @@ subdivided into 2048 byte frames.  Each frame can carry one Ethernet
 packet.  In recent Linux versions UMEMs have become more flexible, but
 Firedancer does not use those advanced features.
 
-Each net tile manages a UMEM region allocated via a dcache object.
+Each XDP tile manages a UMEM region allocated via a dcache object.
 This UMEM region is bound to one or more XDP sockets.
 
 The UMEM region is used for both RX and TX.  Each frame is statically
@@ -169,7 +155,7 @@ assigned for either purpose on startup.
 What makes the UMEM region special is that it is shared throughout the
 system.  It is accessible to:
 - Firedancer app tiles (read-only)
-- Firedancer net tiles (read-write)
+- Firedancer XDP tiles (read-write)
 - The Linux kernel (read-write)
 - PCIe network devices (read-write via IOMMU)
 
@@ -183,14 +169,14 @@ without compromising on security.
 Under the hood, the PCIe device initiates writes to DRAM (DMA) and
 signals to the device driver that a new packet arrived.  The driver then
 passes a pointer to the packet through to the kernel's XDP code.  Which
-in turn passes it to the net tile.  The net tile identifies the
+in turn passes it to the XDP tile.  The XDP tile identifies the
 recipient app tile for that packet, and passes along that pointer to
 the corresponding mcache.
 
 ::: info NOTE BY RIPATEL
 
 Firedancer did not initially have a zero copy RX path.  Yet, changing to
-one required less than 500 lines of code to be changed at the net tile.
+one required less than 500 lines of code to be changed at the XDP tile.
 
 No changes to app tile code were required.  I've seen the same task take
 major refactors in other code bases.
@@ -202,7 +188,7 @@ over a decade of high-performance networking.
 
 ### Security Protections
 
-As any other tile, the net tile and network-facing app tiles are heavily
+As any other tile, the XDP tile and network-facing app tiles are heavily
 sandboxed by using seccomp, user namespaces, and dropping capabilities.
 
 UMEM regions and RX mcaches are mapped read-only to app tiles.  This
@@ -217,11 +203,11 @@ use of separate physical network interfaces.
 
 :::
 
-The net tile read-only maps TX mcaches and dcaches containing outgoing
+The XDP tile read-only maps TX mcaches and dcaches containing outgoing
 packets from app tiles.  Each app tile can only access its own TX link
 but cannot see any other TX links.
 
-The net tile speculatively copies TX packets but checks for overruns.
+The XDP tile speculatively copies TX packets but checks for overruns.
 
 ## RX Lifecycle
 
@@ -244,7 +230,7 @@ Figure visualizing how ownership of RX buffers
 transitions across ring buffers / FIFO queues.
 ```
 
-The RX lifecycle of each incoming packet involves three steps.  The net
+The RX lifecycle of each incoming packet involves three steps.  The XDP
 tile keeps track of the state of each buffer by storing a pointer to
 each buffer in three corresponding rings.
 
@@ -263,7 +249,7 @@ There is one FILL ring per XDP socket.
 
 The XDP FILL ring consists of bare 64-bit aligned pointers addressed
 relative to the start of the UMEM region.  The FILL ring is allocated by
-the kernel and read-write mapped to userspace by the net tile.
+the kernel and read-write mapped to userspace by the XDP tile.
 
 The pointers in the fill ring indicate to the kernel / NIC:
 "You can write incoming packet data to the buffers behind these pointers".
@@ -281,8 +267,8 @@ There is one RX ring per XDP socket.
 The kernel publishes XDP descriptors of newly arrived packets to the XDP
 RX ring: [`struct xdp_desc`](https://elixir.bootlin.com/linux/v6.13.2/source/include/uapi/linux/if_xdp.h#L155)
 
-The net tile consumes XDP descriptors from the XDP RX ring.
-After briefly deciding what to do with the packet, the net tile either
+The XDP tile consumes XDP descriptors from the XDP RX ring.
+After briefly deciding what to do with the packet, the XDP tile either
 frees the buffer immediately (returning it to the FILL ring) or forwards
 it to the mcache ring, see below.
 
@@ -302,7 +288,7 @@ There is one mcache ring per downstream tile interested in traffic.
 
 The number of UMEM buffers in 'MCACHE' state is equal to the depths of
 all mcache RX rings.  The `chunk` field of each mcache slot/line points
-to a different UMEM buffer.  Whenever the net tile produces a new
+to a different UMEM buffer.  Whenever the XDP tile produces a new
 message onto the mcache, it changes the `chunk` field to the new buffer.
 The old buffer (based on the previous value of the `chunk` field) is
 immediately sent to the FILL ring.
@@ -310,7 +296,7 @@ immediately sent to the FILL ring.
 The RX mcache ring does not backpressure.  Too slow app tiles will get
 overridden.
 
-The net tile produces tango descriptors of arrived packets to the mcache
+The XDP tile produces tango descriptors of arrived packets to the mcache
 ring: [`fd_frag_meta_t`](https://github.com/firedancer-io/firedancer/blob/v0.305.20111/src/tango/fd_tango_base.h#L146)
 
 For incoming packets, a frag_meta is interpreted as follows.
@@ -346,7 +332,7 @@ most other tiles because they only produce 64 byte aligned messages.
 Most other tiles also don't use the `ctl` field.
 
 The XDP API does not have alignment guarantees for received packets, so
-the net tile just reuses the `ctl` field to encode the low bits of the
+the XDP tile just reuses the `ctl` field to encode the low bits of the
 packet offset (a value in range `[0,63]`).
 
 :::
@@ -385,8 +371,8 @@ transitions across ring buffers / FIFO queues.
 
 ### mcache rings (TX)
 
-App tiles instruct net tiles to send packets via mcache TX rings.
-All net tiles listen for new outgoing packets on all TX mcaches, taking
+App tiles instruct XDP tiles to send packets via mcache TX rings.
+All XDP tiles listen for new outgoing packets on all TX mcaches, taking
 turns according to the packet's load balancing hash.
 
 The frag_meta of these rings is interpreted as follows:
@@ -413,7 +399,7 @@ The sig field consists of the following subfields.
 
 ### FREE, TX rings
 
-Once a net tile found a packet to send in a mcache TX ring, it attempts
+Once an XDP tile finds a packet to send in a mcache TX ring, it attempts
 to allocate a UMEM TX frame from the tx_free ring.  The packet payload
 is copied into the frame, and the frame is entered into the TX ring.
 
@@ -422,44 +408,28 @@ is copied into the frame, and the frame is entered into the TX ring.
 Once the kernel finished processing the TX frame, it moves it to the
 completion ring.
 
-The net tile moves completed frames back to the free ring.
+The XDP tile moves completed frames back to the free ring.
 
 ## Loopback
 
-The first XDP tile (`xdp:0`) sets up XDP on the loopback device, for
-two main reasons:
+The launcher installs the loopback XDP program in SKB mode. Unless the
+main interface is already loopback, `xdp:0` opens a second AF_XDP socket
+on loopback queue zero.
 
-* For testing and development.
-* The Agave code sends local traffic to itself to as part of routine
-  operation (e.g., when it's the leader it sends votes to its own TPU
-  socket).
-
-The Linux kernel routes outgoing packets addressed to IP addresses
-owned by the system via loopback.  (See `ip route show table local`)
-The net tile partially matches this behavior.  For better performance
-and simplicity, a second XDP socket is used.
-
-Alternatively, the net tile could have sent such traffic out to the
-public gateway, in hopes that the traffic gets mirrored back.
-
-But for now, Firedancer also binds XDP to loopback. This is a small performance hit for other traffic, but otherwise won't interfere.
-
-The loopback device only supports XDP in SKB mode.
+Linux routes packets addressed to local IP addresses via loopback.
+The XDP tile uses the loopback socket for this traffic.
 
 ## Development
 
 ### `firedancer-dev pktgen`
 
-The `firedancerd-dev pktgen` command floods an Ethernet neighbor with
-small packets.  The purpose of this tool is to benchmark the TX path of
-the net tile.
-
-`firedancer-dev pktgen` runs a single net tile and a special pktgen tile
-generating TX load.
+`firedancer-dev pktgen` benchmarks the transmit path of the selected
+network provider. One `pktgen` tile publishes packets to a link shared
+by the network tiles configured with `layout.net_tile_count`.
 
 The packet size can be changed with `--pkt-sz <bytes>`, which sets the
 size of the L3 header + payload.  It defaults to 46 (a minimum size
-Ethernet frame) and must be in the range [46,1486], because the net
+Ethernet frame) and must be in the range [46,1486], because the network
 tile caps the full Ethernet frame (including the 14 byte Ethernet
 header) at 1500 bytes.
 
@@ -488,7 +458,7 @@ Linux network device name like `eth0`.
 ## Considerations
 
 These are the main known considerations and limitations of the
-Firedancer v0.4 net tile. This list is likely to become out of date.
+Firedancer v0.4 XDP tile. This list is likely to become out of date.
 
 - Firedancer does not support IPv6
   - It would be a trivial exercise to add IPv6 support
@@ -498,13 +468,13 @@ Firedancer v0.4 net tile. This list is likely to become out of date.
   - IPv6 is considerably more expensive than IPv4 due to far lower MTUs
     (1280 on IPv6 vs 1500 on IPv4), mandatory UDP checksums, and
     longer addresses requiring a more complex route table lookup routine
-- The net tile supports only one external network interface
+- The XDP tile supports only one external network interface
   (in addition to loopback)
 - Firedancer cannot share a network interface with other AF_XDP apps
-- The net tile only supports simple route tables, see [Netlink](./netlink.md).
+- The XDP tile only supports simple route tables, see [Netlink](./netlink.md).
 - Running Firedancer is believed to cause a performance detriment to
   apps using Linux networking on the shared interfaces
-- The number of RX mcaches is `O(n*m)` where n is the number of net
+- The number of RX mcaches is `O(n*m)` where n is the number of XDP
   tiles and m is the number of app tiles.  It could be `O(max(n,m))`.
 - The tx_free ring is probably obsolete.  Buffers could be moved from
   COMPLETION to TX directly.

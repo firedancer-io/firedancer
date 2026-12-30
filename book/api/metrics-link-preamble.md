@@ -5,10 +5,10 @@ multiple consumers reporting the metric, one per consumer (identified by
 a `kind` and `kind_id`).
 
 ```sh [bash]
-# HELP link_published_size_bytes The total number of bytes read by the link consumer.
-# TYPE link_published_size_bytes counter
-link_published_size_bytes{kind="net",kind_id="0",link_kind="quic_net",link_kind_id="0"} 0
-link_published_size_bytes{kind="net",kind_id="0",link_kind="shred_net",link_kind_id="0"} 0
+# HELP link_frag_consumed_bytes_total Bytes read by the link consumer
+# TYPE link_frag_consumed_bytes_total counter
+link_frag_consumed_bytes_total{kind="xdp",kind_id="0",link_kind="quic_net",link_kind_id="0"} 0
+link_frag_consumed_bytes_total{kind="xdp",kind_id="0",link_kind="shred_net",link_kind_id="0"} 0
 ```
 
 These link related metrics have four labels, which are to identify the

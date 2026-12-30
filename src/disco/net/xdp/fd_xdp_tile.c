@@ -937,7 +937,7 @@ interface_addrs( const char * interface,
    - Register UMEM data region with socket
    - Insert AF_XDP socket into xsk_map
 
-   Net tile 0 repeats these steps for the loopback device, unless the
+   XDP tile 0 repeats these steps for the loopback device, unless the
    main interface is already loopback.  XDP programs are installed before
    tiles start.
 
@@ -1049,7 +1049,7 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( !fd_xsk_activate( &ctx->xsk[ 0 ], xsk_map_fd ) ) ) FD_LOG_ERR(( "failed to activate xsk for XDP tile %lu", tile->kind_id ));
   ctx->xsk_cnt = 1;
 
-  /* Networking tile at index 0 also binds to loopback (only queue 0 available on lo) */
+  /* XDP tile 0 also binds to loopback (only queue 0 available on lo) */
 
   if( FD_UNLIKELY( strcmp( tile->xdp.if_virt, "lo" ) && !tile->kind_id ) ) {
     ctx->xsk_cnt = 2;

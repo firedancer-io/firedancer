@@ -857,7 +857,7 @@ main( int     argc,
   FD_TEST( fd_topo_obj_laddr( topo, topo_tile->tile_obj_id )==xdp_tile );
 
 
-  /* Net tile UMEM/dcache */
+  /* XDP tile UMEM/dcache */
   ulong const umem_dcache_depth   =
       rxq_depth +       /* RX mcache */
       ring_fr_depth +   /* XDP fill ring */

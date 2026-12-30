@@ -1035,16 +1035,9 @@ telemetry = true
     # scale out for future network conditions, but there is no need to
     # run more than 2 net tiles given current `mainnet` conditions.
     #
-    # Net tiles are responsible for sending and receiving packets from
-    # the network device configured in the [tiles.net] section below.
-    # Each net tile will service exactly one queue from the device, and
-    # Firedancer will error on boot if the number of queues on the
-    # device is not configured correctly.
-    #
-    # The net tile is designed to scale linearly when adding more tiles.
-    #
-    # See the comments for the [tiles.net] section below for more
-    # information.
+    # The provider selected in [net] determines the tile name. The xdp,
+    # mlx5, iavf and socket providers use xdp, mlx5, iavf and sock tiles,
+    # respectively. Each XDP tile services one queue on its main device.
     net_tile_count = 2
 
     # How many QUIC tiles to run.  Should be set to 1.  This is
@@ -1356,10 +1349,10 @@ telemetry = true
         xdp_mode = "auto"
 
         # This option helps reduce CPU usage when receiving packets.
-        # If enabled, the net tile instructs the network device to copy
+        # If enabled, the XDP tile instructs the network device to copy
         # packets directly (DMA) into the working memory of downstream
         # tiles (such as the quic tile).  This allows scaling ingress up
-        # to 100 Gbps per net tile.
+        # to 100 Gbps per XDP tile.
         #
         # xdp_zero_copy can be broken even when enabled on drivers/kernels
         # which supposedly support it.  Support varies wildly by exact Linux
@@ -1426,25 +1419,25 @@ telemetry = true
 
         # RSS (RX hardware flow steering) queue mode
         #
-        # Each XDP net tile services exactly one hardware queue.  Thus
+        # Each XDP tile services exactly one hardware queue.  Thus
         # we must ensure the system routes all incoming Firedancer
         # packets to the correct queue(s).  The queue setup and
         # initialization has the following options:
         #
         # "simple"
-        #   Reduces the total queue count to equal the number of net
+        #   Reduces the total queue count to equal the number of XDP
         #   tiles. All packets (both interesting to Firedancer and not)
         #   are sharded amongst these queues.  Simple, reliable, and
         #   works everywhere but suboptimal performance impact,
         #   especially to socket-based traffic.
         #
         # "dedicated"
-        #   Reserves a dedicated hardware queue for each net tile.  Uses
+        #   Reserves a dedicated hardware queue for each XDP tile.  Uses
         #   ethtool 'ntuple' rules to route incoming packets based on
         #   UDP dst port.  Packets are load balanced across the
         #   dedicated queues based on lowest bits of source address.
         #   This mode may not work with some network device setups,
-        #   particularly when using more than one net tile. This
+        #   particularly when using more than one XDP tile. This
         #   option should not be selected if using GRE.
         #
         # "auto" (default)
@@ -2384,9 +2377,9 @@ telemetry = true
     # pktgen' if you know what you are doing!  It can cause damage to
     # your system and network infrastructure.
     [development.pktgen]
-        # Which cores to run the 'net' and 'pktgen' tiles on.
-        # By default, two fixed cores will be used.  To get reliable
-        # measurements, avoid the use of floating tiles.
+        # CPU affinity for the network, netlink, metric and pktgen tiles.
+        # With explicit affinity, supply net_tile_count + 3 entries.
+        # For reliable measurements, avoid floating tiles.
         # This setting overrides [layout.affinity] above.
         affinity = "auto"
 

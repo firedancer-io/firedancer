@@ -45,4 +45,10 @@ There are three metric types reported by Firedancer, following the
 
 Durations are reported in integer nanoseconds (`*_nanos`), not seconds.
 
+Shared packet counters use the `net_` prefix. The `kind` label identifies
+the provider tile, for example `net_pkt_rx_total{kind="mlx5",kind_id="0"}`.
+XDP reports bytes at submission in `xdp_pkt_tx_submitted_bytes_total`.
+The mlx5 and IAVF tiles report bytes at completion in
+`net_pkt_tx_completed_bytes_total`.
+
 <!--@include: ./metrics-generated.md-->
