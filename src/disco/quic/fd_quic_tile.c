@@ -407,12 +407,6 @@ quic_reasm_cancel( fd_quic_ctx_t *       ctx,
   fd_tpu_reasm_cancel( ctx->reasm, slot );
 }
 
-static void
-quic_reasm_cancel_oldest( fd_quic_ctx_t * ctx,
-                          fd_tpu_conn_t * tpu_conn ) {
-  quic_reasm_cancel( ctx, tpu_conn, fd_tpu_reasm_slots_laddr( ctx->reasm ) + tpu_conn->reasm_slots[ 0 ] );
-}
-
 /* quic_reasm_evict_tail detaches the reassembly about to be evicted by
    the next fd_tpu_reasm_{prepare,publish_fast}.  Must be called before
    every such call. */
@@ -433,7 +427,7 @@ quic_reasm_start( fd_quic_ctx_t * ctx,
                   fd_tpu_conn_t * tpu_conn,
                   ulong           stream_id ) {
   if( FD_UNLIKELY( tpu_conn->reasm_cnt >= FD_QUIC_REASM_PER_CONN_MAX ) ) {
-    quic_reasm_cancel_oldest( ctx, tpu_conn );
+    quic_reasm_cancel( ctx, tpu_conn, fd_tpu_reasm_slots_laddr( ctx->reasm ) + tpu_conn->reasm_slots[ 0 ] );
     FD_MCNT_INC( QUIC, TXN_REASSEMBLY_CONN_LIMIT_EVICTED, 1UL );
   }
   quic_reasm_evict_tail( ctx );
@@ -494,7 +488,7 @@ quic_conn_free( fd_quic_ctx_t * ctx,
   fd_slow_cid_map_remove( ctx->cid_map, conn->conn_idx, conn->our_cid );
 
   while( tpu_conn->reasm_cnt ) {
-    quic_reasm_cancel_oldest( ctx, tpu_conn );
+    quic_reasm_cancel( ctx, tpu_conn, fd_tpu_reasm_slots_laddr( ctx->reasm ) + tpu_conn->reasm_slots[ 0 ] );
     FD_MCNT_INC( QUIC, TXN_REASSEMBLY_ABANDONED, 1UL );
   }
 
@@ -924,25 +918,6 @@ quic_rx_hs_pkt( fd_quic_ctx_t *            ctx,
   quic_hs_rx_finish( ctx, tpu_conn, hs, rc, &err );
 }
 
-/* quic_rx_initial_existing processes an Initial packet that belongs to
-   tpu_conn. */
-
-static void
-quic_rx_initial_existing( fd_quic_ctx_t *            ctx,
-                          fd_slow_qos_slot_t const * sl,
-                          fd_tpu_conn_t *            tpu_conn,
-                          fd_slow_long_pkt_t const * ipkt,
-                          uchar *                    pkt,
-                          ulong *                    dgram_credit ) {
-  fd_slow_conn_t * conn = tpu_conn->conn;
-  fd_slow_hs_t *   hs   = quic_conn_hs_for_src( ctx, conn, sl );
-  if( FD_UNLIKELY( !hs ) ) return;
-
-  fd_slow_rx_err_t err = {0};
-  int              rc  = fd_slow_hs_rx_initial( conn, hs, ipkt, pkt, dgram_credit, ctx->inflight_pool, ctx->now, &err );
-  quic_hs_rx_finish( ctx, tpu_conn, hs, rc, &err );
-}
-
 /* quic_retry_token_check validates the Retry token of an Initial packet.
    Returns 1 and sets *odcid to the DCID that the client chose
    originally, or counts a rejection and returns 0. */
@@ -963,15 +938,6 @@ quic_retry_token_check( fd_quic_ctx_t *            ctx,
   FD_MCNT_INC( QUIC, CONN_RETRY_REJECTED, 1UL );
   if( rc == FD_SLOW_RETRY_ERR_EXPIRED ) FD_MCNT_INC( QUIC, CONN_RETRY_EXPIRED_REJECTED, 1UL );
   return 0;
-}
-
-/* quic_retry_required returns 1 if new clients must validate their
-   address first.  Spoofed packets must not evict conns, so this is
-   always the case if admission would evict one. */
-
-static int
-quic_retry_required( fd_quic_ctx_t * ctx ) {
-  return ctx->retry_enabled || ( !quic_conn_pool_free( ctx->conn_pool ) && quic_evict_victim( ctx ) );
 }
 
 /* quic_retry_send answers an Initial packet with a stateless Retry. */
@@ -1124,14 +1090,19 @@ quic_process_lh_dgram( fd_quic_ctx_t *            ctx,
 
     fd_tpu_conn_t * tpu_conn = quic_initial_conn( ctx, sl, &ipkt );
     if( tpu_conn ) {
-      quic_rx_initial_existing( ctx, sl, tpu_conn, &ipkt, pkt, &dgram_credit );
+      fd_slow_hs_t * hs = quic_conn_hs_for_src( ctx, tpu_conn->conn, sl );
+      if( FD_UNLIKELY( !hs ) ) continue;
+      fd_slow_rx_err_t err = {0};
+      int              rc  = fd_slow_hs_rx_initial( tpu_conn->conn, hs, &ipkt, pkt, &dgram_credit, ctx->inflight_pool, ctx->now, &err );
+      quic_hs_rx_finish( ctx, tpu_conn, hs, rc, &err );
       continue;
     }
 
     fd_slow_cid_t odcid = {0};
     if( ipkt.token_len ) {
       if( FD_UNLIKELY( !quic_retry_token_check( ctx, sl, &ipkt, pkt, &odcid ) ) ) break;
-    } else if( quic_retry_required( ctx ) ) {
+    } else if( ctx->retry_enabled || ( !quic_conn_pool_free( ctx->conn_pool ) && quic_evict_victim( ctx ) ) ) {
+      /* Spoofed packets must not evict conns */
       quic_retry_send( ctx, sl, &ipkt );
       break;
     }

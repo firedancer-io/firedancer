@@ -271,17 +271,6 @@ votor_quic_conn_alloc( votor_quic_ep_t * ep,
   return conn;
 }
 
-/* votor_quic_attach_hs assigns a free handshake slot to conn. */
-
-static fd_slow_hs_t *
-votor_quic_attach_hs( votor_quic_ep_t * ep,
-                      fd_slow_conn_t *  conn,
-                      uint              hs_idx ) {
-  conn->hs_idx = hs_idx;
-  ep->hs_active_cnt++;
-  return &ep->hs_pool[ hs_idx ];
-}
-
 /* votor_quic_release_hs frees the handshake state of conn, if any. */
 
 static void
@@ -505,7 +494,9 @@ votor_quic_ep_connect( fd_votor_tile_t * ctx,
   fd_slow_conn_set_keepalive( conn, QUIC_CLIENT_KEEPALIVE_NS, now );
 
   ep->hs_free_head = ep->hs_free_next[ hs_idx ];
-  fd_slow_hs_t * hs = votor_quic_attach_hs( ep, conn, hs_idx );
+  ep->hs_active_cnt++;
+  conn->hs_idx = hs_idx;
+  fd_slow_hs_t * hs = &ep->hs_pool[ hs_idx ];
   uchar          odcid[ FD_SLOW_CID_SZ ];
   FD_STORE( ulong, odcid, fd_chacha_rng_ulong( ep->rng ) );
   if( FD_UNLIKELY( fd_slow_hs_client_init( conn, hs, ep->tls, odcid, opt_pin_pubkey,
@@ -783,21 +774,6 @@ votor_quic_rx_hs_pkt( fd_votor_tile_t *          ctx,
   return votor_quic_hs_rx_finish( ctx, ep, conn, rc, &err, now );
 }
 
-/* votor_quic_initial_conn returns the conn that an Initial packet
-   belongs to, or NULL.  Clients that did not learn our CID yet are found
-   by their original DCID. */
-
-static fd_slow_conn_t *
-votor_quic_initial_conn( votor_quic_ep_t *          ep,
-                         fd_slow_qos_slot_t const * sl,
-                         fd_slow_long_pkt_t const * ipkt ) {
-  fd_slow_conn_t * conn = votor_quic_conn_query( ep, &ipkt->dcid );
-  if( conn || !ep->is_server ) return conn;
-  fd_slow_odcid_key_t  key = fd_slow_odcid_key( sl->src_ip4, sl->src_port, ipkt->dcid.buf, ipkt->dcid.len );
-  fd_slow_hs_t const * hs  = fd_slow_odcid_map_ele_query_const( ep->odcid_map, &key, NULL, ep->hs_pool );
-  return hs ? &ep->conn_pool[ hs->conn_idx ] : NULL;
-}
-
 /* votor_quic_rx_initial_existing processes an Initial packet that
    belongs to conn. */
 
@@ -936,7 +912,9 @@ votor_quic_admit_initial_conn( fd_votor_tile_t *          ctx,
   uint hs_idx;
   int  guard_rc = fd_slow_ip_guard_admit( ep->ip_guard, sl->src_ip4, validated, now, &hs_idx, NULL );
   FD_TEST( guard_rc==FD_SLOW_IP_GUARD_OK );
-  fd_slow_hs_t * hs = votor_quic_attach_hs( ep, conn, hs_idx );
+  ep->hs_active_cnt++;
+  conn->hs_idx = hs_idx;
+  fd_slow_hs_t * hs = &ep->hs_pool[ hs_idx ];
   if( FD_UNLIKELY( fd_slow_hs_server_init( conn, hs, ep->tls, ipkt, validated ? odcid : NULL,
                                            (ulong)sl->sz, QUIC_ACK_DELAY_NS, now ) < 0 ) ) {
     votor_quic_finalize_conn( ctx, ep, conn );
@@ -974,7 +952,13 @@ votor_quic_rx_initial( fd_votor_tile_t *          ctx,
                             MIDX( COUNTER, VOTOR, SERVER_PKT_DROPPED_HEADER_INVALID ), 1UL );
     return NULL;
   }
-  fd_slow_conn_t * conn = votor_quic_initial_conn( ep, sl, &ipkt );
+  fd_slow_conn_t * conn = votor_quic_conn_query( ep, &ipkt.dcid );
+  if( !conn && ep->is_server ) {
+    /* The client might not know our CID yet */
+    fd_slow_odcid_key_t  key = fd_slow_odcid_key( sl->src_ip4, sl->src_port, ipkt.dcid.buf, ipkt.dcid.len );
+    fd_slow_hs_t const * hs  = fd_slow_odcid_map_ele_query_const( ep->odcid_map, &key, NULL, ep->hs_pool );
+    if( hs ) conn = &ep->conn_pool[ hs->conn_idx ];
+  }
   if( conn ) return votor_quic_rx_initial_existing( ctx, ep, sl, conn, &ipkt, pkt, dgram_credit, now );
 
   if( FD_UNLIKELY( !ep->is_server ) ) {
