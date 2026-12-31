@@ -583,48 +583,16 @@ fd_collect_loaded_account( fd_txn_out_t *   txn_out,
     }
   }
 
-  /* Programdata liveness and size.  Agave reads both off the current
-     fork, which the parent-fork executable[] copy can lag, so prefer
-     the probe's current-fork values when it reported them.  Programdata
-     deployed this slot has no executable[] copy at all.  Its size is in
-     the skipped list. */
-  fd_acc_t const * programdata_ref = NULL;
-  ushort           pd_idx          = USHORT_MAX;
-  for( ushort i=0; i<txn_out->accounts.executable_cnt; i++ ) {
-    fd_acc_t const * exe = txn_out->accounts.executable[ i ];
-    if( !memcmp( exe->pubkey, &loader_state->inner.program.programdata_address, 32UL ) ) {
-      programdata_ref = exe;
-      pd_idx          = i;
+  /* Programdata liveness and size on the current fork (probed at setup
+     via fd_accdb_probe_pd_batch without acquiring Class-7 lines). */
+  int   programdata_live = 0;
+  ulong programdata_sz   = 0UL;
+  for( ushort i=0; i<txn_out->accounts.pd_cnt; i++ ) {
+    fd_txn_pd_t const * pd = &txn_out->accounts.pd[ i ];
+    if( fd_pubkey_eq( &pd->key, &loader_state->inner.program.programdata_address ) ) {
+      programdata_live = pd->cur_live;
+      programdata_sz   = pd->cur_len;
       break;
-    }
-  }
-  int   programdata_live;
-  ulong programdata_sz;
-  if( FD_LIKELY( programdata_ref ) ) {
-    ulong cur = txn_out->accounts.executable_cur_len[ pd_idx ];
-    if( cur!=ULONG_MAX ) {
-      programdata_live = !!txn_out->accounts.executable_cur_lamports[ pd_idx ];
-      programdata_sz   = cur;
-    } else {
-      programdata_live = !!programdata_ref->lamports;
-      programdata_sz   = programdata_ref->data_len;
-    }
-  } else {
-    /* Membership in the skipped list is the liveness answer: producers
-       only record a PD that is live on the current fork.  Track that
-       with an explicit flag rather than inferring it from a nonzero
-       length, since a live PD may legitimately have zero-length data
-       (e.g. closed in an earlier slot, then credited back to
-       rent-exemption), which Agave still charges the 64-byte base
-       for. */
-    programdata_live = 0;
-    programdata_sz   = 0UL;
-    for( ushort i=0; i<txn_out->accounts.executable_skipped_cnt; i++ ) {
-      if( !memcmp( txn_out->accounts.executable_skipped_key[ i ].uc, &loader_state->inner.program.programdata_address, 32UL ) ) {
-        programdata_live = 1;
-        programdata_sz   = txn_out->accounts.executable_skipped_len[ i ];
-        break;
-      }
     }
   }
 
@@ -1291,14 +1259,13 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   uchar const * acquire_pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
   ulong         acquire_cnt = 0UL;
 
-  runtime->accounts.account_cnt    = 0UL;
-  runtime->accounts.executable_cnt = 0UL;
+  runtime->accounts.account_cnt = 0UL;
 
   txn_out->accounts.cnt = (uchar)TXN( txn_in->txn )->acct_addr_cnt;
   fd_pubkey_t * tx_accs = (fd_pubkey_t *)((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->acct_addr_off);
   for( ulong i=0UL; i<TXN( txn_in->txn )->acct_addr_cnt; i++ ) txn_out->accounts.keys[ i ] = tx_accs[ i ];
 
-  txn_out->accounts.executable_cnt = 0UL;
+  txn_out->accounts.pd_cnt = 0;
 
   int err = fd_executor_setup_txn_alut_account_keys( runtime, bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
@@ -1332,24 +1299,9 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     acquire_cnt++;
   }
 
-  /* The hilariously poorly designed account loader semantics require a
-     two phase acquire ... since the programdata accounts do not need to
-     be declared in the transaction account keys.  We first have to
-     acquire all accounts expressly referenced in the transaction, and
-     overcommit the reservations by double the number of them that could
-     be executable.  This is because acquire must grab all locks it
-     needs atomically, if we went back to grab more locks later it could
-     deadlock with two threads both holding half the locks each and
-     unable to acquire.
-
-     So first, just acquire and atomically reserve double the locks,
-     then figure out which accounts are executable, keep those
-     reservations, and release the extras back to the pool in the second
-     phase. */
-
   if( FD_LIKELY( acquire_cnt ) ) {
     fd_acc_t * acquire_base = &runtime->accounts.account[ runtime->accounts.account_cnt ];
-    fd_accdb_acquire_a( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, acquire_writable, acquire_base );
+    fd_accdb_acquire( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, acquire_writable, acquire_base );
 
     /* Bind each acquired account to txn_out, overlaying any uncommitted
        state from earlier bundle members before recording starting meta. */
@@ -1372,139 +1324,68 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     runtime->accounts.account_cnt += acquire_cnt;
   }
 
-  ushort executable_account_cnt = 0;
-  ushort executable_acquire_cnt = 0;
-  ushort executable_acquire_idx[ MAX_TX_ACCOUNT_LOCKS ];
-  fd_pubkey_t programdata_keys[ MAX_TX_ACCOUNT_LOCKS ];
-  uchar const * pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
+  /* Derive deduplicated unlisted ProgramData keys from declared
+     upgradeable Program accounts (after applying any bundle overlay).
+     Probe current- and parent-fork metadata in one batched pass without
+     acquiring Class-7 accdb cache lines. */
+  ushort      pd_cnt = 0;
+  fd_pubkey_t pd_keys[ MAX_TX_ACCOUNT_LOCKS ];
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
     fd_acc_t * acc = txn_out->accounts.account[ i ];
     if( FD_UNLIKELY( !acc || memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) continue;
     fd_bpf_state_t program_loader_state[1];
-    err = fd_bpf_loader_program_get_state( txn_out->accounts.account[ i ], program_loader_state );
+    err = fd_bpf_loader_program_get_state( acc, program_loader_state );
     if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) continue;
     if( FD_UNLIKELY( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) continue;
 
-    fd_pubkey_t const * programdata_key = &program_loader_state->inner.program.programdata_address;
+    fd_pubkey_t const * pd_key = &program_loader_state->inner.program.programdata_address;
+    if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, pd_key )!=ULONG_MAX ) ) continue;
 
-    /* If the programdata account is already one of the transaction's
-       declared accounts (e.g. a loader Upgrade/Extend lists it as a
-       writable instruction account), do NOT re-acquire it here.  A
-       second acquire of the same (pubkey, fork) while it is held
-       writable from acquire_a above violates the accdb acquire contract
-       (a writable acquire must not overlap any other acquire of the
-       same account on the same fork; see fd_accdb.h).  It is also
-       redundant: fd_runtime_get_executable_account() always prefers the
-       declared account over runtime->accounts.executable[], so the
-       read-only copy would never be read. */
-    if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, programdata_key )!=ULONG_MAX ) ) continue;
+    int dup = 0;
+    for( ushort j=0; j<pd_cnt; j++ ) dup |= fd_pubkey_eq( &pd_keys[ j ], pd_key );
+    if( FD_UNLIKELY( dup ) ) continue;
 
+    pd_keys[ pd_cnt++ ] = *pd_key;
+  }
+
+  txn_out->accounts.pd_cnt = pd_cnt;
+  if( FD_UNLIKELY( pd_cnt ) ) {
     FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
-      fd_bundle_overlay_entry_t * ent = ( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt )
-                                      ? fd_runtime_bundle_overlay_find( runtime, programdata_key ) : NULL;
-      if( FD_UNLIKELY( ent ) ) {
-        if( ent->lamports ) {
-          ushort s = txn_out->accounts.executable_skipped_cnt++;
-          txn_out->accounts.executable_skipped_key[ s ] = *programdata_key;
-          txn_out->accounts.executable_skipped_len[ s ] = ent->data_len;
-        }
-        continue;
-      }
-      int   skip_pd  = 0;
-      ulong skip_len = 0UL;
-      ulong skip_lamports = 0UL;
-      /* Record only a PD that is live on the current fork.  A dead one
-         (created and closed within this slot) must contribute nothing,
-         matching Agave, whose load_account returns None for a
-         zero-lamport account. */
-      if( fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, programdata_key->uc, &skip_pd, &skip_len, &skip_lamports ) && skip_lamports ) {
-        ushort s = txn_out->accounts.executable_skipped_cnt++;
-        txn_out->accounts.executable_skipped_key[ s ] = *programdata_key;
-        txn_out->accounts.executable_skipped_len[ s ] = skip_len;
-      }
-      continue;
-    }
+    fd_accdb_pd_meta_t pd_meta[ MAX_TX_ACCOUNT_LOCKS ];
+    fd_accdb_probe_pd_batch( runtime->accdb, bank->accdb_fork_id, bank->parent_accdb_fork_id,
+                             pd_cnt, pd_keys, pd_meta );
+    int same_fork   = ( bank->parent_accdb_fork_id.val==bank->accdb_fork_id.val );
+    int has_overlay = ( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt );
+    for( ushort i=0; i<pd_cnt; i++ ) {
+      fd_txn_pd_t *              dst = &txn_out->accounts.pd[ i ];
+      fd_accdb_pd_meta_t const * m   = &pd_meta[ i ];
+      dst->key        = pd_keys[ i ];
+      dst->cur_len    = m->cur_len;
+      dst->parent_gen = m->parent_gen;
+      dst->cur_live   = m->cur_live;
+      dst->pd_write   = m->pd_write;
+      dst->source     = m->parent_live
+                          ? (uchar)( same_fork ? FD_TXN_PD_SRC_SAME_FORK : FD_TXN_PD_SRC_PARENT )
+                          : (uchar)FD_TXN_PD_SRC_NONE;
+      dst->overlay    = NULL;
 
-    executable_acquire_idx[ executable_acquire_cnt ] = executable_account_cnt;
-    /* Keep the derived programdata address in stable storage until
-       fd_accdb_acquire_b() consumes the pubkey array below. */
-    programdata_keys[ executable_acquire_cnt ] = *programdata_key;
-    pubkeys[ executable_acquire_cnt ] = programdata_keys[ executable_acquire_cnt ].uc;
-    executable_acquire_cnt++;
-    executable_account_cnt++;
-  }
-
-  /* If the programdata pushes the transaction over its loaded accounts
-     data size limit, the transaction fails before executing.  Record
-     the programdata sizes for that check instead of loading them. */
-  if( FD_UNLIKELY( executable_acquire_cnt ) ) {
-    ulong pd_lamports[ MAX_TX_ACCOUNT_LOCKS ];
-    uint  pd_data_len[ MAX_TX_ACCOUNT_LOCKS ];
-    fd_accdb_read_batch_meta( runtime->accdb, bank->accdb_fork_id, executable_acquire_cnt, programdata_keys, pd_lamports, pd_data_len );
-    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
-      for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-        fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &programdata_keys[ i ] );
+      if( FD_UNLIKELY( has_overlay ) ) {
+        fd_bundle_overlay_entry_t const * ent = fd_runtime_bundle_overlay_find( runtime, &pd_keys[ i ] );
         if( FD_UNLIKELY( ent ) ) {
-          pd_lamports[ i ] = ent->lamports;
-          pd_data_len[ i ] = ent->lamports ? (uint)ent->data_len : 0U;
+          dst->cur_live  = (uchar)!!ent->lamports;
+          dst->cur_len   = ent->lamports ? (uint)ent->data_len : 0U;
+          dst->pd_write |= (uchar)!!ent->pd_write;
+          if( dst->source!=FD_TXN_PD_SRC_NONE ) {
+            dst->source  = FD_TXN_PD_SRC_OVERLAY;
+            dst->overlay = ent;
+          }
         }
       }
     }
-    ulong pd_sz = 0UL;
-    for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-      int dup = 0;
-      for( ushort j=0; j<i; j++ ) dup |= fd_pubkey_eq( &programdata_keys[ i ], &programdata_keys[ j ] );
-      if( !dup ) pd_sz += pd_data_len[ i ];
-    }
-    if( FD_UNLIKELY( loaded_sz+pd_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit ) ) {
-      for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-        if( !pd_lamports[ i ] ) continue;
-        ushort s = txn_out->accounts.executable_skipped_cnt++;
-        txn_out->accounts.executable_skipped_key[ s ] = programdata_keys[ i ];
-        txn_out->accounts.executable_skipped_len[ s ] = pd_data_len[ i ];
-      }
-      executable_acquire_cnt = 0;
-      executable_account_cnt = 0;
-    }
   }
-
-  /* acquire_b must refund exactly what acquire_a reserved.  acquire_a
-     ran over acquire_cnt pubkeys, so the reserved count is acquire_cnt
-     and not txn_out->accounts.cnt. */
-  FD_TEST( runtime->accounts.executable_cnt+executable_acquire_cnt<=MAX_TX_ACCOUNT_LOCKS );
-  fd_acc_t * acquire_base = &runtime->accounts.executable[ runtime->accounts.executable_cnt ];
-  fd_accdb_acquire_b( runtime->accdb, bank->parent_accdb_fork_id, acquire_cnt, executable_acquire_cnt, pubkeys, acquire_base );
-  int acquired_from_parent = bank->parent_accdb_fork_id.val!=bank->accdb_fork_id.val;
-  for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-    ushort exe_idx = executable_acquire_idx[ i ];
-    txn_out->accounts.executable[ exe_idx ]             = &acquire_base[ i ];
-    txn_out->accounts.executable_from_parent[ exe_idx ] = acquired_from_parent;
-    int   pd  = 0;
-    ulong len = ULONG_MAX;
-    ulong lamports = 0UL;
-    fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, pubkeys[ i ], &pd, &len, &lamports );
-    if( FD_UNLIKELY( txn_in->bundle.is_bundle && runtime->bundle && runtime->bundle->cnt ) ) {
-      fd_bundle_overlay_entry_t * ent = fd_runtime_bundle_overlay_find( runtime, &programdata_keys[ i ] );
-      if( FD_UNLIKELY( ent ) ) {
-        fd_acc_t * pd_acc = &acquire_base[ i ];
-        apply_bundle_overlay( runtime->bundle, ent, pd_acc, 0 );
-        txn_out->accounts.executable_from_parent[ exe_idx ] = 0;
-        pd      |= ent->pd_write;
-        len      = pd_acc->data_len;
-        lamports = pd_acc->lamports;
-      }
-    }
-    txn_out->accounts.executable_pd_write[ exe_idx ]     = pd;
-    txn_out->accounts.executable_cur_len[ exe_idx ]      = len;
-    txn_out->accounts.executable_cur_lamports[ exe_idx ] = lamports;
-  }
-  runtime->accounts.executable_cnt += executable_acquire_cnt;
-
 
   txn_out->accounts.is_setup         = 1;
   txn_out->accounts.nonce_idx_in_txn = ULONG_MAX;
-  txn_out->accounts.executable_cnt   = executable_account_cnt;
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 

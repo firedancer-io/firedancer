@@ -154,6 +154,26 @@ fd_progcache_leave( fd_progcache_t *        cache,
    It is the caller's responsibility to release the returned record with
    fd_progcache_rec_close. */
 
+/* fd_progcache_try_pull queries progcache from metadata only (no ELF
+   bytes needed).  Returns a read-locked record on hit or NULL on miss.
+   On miss, the caller fetches full account bytes and calls
+   fd_progcache_fill. */
+
+fd_progcache_rec_t * /* read locked */
+fd_progcache_try_pull( fd_progcache_t *           cache,
+                       fd_progcache_fork_id_t     fork_id,
+                       fd_pubkey_t const *        prog_addr,
+                       fd_prog_load_env_t const * env,
+                       fd_prog_info_t const *     info );
+
+fd_progcache_rec_t * /* read locked */
+fd_progcache_fill( fd_progcache_t *           cache,
+                   fd_progcache_fork_id_t     fork_id,
+                   fd_pubkey_t const *        prog_addr,
+                   fd_prog_load_env_t const * env,
+                   fd_prog_info_t const *     info,
+                   uchar const *              full_bytes );
+
 fd_progcache_rec_t * /* read locked */
 fd_progcache_pull( fd_progcache_t *           cache,
                    fd_progcache_fork_id_t     fork_id,

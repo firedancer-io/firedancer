@@ -29,6 +29,14 @@ struct fd_prog_info {
 typedef struct fd_prog_info fd_prog_info_t;
 
 fd_prog_info_t *
+fd_prog_info_from_meta( fd_prog_info_t * out,
+                        uchar const      pubkey[ 32 ],
+                        uchar const      owner[ 32 ],
+                        uchar const *    data_prefix,
+                        ulong            prefix_len,
+                        ulong            full_data_len );
+
+fd_prog_info_t *
 fd_prog_info( fd_prog_info_t * out,
               fd_acc_t const * acc );
 

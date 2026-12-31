@@ -363,12 +363,12 @@ static insert_params_t *
 insert_params( insert_params_t *          p,
                fd_pubkey_t const *        prog_addr,
                fd_prog_load_env_t const * env,
-               fd_acc_t const *           prog_ro,
+               uchar const *              full_bytes,
                fd_prog_info_t const *     info ) {
   memset( p, 0, sizeof(insert_params_t) );
 
   /* Derive executable info */
-  uchar const * bin    = (uchar const *)prog_ro->data + info->elf_off;
+  uchar const * bin    = full_bytes + info->elf_off;
   ulong         bin_sz = info->elf_sz;
 
   /* Pre-flight checks, determine required buffer size */
@@ -555,35 +555,58 @@ fd_progcache_insert( fd_progcache_t *        cache,
 }
 
 fd_progcache_rec_t * /* read locked */
+fd_progcache_try_pull( fd_progcache_t *           cache,
+                       fd_progcache_fork_id_t     fork_id,
+                       fd_pubkey_t const *        prog_addr,
+                       fd_prog_load_env_t const * env,
+                       fd_prog_info_t const *     info ) {
+  if( FD_UNLIKELY( !cache || !cache->join->shmem ) ) FD_LOG_CRIT(( "NULL progcache" ));
+  long dt = -fd_tickcount();
+  fd_progcache_load_fork( cache, fork_id );
+  cache->metrics->lookup_cnt++;
+
+  fd_progcache_rec_t * found_rec =
+      fd_progcache_query( cache, prog_addr, env->feature_slot, info->deploy_slot );
+  if( FD_LIKELY( found_rec ) ) {
+    cache->metrics->hit_cnt++;
+    fd_prog_state_touch( cache->join->rec.ele, (ulong)( found_rec - cache->join->rec.ele ) );
+    progcache_metric_per_class( cache->metrics->hit_per_class, found_rec->size_class );
+  }
+  dt += fd_tickcount();
+  cache->metrics->cum_pull_ticks += (ulong)dt;
+  return found_rec;
+}
+
+fd_progcache_rec_t * /* read locked */
+fd_progcache_fill( fd_progcache_t *           cache,
+                   fd_progcache_fork_id_t     fork_id,
+                   fd_pubkey_t const *        prog_addr,
+                   fd_prog_load_env_t const * env,
+                   fd_prog_info_t const *     info,
+                   uchar const *              full_bytes ) {
+  if( FD_UNLIKELY( !cache || !cache->join->shmem ) ) FD_LOG_CRIT(( "NULL progcache" ));
+  long dt = -fd_tickcount();
+  fd_progcache_load_fork( cache, fork_id );
+  cache->metrics->miss_cnt++;
+  insert_params_t insert[1];
+  fd_progcache_rec_t * rec = fd_progcache_insert( cache, insert_params( insert, prog_addr, env, full_bytes, info ) );
+  dt += fd_tickcount();
+  cache->metrics->cum_pull_ticks += (ulong)dt;
+  return rec;
+}
+
+fd_progcache_rec_t * /* read locked */
 fd_progcache_pull( fd_progcache_t *           cache,
                    fd_progcache_fork_id_t     fork_id,
                    fd_pubkey_t const *        prog_addr,
                    fd_prog_load_env_t const * env,
                    fd_acc_t const *           prog_ro ) {
   if( FD_UNLIKELY( !cache || !cache->join->shmem ) ) FD_LOG_CRIT(( "NULL progcache" ));
-  long dt = -fd_tickcount();
-  fd_progcache_load_fork( cache, fork_id );
-  cache->metrics->lookup_cnt++;
-
   fd_prog_info_t info[1];
   if( FD_UNLIKELY( !fd_prog_info( info, prog_ro ) ) ) return NULL;
-
-  fd_progcache_rec_t * found_rec =
-      fd_progcache_query( cache, prog_addr, env->feature_slot, info->deploy_slot );
-  if( FD_LIKELY( found_rec ) ) {
-    cache->metrics->hit_cnt++;
-    /* Mark the record as recently accessed for CLOCK replacement */
-    fd_prog_state_touch( cache->join->rec.ele, (ulong)( found_rec - cache->join->rec.ele ) );
-    progcache_metric_per_class( cache->metrics->hit_per_class, found_rec->size_class );
-  } else {
-    cache->metrics->miss_cnt++;
-    insert_params_t insert[1];
-    found_rec = fd_progcache_insert( cache, insert_params( insert, prog_addr, env, prog_ro, info ) );
-  }
-
-  dt += fd_tickcount();
-  cache->metrics->cum_pull_ticks += (ulong)dt;
-  return found_rec;
+  fd_progcache_rec_t * rec = fd_progcache_try_pull( cache, fork_id, prog_addr, env, info );
+  if( FD_LIKELY( rec ) ) return rec;
+  return fd_progcache_fill( cache, fork_id, prog_addr, env, info, prog_ro->data );
 }
 
 static void

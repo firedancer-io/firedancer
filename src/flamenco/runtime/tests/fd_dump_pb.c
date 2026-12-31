@@ -993,7 +993,7 @@ create_instr_context_protobuf_from_instructions( fd_exec_test_instr_context_t * 
 
   /* Accounts */
   instr_context->accounts_count = (uint) txn_out->accounts.cnt;
-  instr_context->accounts = fd_spad_alloc( spad, alignof(fd_exec_test_acct_state_t), (instr_context->accounts_count + num_sysvar_entries + txn_out->accounts.executable_cnt) * sizeof(fd_exec_test_acct_state_t));
+  instr_context->accounts = fd_spad_alloc( spad, alignof(fd_exec_test_acct_state_t), (instr_context->accounts_count + num_sysvar_entries + txn_out->accounts.pd_cnt) * sizeof(fd_exec_test_acct_state_t));
   for( ulong i = 0; i < txn_out->accounts.cnt; i++ ) {
     // Copy account information over
     fd_exec_test_acct_state_t * output_account = &instr_context->accounts[i];
@@ -1025,18 +1025,35 @@ create_instr_context_protobuf_from_instructions( fd_exec_test_instr_context_t * 
   }
 
   /* Add executable accounts */
-  for( ulong i = 0; i < txn_out->accounts.executable_cnt; i++ ) {
-    // Make sure the account doesn't exist in the output accounts yet
-    fd_acc_t const * ro = txn_out->accounts.executable[i];
-    bool account_exists = false;
-    for( ulong j = 0; j < instr_context->accounts_count; j++ ) {
-      if( 0 == memcmp( instr_context->accounts[j].address, ro->pubkey, sizeof(fd_pubkey_t) ) ) {
-        account_exists = true;
-        break;
+  for( ushort i = 0; i < txn_out->accounts.pd_cnt; i++ ) {
+    fd_txn_pd_t const * pd = &txn_out->accounts.pd[ i ];
+    if( pd->source==FD_TXN_PD_SRC_NONE ) continue;
+    if( account_already_dumped( instr_context->accounts, instr_context->accounts_count, &pd->key ) ) continue;
+
+    fd_acc_t tmp = {0};
+    fd_acc_t const * ro = NULL;
+    if( pd->source==FD_TXN_PD_SRC_FIXTURE ) {
+      ro = pd->fixture;
+    } else if( pd->source==FD_TXN_PD_SRC_OVERLAY ) {
+      fd_bundle_overlay_entry_t const * ent = pd->overlay;
+      if( ent && ent->lamports ) {
+        fd_memcpy( tmp.pubkey, pd->key.uc, 32UL );
+        fd_memcpy( tmp.owner,  ent->owner, 32UL );
+        tmp.lamports   = ent->lamports;
+        tmp.executable = ent->executable;
+        tmp.data_len   = ent->data_len;
+        tmp.data       = ent->data_len ? (runtime->bundle->buf + ent->data_off) : NULL;
+        ro             = &tmp;
       }
+    } else {
+      fd_accdb_fork_id_t read_fork = ( pd->source==FD_TXN_PD_SRC_PARENT ) ? bank->parent_accdb_fork_id : bank->accdb_fork_id;
+      fd_memcpy( tmp.pubkey, pd->key.uc, 32UL );
+      tmp.data = sysvar_data;
+      fd_accdb_read_one_nocache( runtime->accdb, read_fork, pd->key.uc,
+                                 &tmp.lamports, &tmp.executable, tmp.owner, tmp.data, &tmp.data_len );
+      if( tmp.lamports ) ro = &tmp;
     }
-    // Copy it into output
-    if( !account_exists ) {
+    if( ro ) {
       fd_exec_test_acct_state_t * output_account = &instr_context->accounts[instr_context->accounts_count++];
       dump_account_state( ro, output_account, spad );
     }
