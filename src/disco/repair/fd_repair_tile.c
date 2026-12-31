@@ -720,10 +720,13 @@ handle_replay( fd_repair_tile_t * ctx,
     fd_repair_blk_dead( ctx->repair, dead->slot, fd_type_pun_const( &dead->block_id ), dead->latest_fec_idx );
     break;
   }
-  case REPLAY_SIG_MISSING_FEC:
+  case REPLAY_SIG_MISSING_FEC: {
+    fd_replay_missing_fec_t const * missing = (fd_replay_missing_fec_t const *)fd_type_pun_const( chunk );
     ctx->metrics->replay_missing_fec++;
-    ctx->repair->reconsume = 1;
+    ctx->repair->reconsume      = 1;
+    ctx->repair->reconsume_root = missing->root;
     break;
+  }
   default: FD_LOG_ERR(( "unhandled replay sig %lu", sig ));
   }
 }
@@ -1385,7 +1388,7 @@ during_frag( fd_repair_tile_t * ctx,
     memcpy( ctx->sign_buf, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ), FD_ED25519_SIG_SZ );
     break;
   case IN_KIND_REPLAY:
-    if( FD_UNLIKELY( sz!=0UL && ( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>sizeof(ctx->replay_buf) ) ) ) { /* a missing FEC has no payload */
+    if( FD_UNLIKELY( sz!=0UL && ( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>sizeof(ctx->replay_buf) ) ) ) {
       FD_LOG_ERR(( "chunk %lu sz %lu from in_kind %d out of bounds, chunk0 %lu wmark %lu",
                    chunk, sz, ctx->in_kind[ in_idx ], ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
     }

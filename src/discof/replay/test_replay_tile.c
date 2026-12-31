@@ -3694,6 +3694,21 @@ test_process_rotor_fec_skip_replayed( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_process_rotor_fec_skip_replayed" ));
 }
 
+/* check_missing_fec checks replay_out frag seq is a MISSING_FEC naming
+   the notified root (root_slot, root). */
+
+static void
+check_missing_fec( fd_replay_tile_t * ctx,
+                   ulong              seq,
+                   ulong              root_slot,
+                   fd_hash_t const *  root ) {
+  ulong                  out_idx = ctx->replay_out->idx;
+  fd_frag_meta_t const * m       = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
+  FD_TEST( m->sig==REPLAY_SIG_MISSING_FEC && m->sz==sizeof(fd_replay_missing_fec_t) );
+  fd_replay_missing_fec_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
+  FD_TEST( msg->root.slot==root_slot && !memcmp( msg->root.hash.uc, root->uc, sizeof(fd_hash_t) ) );
+}
+
 /* Exercises the drain_rotor_fecs gate in the REPAIR_SIG_FEC
    handler: a bank eviction breaks the replayable FEC chain, so on the
    first un-replayable FEC (parent absent from block_id_map ->
@@ -3720,8 +3735,7 @@ test_drain_rotor_fecs( fd_wksp_t * wksp ) {
   FD_TEST( r==0 );                                  /* consumed */
   FD_TEST( ctx->drain_rotor_fecs==1 );              /* entered drain */
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );   /* one publish */
-  fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
-  FD_TEST( m->sig==REPLAY_SIG_MISSING_FEC );
+  check_missing_fec( ctx, seq0, ctx->notified_root_slot, &ctx->notified_root ); /* under the notified root */
 
   /* Step 2: another un-replayable FEC while draining -> ignored, no
      re-notify, still draining. */
@@ -3848,6 +3862,46 @@ test_drain_rotor_fecs_skip_wait_reentry( fd_wksp_t * wksp ) {
   FD_TEST( m->sig==REPLAY_SIG_MISSING_FEC );
 
   FD_LOG_NOTICE(( "pass: test_drain_rotor_fecs_skip_wait_reentry" ));
+}
+
+/* While draining, replay notifies a new root (sched finished queued
+   blocks).  Repair may have spent the last MISSING_FEC on a fork that
+   root abandoned, so the notify asks again under it, after the
+   ROOT_ADVANCED.  A notify outside drain and a repeat notify send no
+   MISSING_FEC (nor do DROPs while draining, see test_drain_rotor_fecs). */
+static void
+test_drain_rotor_fecs_root_moved( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t   root_id = { .ul = { 100UL } };
+  fd_hash_t   id1     = { .ul = { 201UL } };
+  fd_hash_t   id2     = { .ul = { 202UL } };
+  fd_bank_t * root    = setup_rooting_ctx( ctx, wksp, &root_id );
+  fd_bank_t * b1      = add_block( ctx, root, 1UL, &id1 );
+  fd_bank_t * b2      = add_block( ctx, b1,   2UL, &id2 );
+
+  ulong out_idx = ctx->replay_out->idx;
+  ulong seq0    = test_stem_seqs[ out_idx ];
+
+  ctx->consensus_root      = id1;                   /* not draining: the root alone */
+  ctx->consensus_root_slot = 1UL;
+  FD_TEST( try_notify_consensus_root( ctx, test_stem ) );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );
+
+  ctx->drain_rotor_fecs = 1;                        /* a bank eviction started a drain */
+
+  ctx->consensus_root     = id2;                   /* replay roots slot 2 while draining */
+  ctx->consensus_root_slot = 2UL;
+  FD_TEST( try_notify_consensus_root( ctx, test_stem ) );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0+3UL );
+  fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0+1UL, test_stem_depths[ out_idx ] );
+  FD_TEST( m->sig==REPLAY_SIG_ROOT_ADVANCED );
+  check_missing_fec( ctx, seq0+2UL, 2UL, &id2 );
+  FD_TEST( ctx->notified_root_bank==b2 );
+
+  FD_TEST( !try_notify_consensus_root( ctx, test_stem ) ); /* same root: nothing */
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0+3UL );
+
+  FD_LOG_NOTICE(( "pass: test_drain_rotor_fecs_root_moved" ));
 }
 
 /* setup_ag_root registers the root bank as a resolvable parent keyed
@@ -5866,6 +5920,36 @@ test_wfs_shred_version_deferral( void ) {
   FD_LOG_NOTICE(( "pass: test_wfs_shred_version_deferral" ));
 }
 
+/* A leader bank is the one bank not taken by an OK FEC, so taking it
+   while draining could starve the redelivery replay asked for, which
+   would then DROP silently.  Becoming leader leaves drain, and the next
+   DROP enters it again and asks again, once. */
+
+static void
+test_drain_rotor_fecs_leader_bank( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  ulong out_idx = ctx->replay_out->idx;
+
+  ctx->drain_rotor_fecs = 1;                        /* a redelivery is in flight */
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( ctx->is_leader && ctx->leader_bank && !ctx->drain_rotor_fecs );
+
+  ulong     seq1       = test_stem_seqs[ out_idx ];
+  fd_hash_t parent_bid = { .ul = { 0xF00DUL } };    /* not held: DROP */
+  fd_hash_t mr1        = { .ul = { 301UL } };
+  fd_hash_t mr2        = { .ul = { 302UL } };
+  FD_TEST( !deliver_rotor_fec( ctx, 7UL, 0U, 6UL, &parent_bid, &mr1, 0, 0 ) );
+  FD_TEST( ctx->drain_rotor_fecs && test_stem_seqs[ out_idx ]==seq1+1UL );
+  check_missing_fec( ctx, seq1, ctx->notified_root_slot, &ctx->notified_root );
+  FD_TEST( !deliver_rotor_fec( ctx, 8UL, 0U, 7UL, &parent_bid, &mr2, 0, 0 ) ); /* draining again: no second ask */
+  FD_TEST( ctx->drain_rotor_fecs && test_stem_seqs[ out_idx ]==seq1+1UL );
+
+  FD_LOG_NOTICE(( "pass: test_drain_rotor_fecs_leader_bank" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -5919,6 +6003,8 @@ main( int     argc,
   test_slot_completed_keeps_leader_sentinel( wksp ); fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs_skip_wait_reentry( wksp );  fd_wksp_reset( wksp, 42U );
+  test_drain_rotor_fecs_root_moved( wksp );         fd_wksp_reset( wksp, 42U );
+  test_drain_rotor_fecs_leader_bank( wksp );        fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_skip_replayed( wksp );     fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_update_parent_prefix( wksp ); fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_optimistic_bank( wksp, 0 ); fd_wksp_reset( wksp, 42U );
