@@ -257,8 +257,8 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   runtime->instr.stack_sz          = 0;
   runtime->instr.trace_length      = 0;
   runtime->instr.current_idx       = 0;
-  runtime->accounts.executable_cnt = 0;
   runtime->accounts.account_cnt    = 0;
+  fd_runtime_pd_hdr_cache_clear( runtime );
   fd_runtime_set_bundle_overlay( runtime, bundle_overlay );
   fd_memset( &runtime->log,     0, sizeof(runtime->log)     );
   fd_memset( &runtime->metrics, 0, sizeof(runtime->metrics) );
@@ -512,6 +512,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   fd_txncache_reset( mini->txncache );
   fd_banks_clear   ( mini->banks    );
   mini->runtime->sysvar_bank_seq = 0UL; /* fd_banks_clear recycles bank_seq */
+  fd_runtime_pd_hdr_cache_clear( mini->runtime );
 
   fd_bank_t * bank = fd_banks_init_bank( mini->banks );
   FD_TEST( bank );

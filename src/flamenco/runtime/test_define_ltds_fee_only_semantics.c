@@ -548,8 +548,8 @@ test_on_programdata_limit_exceeded( fd_svm_mini_t * mini ) {
   FD_TEST( txn_out->err.is_fees_only );
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
   FD_TEST( txn_out->details.loaded_accounts_data_size==(ulong)limit );
-  FD_TEST( txn_out->accounts.executable_cnt==0UL );
-  FD_TEST( txn_out->accounts.executable_skipped_cnt==1 );
+  FD_TEST( txn_out->accounts.pd_cnt==1 );
+  FD_TEST( txn_out->accounts.pd[0].cur_live && txn_out->accounts.pd[0].cur_len==5000U );
 }
 
 int

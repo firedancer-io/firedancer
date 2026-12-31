@@ -68,7 +68,7 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
      1800UL,  /* class 4: p99  ~1.0K, needs headroom for pre-evict to keep up */
       512UL,  /* class 5: p99    ~66, was wastefully sized at 1.3K */
       704UL,  /* class 6: p99   ~212 */
-      544UL,  /* class 7: p99   ~179; staging covered by the class minimum */
+      320UL,  /* class 7: implicit BPF ProgramData lives in progcache, not C7 */
   };
 
   ulong slot_sz_sum = ( fd_accdb_cache_slot_sz[ 0UL ] +
@@ -85,9 +85,9 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
      "budget too small" check below misbehave (a wrapped small value
      would pass the check and yield bogus class counts).
 
-     We use (3UL*slot_sz_sum) here because the largest size class can
-     get up to 3 x acquire_acct_max slots (for staging). */
-  if( FD_UNLIKELY( acquire_acct_max>ULONG_MAX/(3UL*slot_sz_sum) ) ) {
+     We use (2UL*slot_sz_sum) here because the largest size class can
+     get up to 2 x acquire_acct_max slots (read + staging). */
+  if( FD_UNLIKELY( acquire_acct_max>ULONG_MAX/(2UL*slot_sz_sum) ) ) {
     FD_LOG_WARNING(( "acquire_acct_max %lu too large (overflows minimum cost)", acquire_acct_max ));
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) class_cnt[ c ] = 0UL;
     return 0;

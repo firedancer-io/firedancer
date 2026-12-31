@@ -363,12 +363,12 @@ static insert_params_t *
 insert_params( insert_params_t *          p,
                fd_pubkey_t const *        prog_addr,
                fd_prog_load_env_t const * env,
-               fd_acc_t const *           prog_ro,
+               uchar const *              full_bytes,
                fd_prog_info_t const *     info ) {
   memset( p, 0, sizeof(insert_params_t) );
 
   /* Derive executable info */
-  uchar const * bin    = (uchar const *)prog_ro->data + info->elf_off;
+  uchar const * bin    = full_bytes + info->elf_off;
   ulong         bin_sz = info->elf_sz;
 
   /* Pre-flight checks, determine required buffer size */
@@ -555,18 +555,18 @@ fd_progcache_insert( fd_progcache_t *        cache,
 }
 
 fd_progcache_rec_t * /* read locked */
-fd_progcache_pull( fd_progcache_t *           cache,
-                   fd_progcache_fork_id_t     fork_id,
-                   fd_pubkey_t const *        prog_addr,
-                   fd_prog_load_env_t const * env,
-                   fd_acc_t const *           prog_ro ) {
+fd_progcache_pull_lazy( fd_progcache_t *           cache,
+                        fd_progcache_fork_id_t     fork_id,
+                        fd_pubkey_t const *        prog_addr,
+                        fd_prog_load_env_t const * env,
+                        fd_prog_info_t const *     info,
+                        uchar const *              full_bytes,
+                        fd_prog_fetch_fn           fetch,
+                        void *                     fetch_ctx ) {
   if( FD_UNLIKELY( !cache || !cache->join->shmem ) ) FD_LOG_CRIT(( "NULL progcache" ));
   long dt = -fd_tickcount();
   fd_progcache_load_fork( cache, fork_id );
   cache->metrics->lookup_cnt++;
-
-  fd_prog_info_t info[1];
-  if( FD_UNLIKELY( !fd_prog_info( info, prog_ro ) ) ) return NULL;
 
   fd_progcache_rec_t * found_rec =
       fd_progcache_query( cache, prog_addr, env->feature_slot, info->deploy_slot );
@@ -576,14 +576,35 @@ fd_progcache_pull( fd_progcache_t *           cache,
     fd_prog_state_touch( cache->join->rec.ele, (ulong)( found_rec - cache->join->rec.ele ) );
     progcache_metric_per_class( cache->metrics->hit_per_class, found_rec->size_class );
   } else {
+    if( !full_bytes ) {
+      ulong fetched_len = 0UL;
+      full_bytes = fetch ? fetch( fetch_ctx, &fetched_len ) : NULL;
+      if( FD_UNLIKELY( !full_bytes || fetched_len!=info->elf_off+info->elf_sz ) ) {
+        dt += fd_tickcount();
+        cache->metrics->cum_pull_ticks += (ulong)dt;
+        return NULL;
+      }
+    }
     cache->metrics->miss_cnt++;
     insert_params_t insert[1];
-    found_rec = fd_progcache_insert( cache, insert_params( insert, prog_addr, env, prog_ro, info ) );
+    found_rec = fd_progcache_insert( cache, insert_params( insert, prog_addr, env, full_bytes, info ) );
   }
 
   dt += fd_tickcount();
   cache->metrics->cum_pull_ticks += (ulong)dt;
   return found_rec;
+}
+
+fd_progcache_rec_t * /* read locked */
+fd_progcache_pull( fd_progcache_t *           cache,
+                   fd_progcache_fork_id_t     fork_id,
+                   fd_pubkey_t const *        prog_addr,
+                   fd_prog_load_env_t const * env,
+                   fd_acc_t const *           prog_ro ) {
+  if( FD_UNLIKELY( !cache || !cache->join->shmem ) ) FD_LOG_CRIT(( "NULL progcache" ));
+  fd_prog_info_t info[1];
+  if( FD_UNLIKELY( !fd_prog_info( info, prog_ro ) ) ) return NULL;
+  return fd_progcache_pull_lazy( cache, fork_id, prog_addr, env, info, prog_ro->data, NULL, NULL );
 }
 
 static void

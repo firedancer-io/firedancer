@@ -632,9 +632,18 @@ pd_fields_capture( pd_fields_t * f, fd_txn_out_t const * o ) {
   f->loaded_sz = o->details.loaded_accounts_data_size;
   f->txn_err   = o->err.txn_err;
   f->exec_err  = o->err.exec_err;
-  f->exe_cnt   = o->accounts.executable_cnt;
-  f->skip_cnt  = o->accounts.executable_skipped_cnt;
-  f->skip_len  = f->skip_cnt ? o->accounts.executable_skipped_len[0] : ULONG_MAX;
+  f->exe_cnt   = 0UL;
+  f->skip_cnt  = 0UL;
+  f->skip_len  = ULONG_MAX;
+  for( ushort i=0; i<o->accounts.pd_cnt; i++ ) {
+    fd_txn_pd_t const * pd = &o->accounts.pd[ i ];
+    if( pd->source!=FD_TXN_PD_SRC_NONE ) {
+      f->exe_cnt++;
+    } else if( pd->cur_live ) {
+      if( !f->skip_cnt ) f->skip_len = pd->cur_len;
+      f->skip_cnt++;
+    }
+  }
 }
 
 /* pd_fields_assert_same requires the same answer by the same route.

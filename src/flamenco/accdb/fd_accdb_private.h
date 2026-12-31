@@ -515,8 +515,8 @@ packed_partition_file_offset( accdb_offset_t const * offset,
    ring the accdb tile fills with lines it freed. */
 #define FD_ACCDB_RING_N (1024UL)
 
-/* Hazard list capacity: an acquire_a plus an acquire_b. */
-#define FD_ACCDB_HAZARD_MAX (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
+/* Hazard list capacity: one single-phase acquire. */
+#define FD_ACCDB_HAZARD_MAX (FD_ACCDB_MAX_ACQUIRE_CNT)
 
 /* fd_accdb_ring_t is one join's ring of free line hints for one class
    (fd_accdb.c "Free lines").  An empty slot reads INVAL: the accdb tile

@@ -155,9 +155,9 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   if( FD_UNLIKELY( !runner->runtime ) ) goto bail2;
   runner->bundle_overlay = fd_wksp_alloc_laddr( wksp, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t), wksp_tag );
   if( FD_UNLIKELY( !runner->bundle_overlay ) ) goto bail2;
-  runner->runtime->accounts.executable_cnt = 0UL;
-  runner->runtime->accounts.account_cnt    = 0UL;
-  runner->runtime->sysvar_bank_seq         = 0UL;
+  runner->runtime->accounts.account_cnt = 0UL;
+  runner->runtime->sysvar_bank_seq      = 0UL;
+  fd_runtime_pd_hdr_cache_clear( runner->runtime );
   fd_runtime_set_bundle_overlay( runner->runtime, runner->bundle_overlay );
   runner->runtime_stack = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(), fd_runtime_stack_footprint( 2048UL, 2048UL, 2048UL ), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime_stack ) ) goto bail2;

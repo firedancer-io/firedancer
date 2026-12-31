@@ -614,8 +614,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->runtime->log.txn_dump_ctx         = ctx->txn_dump_ctx;
   ctx->runtime->fuzz.enabled             = 0;
   ctx->runtime->fuzz.reclaim_accounts    = 0;
-  ctx->runtime->accounts.executable_cnt  = 0UL;
   ctx->runtime->accounts.account_cnt     = 0UL;
+  fd_runtime_pd_hdr_cache_clear( ctx->runtime );
   fd_runtime_set_bundle_overlay( ctx->runtime, NULL );
 
   memset( &ctx->metrics,          0, sizeof(ctx->metrics)          );

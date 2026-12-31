@@ -423,22 +423,6 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   int *                 writable,
                   fd_acc_t *            out_accs );
 
-void
-fd_accdb_acquire_a( fd_accdb_t *          accdb,
-                    fd_accdb_fork_id_t    fork_id,
-                    ulong                 pubkeys_cnt,
-                    uchar const * const * pubkeys,
-                    int *                 writable,
-                    fd_acc_t *            out_accs );
-
-void
-fd_accdb_acquire_b( fd_accdb_t *          accdb,
-                    fd_accdb_fork_id_t    fork_id,
-                    ulong                 reserved_cnt,
-                    ulong                 pubkeys_cnt,
-                    uchar const * const * pubkeys,
-                    fd_acc_t *            out_accs );
-
 /* fd_accdb_release releases previously acquired accounts back to the
    cache, and if any of the released writable accounts have their commit
    bit set, the cache will write the changes back to the database.  The
@@ -446,36 +430,17 @@ fd_accdb_acquire_b( fd_accdb_t *          accdb,
    acquired and not yet released, and that the pubkeys in the accs
    match the pubkeys of the acquired accounts.  Release the complete set
    from one acquire on the same joiner; do not split or combine sets.
-   Use fd_accdb_release_ab for a two-phase acquire.  The fork that each
-   acc refers to must still exist (not yet purged or advanced past) at
-   the time of release.  This
-   includes forks that would be implicitly purged by a concurrent
-   advance_root on a sibling — the caller must ensure advance_root
-   is not called until all releases on affected forks have completed.
-   Releasing accounts for a fork that has been purged or recycled is
-   undefined behavior. */
+   The fork that each acc refers to must still exist (not yet purged or
+   advanced past) at the time of release.  This includes forks that
+   would be implicitly purged by a concurrent advance_root on a sibling
+   — the caller must ensure advance_root is not called until all
+   releases on affected forks have completed.  Releasing accounts for a
+   fork that has been purged or recycled is undefined behavior. */
 
 void
 fd_accdb_release( fd_accdb_t * accdb,
                   ulong        accs_cnt,
                   fd_acc_t *   accs );
-
-/* fd_accdb_release_a abandons a two-phase acquire after
-   fd_accdb_acquire_a, without calling fd_accdb_acquire_b.  It releases
-   the accounts acquired by fd_accdb_acquire_a and gives back the
-   reservations made for programdata. */
-
-void
-fd_accdb_release_a( fd_accdb_t * accdb,
-                    ulong        accs_cnt,
-                    fd_acc_t *   accs );
-
-void
-fd_accdb_release_ab( fd_accdb_t * accdb,
-                     ulong        accs_cnt,
-                     fd_acc_t *   accs,
-                     ulong        execs_cnt,
-                     fd_acc_t *   execs );
 
 fd_acc_t
 fd_accdb_read_one( fd_accdb_t *       accdb,
@@ -528,6 +493,37 @@ fd_accdb_exists( fd_accdb_t *       accdb,
 
    Full join only. */
 
+/* fd_accdb_pd_meta_t holds current-fork and parent-fork metadata for a
+   single ProgramData pubkey returned by fd_accdb_probe_pd_batch. */
+
+struct fd_accdb_pd_meta {
+  uint  cur_len;
+  uint  parent_gen; /* accmeta->key.generation of parent_fork's version */
+  uchar cur_live;
+  uchar parent_live;
+  uchar pd_write;
+};
+typedef struct fd_accdb_pd_meta fd_accdb_pd_meta_t;
+
+/* fd_accdb_probe_pd_batch resolves current-fork and parent-fork
+   metadata for cnt deduplicated pubkeys in a single epoch/prefetch
+   pass.  cur_fork and parent_fork must both be live, with parent_fork
+   either equal to cur_fork or an ancestor of it.  cur_live/cur_len
+   report the newest visible version on cur_fork; pd_write is its sticky
+   pd_write flag iff written on cur_fork itself (even if lamports==0);
+   parent_live/parent_gen report the newest visible version on
+   parent_fork.  As with fd_accdb_probe_pd_this_fork, lamports and
+   data_len are not read atomically across a concurrent same-fork
+   overwrite.  Full join only. */
+
+void
+fd_accdb_probe_pd_batch( fd_accdb_t *         accdb,
+                         fd_accdb_fork_id_t   cur_fork,
+                         fd_accdb_fork_id_t   parent_fork,
+                         ulong                cnt,
+                         fd_pubkey_t const *  pubkeys,
+                         fd_accdb_pd_meta_t * out );
+
 int
 fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
                              fd_accdb_fork_id_t fork_id,
@@ -574,6 +570,21 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
 #define FD_ACCDB_READ_ONE_NOCACHE_MISS  (0)
 #define FD_ACCDB_READ_ONE_NOCACHE_CACHE (1)
 #define FD_ACCDB_READ_ONE_NOCACHE_DISK  (2)
+
+/* fd_accdb_read_one_prefix behaves like fd_accdb_read_one_nocache, but
+   copies at most out_data_cap bytes into out_data (if non-NULL) while
+   still returning the full account data length in *out_data_len. */
+
+int
+fd_accdb_read_one_prefix( fd_accdb_t *       accdb,
+                          fd_accdb_fork_id_t fork_id,
+                          uchar const *      pubkey,
+                          ulong *            out_lamports,
+                          int *              out_executable,
+                          uchar *            out_owner,
+                          uchar *            out_data,
+                          ulong              out_data_cap,
+                          ulong *            out_data_len );
 
 int
 fd_accdb_read_one_nocache( fd_accdb_t *       accdb,

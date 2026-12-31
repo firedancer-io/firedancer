@@ -847,8 +847,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->runtime->log.log_collector        = ctx->log_collector;
   ctx->runtime->fuzz.enabled             = 0;
   ctx->runtime->fuzz.reclaim_accounts    = 0;
-  ctx->runtime->accounts.executable_cnt  = 0UL;
   ctx->runtime->accounts.account_cnt     = 0UL;
+  fd_runtime_pd_hdr_cache_clear( ctx->runtime );
   fd_runtime_set_bundle_overlay( ctx->runtime, bundle_overlay );
 
   ulong banks_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "banks" );

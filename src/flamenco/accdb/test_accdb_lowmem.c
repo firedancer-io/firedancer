@@ -609,6 +609,198 @@ test_incr_race( int lowmem ) {
   teardown( race_accdb[ 0 ], race_fd );
 }
 
+/* test_pd_probe_and_prefix verifies Plan 3's fd_accdb_probe_pd_batch
+   and fd_accdb_read_one_prefix under U+L lowmem mode across DISK,
+   RESIDENT, unrooted U over rooted L, and upgrade -> root -> evict ->
+   re-probe -> re-promote cycles (verifying parent_gen monotonicity and
+   prefix capping on L-only DISK records). */
+
+static int
+loc_is_disk( int fd, uchar const pk[ 32 ] ) {
+  fd_accdb_loc_t loc[1];
+  fd_accdb_loc_init( loc, (uchar *)g_shmem + g_shmem->loc_off, g_shmem->loc_bkt_cnt, g_shmem->seed+3UL );
+  fd_accdb_loc_key_t k = fd_accdb_loc_key( loc, pk );
+  fd_accdb_loc_iter_t it[1];
+  for( ulong * s=fd_accdb_loc_iter_init( loc, k, it ); s; s=fd_accdb_loc_iter_next( loc, it ) ) {
+    ulong w = FD_VOLATILE_CONST( *s );
+    if( w==FD_ACCDB_LOC_FREE || fd_accdb_loc_slot_resident( w ) ) continue;
+    uchar disk_pk[ 32 ];
+    FD_TEST( pread( fd, disk_pk, 32UL, (long)fd_accdb_loc_slot_off( w ) )==32L );
+    if( !memcmp( disk_pk, pk, 32UL ) ) return 1;
+  }
+  return 0;
+}
+
+static void
+evict_until_disk( fd_accdb_t * accdb, int fd, fd_accdb_fork_id_t * root, uchar const target_pk[ 32 ], ulong base_id ) {
+  /* Churn 200 KiB (class-6) accounts across rooted forks in 32-account
+     batches (<10% of R=512 so we never outrun single-threaded bg()) until
+     target_pk has been written back and evicted from R back to L DISK. */
+  for( ulong s=0UL; s<64UL && !loc_is_disk( fd, target_pk ); s++ ) {
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, *root );
+    for( ulong k=0UL; k<32UL; k++ ) {
+      uchar pk[ 32 ]; key_of( base_id + s*32UL + k, pk );
+      uchar const * pks[1] = { pk }; int wr[1] = { 1 }; fd_acc_t acc[1] = {0};
+      fd_accdb_acquire( accdb, f, 1UL, pks, wr, acc );
+      acc[0].lamports = 500UL + s*32UL + k; acc[0].data_len = 200000UL; acc[0].commit = 1;
+      fd_memset( acc[0].owner, 0x55, 32UL );
+      fd_memset( acc[0].data,  0x44, 200000UL );
+      fd_accdb_release( accdb, 1UL, acc );
+    }
+    fd_accdb_advance_root( accdb, f );
+    for( ulong r=0UL; r<8UL; r++ ) bg( accdb );
+    *root = f;
+  }
+  FD_TEST( loc_is_disk( fd, target_pk ) );
+}
+
+static void
+test_pd_probe_and_prefix( void ) {
+  int fd;
+  /* Small R (512 accmetas) with large L so eviction triggers easily. */
+  fd_accdb_t * accdb = setup( &fd, 16384UL, 512UL );
+  FD_TEST( g_shmem->loc_bkt_cnt );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+
+  /* 1. Snapshot-load a 200 KiB ProgramData directly into L as DISK. */
+  fd_pubkey_t pk_pd = { .ul = { 0xCAFE0001UL, 0xCAFE0002UL, 0xCAFE0003UL, 0xCAFE0004UL } };
+  uchar own[ 32 ]; fd_memset( own, 0x77, 32UL );
+  {
+    ulong const len0 = 200000UL;
+    ulong const tot  = sizeof(fd_accdb_disk_meta_t) + len0;
+    ulong off = fd_accdb_snapshot_reserve_write( accdb, tot, 0UL );
+    uchar * rec = malloc( tot ); FD_TEST( rec );
+    fd_accdb_disk_meta_t h;
+    fd_memcpy( h.pubkey, pk_pd.uc, 32UL );
+    h.size       = FD_ACCDB_DISK_SIZE( len0, 0 );
+    h.generation = FD_ACCDB_DISK_GEN_SNAP( 50UL );
+    h.lamports   = 9000UL;
+    fd_memcpy( h.owner, own, 32UL );
+    fd_memcpy( rec, &h, sizeof(h) );
+    fd_memset( rec+sizeof(h), 0x11, len0 );
+    FD_TEST( pwrite( fd, rec, tot, (long)off )==(long)tot );
+    free( rec );
+
+    uchar const * pks[1] = { pk_pd.uc };
+    ulong sl[1] = { 50UL }, lm[1] = { 9000UL }, ln[1] = { len0 }, fo[1] = { off };
+    int   ex[1] = { 0 };
+    uchar rs[1] = { 0 };
+    ulong ign, rep, lod, repl, ignl;
+    fd_accdb_snapshot_load_begin( accdb );
+    FD_TEST( !fd_accdb_snapshot_write_batch( accdb, SENTINEL, 1UL, pks, sl, lm, ln, ex, fo, &ign, &rep, &lod, &repl, &ignl, rs ) );
+    fd_accdb_snapshot_load_end( accdb );
+    FD_TEST( lod==1UL );
+  }
+  FD_TEST( loc_is_disk( fd, pk_pd.uc ) );
+
+  /* Probe while DISK in L, and verify read_one_prefix caps to 45 B. */
+  fd_accdb_fork_id_t c1 = fd_accdb_attach_child( accdb, root );
+  fd_accdb_pd_meta_t pm[1];
+  fd_accdb_probe_pd_batch( accdb, c1, root, 1UL, &pk_pd, pm );
+  FD_TEST( pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==200000U && pm[0].parent_live && pm[0].parent_gen==0U );
+
+  {
+    ulong lam = 0UL, full_len = 0UL; int exe = 0;
+    uchar ro[ 32 ] = {0}, pfx[ 64 ];
+    fd_memset( pfx, 0xCC, sizeof(pfx) );
+    int rc = fd_accdb_read_one_prefix( accdb, root, pk_pd.uc, &lam, &exe, ro, pfx, 45UL, &full_len );
+    FD_TEST( rc==FD_ACCDB_READ_ONE_NOCACHE_DISK && lam==9000UL && full_len==200000UL );
+    FD_TEST( !memcmp( ro, own, 32UL ) );
+    for( ulong k=0UL; k<45UL; k++ ) FD_TEST( pfx[ k ]==0x11 );
+    for( ulong k=45UL; k<sizeof(pfx); k++ ) FD_TEST( pfx[ k ]==0xCC );
+  }
+
+  /* 2. Upgrade pk_pd on unrooted c1 with pd_write=1 (U over L DISK). */
+  {
+    uchar const * pks[1] = { pk_pd.uc }; int wr[1] = { 1 }; fd_acc_t acc[1] = {0};
+    fd_accdb_acquire( accdb, c1, 1UL, pks, wr, acc );
+    acc[0].lamports = 9500UL; acc[0].data_len = 210000UL; acc[0].pd_write = 1; acc[0].commit = 1;
+    fd_memcpy( acc[0].owner, own, 32UL );
+    fd_memset( acc[0].data, 0x22, 210000UL );
+    fd_accdb_release( accdb, 1UL, acc );
+  }
+  fd_accdb_probe_pd_batch( accdb, c1, root, 1UL, &pk_pd, pm );
+  FD_TEST( pm[0].cur_live && pm[0].pd_write && pm[0].cur_len==210000U && pm[0].parent_live && pm[0].parent_gen==0U );
+
+  /* Root c1, advance, evict pk_pd back to L DISK, verify parent_gen persists! */
+  fd_accdb_advance_root( accdb, c1 );
+  bg( accdb );
+  fd_accdb_fork_id_t c2 = fd_accdb_attach_child( accdb, c1 );
+  fd_accdb_probe_pd_batch( accdb, c2, c1, 1UL, &pk_pd, pm );
+  uint gen1 = pm[0].parent_gen;
+  FD_TEST( pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==210000U && pm[0].parent_live && gen1>0U );
+
+  root = c2;
+  fd_accdb_advance_root( accdb, root );
+  bg( accdb );
+  evict_until_disk( accdb, fd, &root, pk_pd.uc, 100000UL );
+
+  /* Re-probe while DISK: parent_gen MUST equal gen1 (not 0!). */
+  fd_accdb_fork_id_t c3 = fd_accdb_attach_child( accdb, root );
+  fd_accdb_probe_pd_batch( accdb, c3, root, 1UL, &pk_pd, pm );
+  FD_TEST( pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==210000U && pm[0].parent_live && pm[0].parent_gen==gen1 );
+
+  /* Prefix read on evicted L DISK record. */
+  {
+    ulong lam = 0UL, full_len = 0UL; int exe = 0;
+    uchar ro[ 32 ] = {0}, pfx[ 64 ];
+    fd_memset( pfx, 0xCC, sizeof(pfx) );
+    int rc = fd_accdb_read_one_prefix( accdb, root, pk_pd.uc, &lam, &exe, ro, pfx, 45UL, &full_len );
+    FD_TEST( rc==FD_ACCDB_READ_ONE_NOCACHE_DISK && lam==9500UL && full_len==210000UL );
+    for( ulong k=0UL; k<45UL; k++ ) FD_TEST( pfx[ k ]==0x22 );
+    for( ulong k=45UL; k<sizeof(pfx); k++ ) FD_TEST( pfx[ k ]==0xCC );
+  }
+
+  /* Promote back to RESIDENT and re-probe: parent_gen MUST STILL equal gen1! */
+  {
+    fd_acc_t warm = fd_accdb_read_one( accdb, root, pk_pd.uc );
+    FD_TEST( warm.lamports==9500UL && warm.data_len==210000UL );
+    fd_accdb_unread_one( accdb, &warm );
+  }
+  FD_TEST( !loc_is_disk( fd, pk_pd.uc ) );
+  fd_accdb_probe_pd_batch( accdb, c3, root, 1UL, &pk_pd, pm );
+  FD_TEST( pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==210000U && pm[0].parent_live && pm[0].parent_gen==gen1 );
+
+  /* 3. Second upgrade -> root -> evict -> re-probe -> re-promote: gen2 > gen1. */
+  {
+    uchar const * pks[1] = { pk_pd.uc }; int wr[1] = { 1 }; fd_acc_t acc[1] = {0};
+    fd_accdb_acquire( accdb, c3, 1UL, pks, wr, acc );
+    acc[0].lamports = 9800UL; acc[0].data_len = 220000UL; acc[0].pd_write = 1; acc[0].commit = 1;
+    fd_memcpy( acc[0].owner, own, 32UL );
+    fd_memset( acc[0].data, 0x33, 220000UL );
+    fd_accdb_release( accdb, 1UL, acc );
+  }
+  fd_accdb_advance_root( accdb, c3 );
+  bg( accdb );
+  root = c3;
+  evict_until_disk( accdb, fd, &root, pk_pd.uc, 200000UL );
+
+  fd_accdb_fork_id_t c4 = fd_accdb_attach_child( accdb, root );
+  fd_accdb_probe_pd_batch( accdb, c4, root, 1UL, &pk_pd, pm );
+  uint gen2 = pm[0].parent_gen;
+  FD_TEST( pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==220000U && pm[0].parent_live && gen2>gen1 );
+
+  /* 4. Unrooted close tombstone over L DISK parent, then root close. */
+  {
+    uchar const * pks[1] = { pk_pd.uc }; int wr[1] = { 1 }; fd_acc_t acc[1] = {0};
+    fd_accdb_acquire( accdb, c4, 1UL, pks, wr, acc );
+    acc[0].lamports = 0UL; acc[0].data_len = 0UL; acc[0].pd_write = 1; acc[0].commit = 1;
+    fd_accdb_release( accdb, 1UL, acc );
+  }
+  fd_accdb_probe_pd_batch( accdb, c4, root, 1UL, &pk_pd, pm );
+  FD_TEST( !pm[0].cur_live && pm[0].pd_write && pm[0].cur_len==0U && pm[0].parent_live && pm[0].parent_gen==gen2 );
+
+  fd_accdb_advance_root( accdb, c4 );
+  bg( accdb );
+  fd_accdb_fork_id_t c5 = fd_accdb_attach_child( accdb, c4 );
+  fd_accdb_probe_pd_batch( accdb, c5, c4, 1UL, &pk_pd, pm );
+  FD_TEST( !pm[0].cur_live && !pm[0].pd_write && pm[0].cur_len==0U && !pm[0].parent_live && pm[0].parent_gen==0U );
+
+  FD_LOG_NOTICE(( "pd probe & prefix (U+L): gen0=0 -> gen1=%u -> gen2=%u -> closed ok", gen1, gen2 ));
+  teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -618,6 +810,7 @@ main( int     argc,
   test_snapshot_race();
   test_incr_race( 1 );
   test_incr_race( 0 );
+  test_pd_probe_and_prefix();
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

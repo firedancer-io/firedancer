@@ -949,15 +949,15 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
   fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, &env->txn_out[1] );
   FD_TEST( env->txn_out[1].err.is_committable );
 
-  /* Locate the loaded programdata in txn_out->accounts.executable[]
-     (an array of pointers into runtime-owned storage). */
+  /* Locate the carried programdata in txn_out->accounts.pd[]. */
   int found_programdata = 0;
-  for( ulong i = 0; i < env->txn_out[1].accounts.executable_cnt; i++ ) {
-    fd_acc_t const * acc = env->txn_out[1].accounts.executable[i];
-    if( memcmp( acc->pubkey, programdata_key.uc, 32UL ) ) continue;
+  for( ushort i = 0; i < env->txn_out[1].accounts.pd_cnt; i++ ) {
+    fd_txn_pd_t const * pd = &env->txn_out[1].accounts.pd[ i ];
+    if( !fd_pubkey_eq( &pd->key, &programdata_key ) ) continue;
 
+    FD_TEST( pd->source==FD_TXN_PD_SRC_OVERLAY && pd->overlay );
     fd_bpf_state_t pd_state[1];
-    FD_TEST( fd_bpf_loader_program_get_state( acc, pd_state ) == FD_EXECUTOR_INSTR_SUCCESS );
+    FD_TEST( !fd_bpf_state_decode( pd_state, env->runtime->bundle->buf + pd->overlay->data_off, PROGRAMDATA_METADATA_SIZE ) );
     FD_TEST( pd_state->discriminant == FD_BPF_STATE_PROGRAM_DATA );
     FD_TEST( pd_state->inner.program_data.slot == 10UL );
     found_programdata = 1;
@@ -1486,7 +1486,6 @@ test_cancel_bundle( fd_svm_mini_t * mini ) {
     }
     fd_runtime_fini_bundle( env->runtime );
     FD_TEST( !env->runtime->accounts.account_cnt );
-    FD_TEST( !env->runtime->accounts.executable_cnt );
 
     fd_acc_t acc = fd_accdb_read_one( env->runtime->accdb, env->fork_id, keys[0].uc );
     FD_TEST( acc.lamports==1000000UL );

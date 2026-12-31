@@ -154,6 +154,18 @@ fd_progcache_leave( fd_progcache_t *        cache,
    It is the caller's responsibility to release the returned record with
    fd_progcache_rec_close. */
 
+typedef uchar const * (*fd_prog_fetch_fn)( void * ctx, ulong * out_len );
+
+fd_progcache_rec_t * /* read locked */
+fd_progcache_pull_lazy( fd_progcache_t *           cache,
+                        fd_progcache_fork_id_t     fork_id,
+                        fd_pubkey_t const *        prog_addr,
+                        fd_prog_load_env_t const * env,
+                        fd_prog_info_t const *     info,
+                        uchar const *              full_bytes,
+                        fd_prog_fetch_fn           fetch,
+                        void *                     fetch_ctx );
+
 fd_progcache_rec_t * /* read locked */
 fd_progcache_pull( fd_progcache_t *           cache,
                    fd_progcache_fork_id_t     fork_id,

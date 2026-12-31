@@ -1177,7 +1177,7 @@ test_mainnet_footprint( void ) {
    3 — where pd_big lands — tracked, while leaving 2 slots, enough for
    the two-candidate over-reservation.  The whole cache is ~42 MiB. */
 static void
-test_acquire_b_refund_accounting( void ) {
+test_acquire_reservation_accounting( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, 256UL, 16UL, 1024UL, 1024UL, 1UL<<30UL,
                                       TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 2UL, 0UL );
@@ -1200,23 +1200,14 @@ test_acquire_b_refund_accounting( void ) {
   ulong used0[ FD_ACCDB_CACHE_CLASS_CNT ], max0[ FD_ACCDB_CACHE_CLASS_CNT ], base[ FD_ACCDB_CACHE_CLASS_CNT ];
   fd_accdb_cache_class_occupancy( accdb, used0, max0, base );
 
-  /* Phase A: acquire the two candidates read-only (maybe-programdata
-     over-reservation: +1 to every tracked class per candidate). */
-  uchar const * cand_pks[2] = { cand0, cand1 };
-  int           cand_wr [2] = { 0, 0 };
-  fd_acc_t      cand_acc[2];
-  memset( cand_acc, 0, sizeof(cand_acc) );
-  fd_accdb_acquire_a( accdb, root0, 2UL, cand_pks, cand_wr, cand_acc );
-
-  /* Phase B: resolve programdata and refund the surplus.  reserved_cnt is
-     the candidate count (2), exactly as fd_executor.c passes
-     txn_out->accounts.cnt. */
-  uchar const * pd_pks[2] = { pd_big, pd_none };
-  fd_acc_t      pd_acc[2];
-  memset( pd_acc, 0, sizeof(pd_acc) );
-  fd_accdb_acquire_b( accdb, root0, 2UL, 2UL, pd_pks, pd_acc );
-
-  fd_accdb_release_ab( accdb, 2UL, cand_acc, 2UL, pd_acc );
+  /* Acquire a mix of small, large (tracked class 3), and missing accounts
+     and verify reservation counters return cleanly to baseline on release. */
+  uchar const * pks[3] = { cand0, pd_big, pd_none };
+  int           wr [3] = { 0, 0, 0 };
+  fd_acc_t      accs[3];
+  memset( accs, 0, sizeof(accs) );
+  fd_accdb_acquire( accdb, root0, 3UL, pks, wr, accs );
+  fd_accdb_release( accdb, 3UL, accs );
 
   ulong used1[ FD_ACCDB_CACHE_CLASS_CNT ], max1[ FD_ACCDB_CACHE_CLASS_CNT ], post[ FD_ACCDB_CACHE_CLASS_CNT ];
   fd_accdb_cache_class_occupancy( accdb, used1, max1, post );
@@ -3027,7 +3018,7 @@ static void
 test_free_lists_evict( void ) {
   int fd;
   ulong joiners = 2UL;
-  fd_accdb_t * a = test_setup_ex( &fd, 4096UL, 8UL, 4096UL, 256UL, 11UL<<20UL, 58UL<<20, TEST_ACQUIRE_ACCT_MAX, joiners, 0UL );
+  fd_accdb_t * a = test_setup_ex( &fd, 4096UL, 8UL, 4096UL, 256UL, 11UL<<20UL, 47UL<<20, TEST_ACQUIRE_ACCT_MAX, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_t * j[ 2 ] = { a, b };
   fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
@@ -3363,40 +3354,29 @@ test_reservation_class_minimums( ulong joiners ) {
     FD_TEST( sh->cache_class_max[ c ]==fd_accdb_cache_class_min_reserved( RCM_ACCT_CNT, c ) );
     FD_TEST( (sh->cache_class_used[ c ].val!=ULONG_MAX)==tracked );
   }
-  FD_TEST( sh->cache_class_max[ largest ]==3UL*RCM_ACCT_CNT );
+  FD_TEST( sh->cache_class_max[ largest ]==2UL*RCM_ACCT_CNT );
 
   static uchar    big[ (1UL<<20)+1UL ];
-  static uchar    pks   [ RCM_ACCT_CNT ][ 32 ];
-  static uchar    pd_pks[ RCM_ACCT_CNT ][ 32 ];
-  uchar const *   pkp   [ RCM_ACCT_CNT ];
-  uchar const *   pd_pkp[ RCM_ACCT_CNT ];
-  int             wr    [ RCM_ACCT_CNT ];
-  static fd_acc_t accs  [ RCM_ACCT_CNT ];
-  static fd_acc_t pd_acc[ RCM_ACCT_CNT ];
+  static uchar    pks[ RCM_ACCT_CNT ][ 32 ];
+  uchar const *   pkp[ RCM_ACCT_CNT ];
+  int             wr [ RCM_ACCT_CNT ];
+  static fd_acc_t accs[ RCM_ACCT_CNT ];
   for( ulong i=0UL; i<RCM_ACCT_CNT; i++ ) {
-    fd_memset( pks   [ i ], 0, 32UL ); pks   [ i ][ 0 ] = 0x7A; pks   [ i ][ 1 ] = (uchar)i; pkp   [ i ] = pks   [ i ];
-    fd_memset( pd_pks[ i ], 0, 32UL ); pd_pks[ i ][ 0 ] = 0x7B; pd_pks[ i ][ 1 ] = (uchar)i; pd_pkp[ i ] = pd_pks[ i ];
-    accdb_write( accdb, f, pks   [ i ], 1UL, big, sizeof(big), owner2 );
-    accdb_write( accdb, f, pd_pks[ i ], 1UL, big, sizeof(big), owner2 );
+    fd_memset( pks[ i ], 0, 32UL ); pks[ i ][ 0 ] = 0x7A; pks[ i ][ 1 ] = (uchar)i; pkp[ i ] = pks[ i ];
+    accdb_write( accdb, f, pks[ i ], 1UL, big, sizeof(big), owner2 );
     wr[ i ] = 1;
   }
 
   ulong used[ FD_ACCDB_CACHE_CLASS_CNT ], max[ FD_ACCDB_CACHE_CLASS_CNT ], res[ FD_ACCDB_CACHE_CLASS_CNT ];
   for( ulong rep=0UL; rep<2UL; rep++ ) {
     memset( accs, 0, sizeof(accs) );
-    fd_accdb_acquire_a( accdb, f, RCM_ACCT_CNT, pkp, wr, accs );
-    fd_accdb_cache_class_occupancy( accdb, used, max, res );
-    for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? RCM_ACCT_CNT : ULONG_MAX ) );
-    FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
-
-    memset( pd_acc, 0, sizeof(pd_acc) );
-    fd_accdb_acquire_b( accdb, f, RCM_ACCT_CNT, RCM_ACCT_CNT, pd_pkp, pd_acc );
+    fd_accdb_acquire( accdb, f, RCM_ACCT_CNT, pkp, wr, accs );
     fd_accdb_cache_class_occupancy( accdb, used, max, res );
     for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? 0UL : ULONG_MAX ) );
-    FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
-    for( ulong i=0UL; i<RCM_ACCT_CNT; i++ ) FD_TEST( accs[ i ].data_len==sizeof(big) && pd_acc[ i ].data_len==sizeof(big) );
+    FD_TEST( res[ largest ]==( tracked ? 2UL*RCM_ACCT_CNT : ULONG_MAX ) );
+    for( ulong i=0UL; i<RCM_ACCT_CNT; i++ ) FD_TEST( accs[ i ].data_len==sizeof(big) );
 
-    fd_accdb_release_ab( accdb, RCM_ACCT_CNT, accs, RCM_ACCT_CNT, pd_acc );
+    fd_accdb_release( accdb, RCM_ACCT_CNT, accs );
     fd_accdb_cache_class_occupancy( accdb, used, max, res );
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==( tracked ? 0UL : ULONG_MAX ) );
   }
@@ -3819,7 +3799,7 @@ test_direct_commit_disk( void ) {
   direct_env_init( &e, acq_max );
 
   ulong c0_max = e.shmem->cache_class_max[ 0 ];
-  FD_TEST( c0_max==2UL*acq_max );
+  FD_TEST( c0_max==acq_max );
 
   uchar keys[ 16 ][ 32 ], payload[ 128 ];
   uchar const * pk_ptrs[ 16 ];
@@ -3832,9 +3812,10 @@ test_direct_commit_disk( void ) {
     accdb_write( e.compact, e.root, keys[ i ], 100UL + i, payload, 64UL, owner2 );
   }
 
+  ulong half = acq_max / 2UL;
   fd_acc_t held0[ 8 ], held1[ 8 ];
-  fd_accdb_acquire( e.writer[ 0 ], e.root, acq_max, pk_ptrs,         wr_ro, held0 );
-  fd_accdb_acquire( e.writer[ 1 ], e.root, acq_max, pk_ptrs+acq_max, wr_ro, held1 );
+  fd_accdb_acquire( e.writer[ 0 ], e.root, half,          pk_ptrs,      wr_ro, held0 );
+  fd_accdb_acquire( e.writer[ 1 ], e.root, acq_max-half,  pk_ptrs+half, wr_ro, held1 );
 
   uchar pk_cd[ 32UL ] = { 0xFA };
   memset( payload, 0x5E, 77UL );
@@ -3844,8 +3825,8 @@ test_direct_commit_disk( void ) {
   FD_TEST( fd_accdb_metrics( e.compact )->write_ops > wr0 );
   FD_TEST( fd_accdb_metrics( e.compact )->direct_pad_bytes > pad0 );
 
-  fd_accdb_release( e.writer[ 0 ], acq_max, held0 );
-  fd_accdb_release( e.writer[ 1 ], acq_max, held1 );
+  fd_accdb_release( e.writer[ 0 ], half,         held0 );
+  fd_accdb_release( e.writer[ 1 ], acq_max-half, held1 );
 
   uchar rd[ 128 ], rown[ 32 ];
   ulong lam = 0UL, rlen = 0UL; int exec = 0;
@@ -3853,6 +3834,94 @@ test_direct_commit_disk( void ) {
   FD_TEST( lam==4242UL && rlen==77UL && !memcmp( rown, owner2, 32UL ) && rd[ 0 ]==0x5E && rd[ 76 ]==0x5E );
 
   direct_env_fini( &e );
+}
+
+static void
+test_read_one_prefix_and_probe_pd_batch( void ) {
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    cache_fp += fd_accdb_cache_class_min_reserved( 2UL, c )*fd_accdb_cache_slot_sz[ c ];
+  }
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 1024UL, 64UL, 11UL<<20UL, cache_fp, 2UL, 1UL, 0UL );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t par  = fd_accdb_attach_child( accdb, root );
+  fd_accdb_fork_id_t cur  = fd_accdb_attach_child( accdb, par );
+
+  fd_pubkey_t pk_inh  = { .ul = { 0x5001UL } }; /* inherited from par */
+  fd_pubkey_t pk_ovr  = { .ul = { 0x5002UL } }; /* par + cur overwrite w/ pd_write */
+  fd_pubkey_t pk_cls  = { .ul = { 0x5003UL } }; /* par + cur close tombstone w/ pd_write */
+  fd_pubkey_t pk_new  = { .ul = { 0x5004UL } }; /* cur only */
+  fd_pubkey_t pk_miss = { .ul = { 0x5005UL } }; /* absent */
+
+  uchar payload[ 128 ];
+  for( ulong i=0UL; i<sizeof(payload); i++ ) payload[ i ] = (uchar)(0xA0U + (i & 0x3FU));
+
+  accdb_write( accdb, par, pk_inh.uc, 1000UL, payload, sizeof(payload), owner2 );
+  accdb_write( accdb, par, pk_ovr.uc, 2000UL, payload, 80UL,            owner2 );
+  accdb_write( accdb, par, pk_cls.uc, 3000UL, payload, 96UL,            owner2 );
+
+  /* Overwrite pk_ovr and close pk_cls on cur with pd_write=1. */
+  {
+    uchar const * pks[3] = { pk_ovr.uc, pk_cls.uc, pk_new.uc };
+    int           wr [3] = { 1, 1, 1 };
+    fd_acc_t      acc[3] = {0};
+    fd_accdb_acquire( accdb, cur, 3UL, pks, wr, acc );
+    acc[0].lamports = 2500UL; acc[0].data_len = 112UL; acc[0].pd_write = 1; acc[0].commit = 1;
+    fd_memcpy( acc[0].data, payload, 112UL ); fd_memcpy( acc[0].owner, owner2, 32UL );
+    acc[1].lamports = 0UL;    acc[1].data_len = 0UL;   acc[1].pd_write = 1; acc[1].commit = 1;
+    acc[2].lamports = 4000UL; acc[2].data_len = 64UL;  acc[2].pd_write = 1; acc[2].commit = 1;
+    fd_memcpy( acc[2].data, payload, 64UL );  fd_memcpy( acc[2].owner, owner2, 32UL );
+    fd_accdb_release( accdb, 3UL, acc );
+  }
+
+  /* Verify fd_accdb_probe_pd_batch (distinct parent vs cur). */
+  fd_pubkey_t keys[5] = { pk_inh, pk_ovr, pk_cls, pk_new, pk_miss };
+  fd_accdb_pd_meta_t m[5];
+  fd_accdb_probe_pd_batch( accdb, cur, par, 5UL, keys, m );
+  FD_TEST(  m[0].cur_live && !m[0].pd_write && m[0].cur_len==128U &&  m[0].parent_live );
+  FD_TEST(  m[1].cur_live &&  m[1].pd_write && m[1].cur_len==112U &&  m[1].parent_live );
+  FD_TEST( !m[2].cur_live &&  m[2].pd_write && m[2].cur_len==0U   &&  m[2].parent_live );
+  FD_TEST(  m[3].cur_live &&  m[3].pd_write && m[3].cur_len==64U  && !m[3].parent_live );
+  FD_TEST( !m[4].cur_live && !m[4].pd_write && m[4].cur_len==0U   && !m[4].parent_live );
+  FD_TEST( m[0].parent_gen==m[1].parent_gen && m[1].parent_gen==m[2].parent_gen );
+
+  /* Grandparent probe (root -> par -> cur): pk_inh written on par is
+     visible on cur, absent on root. */
+  fd_accdb_pd_meta_t gm[1];
+  fd_accdb_probe_pd_batch( accdb, cur, root, 1UL, &pk_inh, gm );
+  FD_TEST( gm[0].cur_live && !gm[0].pd_write && gm[0].cur_len==128U && !gm[0].parent_live );
+
+  /* Same-fork probe: cur == parent; cur overwrite has strictly newer gen. */
+  fd_accdb_pd_meta_t sm[2];
+  fd_accdb_probe_pd_batch( accdb, cur, cur, 2UL, keys, sm );
+  FD_TEST( sm[1].cur_live && sm[1].parent_live && sm[1].parent_gen>m[1].parent_gen );
+
+  /* Verify fd_accdb_read_one_prefix both from cache and from disk. */
+  for( int pass=0; pass<2; pass++ ) {
+    if( pass==0 ) {
+      fd_acc_t warm = fd_accdb_read_one( accdb, par, pk_inh.uc );
+      fd_accdb_unread_one( accdb, &warm );
+    } else {
+      for( ulong e=0UL; e<8UL; e++ ) {
+        fd_pubkey_t ev = { .ul = { 0x6000UL + e } };
+        accdb_write( accdb, par, ev.uc, 500UL, payload, sizeof(payload), owner2 );
+      }
+    }
+    ulong lam = 0UL, full_len = 0UL;
+    int   exe = 0;
+    uchar own[ 32 ] = {0};
+    uchar buf[ 64 ];
+    fd_memset( buf, 0xCC, sizeof(buf) );
+    int rc = fd_accdb_read_one_prefix( accdb, par, pk_inh.uc, &lam, &exe, own, buf, 45UL, &full_len );
+    FD_TEST( rc==( pass==0 ? FD_ACCDB_READ_ONE_NOCACHE_CACHE : FD_ACCDB_READ_ONE_NOCACHE_DISK ) );
+    FD_TEST( lam==1000UL && full_len==sizeof(payload) );
+    FD_TEST( !memcmp( own, owner2, 32UL ) );
+    FD_TEST( !memcmp( buf, payload, 45UL ) );
+    for( ulong k=45UL; k<sizeof(buf); k++ ) FD_TEST( buf[ k ]==0xCC );
+  }
+
+  test_teardown( accdb, fd );
 }
 
 int
@@ -3941,8 +4010,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_footprint_live_slot_cap ..." ));
   test_footprint_live_slot_cap();
 
-  FD_LOG_NOTICE(( "test_acquire_b_refund_accounting ..." ));
-  test_acquire_b_refund_accounting();
+  FD_LOG_NOTICE(( "test_acquire_reservation_accounting ..." ));
+  test_acquire_reservation_accounting();
 
   FD_LOG_NOTICE(( "test_sentinel_index_wrap ..." ));
   test_sentinel_index_wrap();
@@ -4031,6 +4100,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_direct_commit_disk ..." ));
   test_direct_commit_disk();
+
+  FD_LOG_NOTICE(( "test_read_one_prefix_and_probe_pd_batch ..." ));
+  test_read_one_prefix_and_probe_pd_batch();
 
   FD_LOG_NOTICE(( "success" ));
 

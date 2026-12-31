@@ -144,7 +144,7 @@ test_shmem_new( void ) {
    backing memfd.  (Slot sizes mirror fd_accdb_cache_slot_sz in
    fd_accdb_cache.c; META_SZ is FD_ACCDB_CACHE_META_SZ.) */
 #define TEST_TINY_ACQUIRE_ACCT_MAX   (4UL)
-#define TEST_TINY_CACHE_MIN_RESERVED (2UL*TEST_TINY_ACQUIRE_ACCT_MAX)
+#define TEST_TINY_CACHE_MIN_RESERVED (TEST_TINY_ACQUIRE_ACCT_MAX)
 
 static ulong
 test_tiny_cache_footprint( void ) {
@@ -717,12 +717,12 @@ fiber_pd_commit( fiber_t *          fiber,
 }
 
 /* acquire_ab fiber: the executor's implicit-programdata shape.
-   acquire_a of X writable on fork_w (the executing fork), then
-   acquire_b of D read-only on fork_r, exactly like
-   fd_executor_setup_accounts_for_txn.  When expect_lamports!=0, asserts
-   D's {lamports, owner[0]} pair matches when acquired and again before
-   release (a concurrent writer on another fork must never mutate the
-   held copy). */
+   acquire X writable on fork_w (the executing fork), then probe + read
+   D's prefix on fork_r (frozen parent), exactly like Plan 3's
+   fd_executor_setup_accounts_for_txn + Invoke path.  When
+   expect_lamports!=0, asserts D's {lamports, owner[0]} pair matches
+   before and after the interleave hook (a concurrent writer on another
+   fork must never mutate the frozen parent copy). */
 static void
 fiber_acquire_ab_exec( void * _ctx ) {
   fiber_t * f = _ctx;
@@ -730,23 +730,34 @@ fiber_acquire_ab_exec( void * _ctx ) {
   uchar const * pka[1] = { f->acquire_ab.pubkey_x };
   int           wra[1] = { 1 };
   fd_acc_t acc_a[1]; memset( acc_a, 0, sizeof(acc_a) );
-  fd_accdb_acquire_a( f->accdb, f->acquire_ab.fork_w, 1UL, pka, wra, acc_a );
+  fd_accdb_acquire( f->accdb, f->acquire_ab.fork_w, 1UL, pka, wra, acc_a );
 
-  uchar const * pkb[1] = { f->acquire_ab.pubkey_d };
-  fd_acc_t acc_b[1]; memset( acc_b, 0, sizeof(acc_b) );
-  fd_accdb_acquire_b( f->accdb, f->acquire_ab.fork_r, 1UL, 1UL, pkb, acc_b );
+  fd_pubkey_t pd_pk; fd_memcpy( pd_pk.uc, f->acquire_ab.pubkey_d, 32UL );
+  fd_accdb_pd_meta_t pd_meta[1];
+  fd_accdb_probe_pd_batch( f->accdb, f->acquire_ab.fork_w, f->acquire_ab.fork_r, 1UL, &pd_pk, pd_meta );
 
+  ulong lam1 = 0UL, len1 = 0UL;
+  int   exe1 = 0;
+  uchar own1[ 32UL ], pfx1[ 64UL ];
+  fd_accdb_read_one_prefix( f->accdb, f->acquire_ab.fork_r, f->acquire_ab.pubkey_d,
+                            &lam1, &exe1, own1, pfx1, sizeof(pfx1), &len1 );
   if( f->acquire_ab.expect_lamports ) {
-    FD_TEST( acc_b[0].lamports==f->acquire_ab.expect_lamports );
-    FD_TEST( acc_b[0].owner[0]==f->acquire_ab.expect_owner0   );
+    FD_TEST( pd_meta[0].parent_live );
+    FD_TEST( lam1==f->acquire_ab.expect_lamports );
+    FD_TEST( own1[0]==f->acquire_ab.expect_owner0 );
   }
   fd_racesan_hook( "pdtest:held" ); /* interleave point mid-hold */
+  ulong lam2 = 0UL, len2 = 0UL;
+  int   exe2 = 0;
+  uchar own2[ 32UL ], pfx2[ 64UL ];
+  fd_accdb_read_one_prefix( f->accdb, f->acquire_ab.fork_r, f->acquire_ab.pubkey_d,
+                            &lam2, &exe2, own2, pfx2, sizeof(pfx2), &len2 );
   if( f->acquire_ab.expect_lamports ) {
-    FD_TEST( FD_VOLATILE_CONST( acc_b[0].lamports )==f->acquire_ab.expect_lamports );
-    FD_TEST( FD_VOLATILE_CONST( acc_b[0].owner[0] )==f->acquire_ab.expect_owner0   );
+    FD_TEST( lam2==f->acquire_ab.expect_lamports );
+    FD_TEST( own2[0]==f->acquire_ab.expect_owner0 );
   }
 
-  fd_accdb_release_ab( f->accdb, 1UL, acc_a, 1UL, acc_b );
+  fd_accdb_release( f->accdb, 1UL, acc_a );
 }
 
 static fd_racesan_async_t *

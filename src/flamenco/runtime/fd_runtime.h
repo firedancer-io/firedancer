@@ -132,6 +132,42 @@ typedef struct fd_bundle_overlay fd_bundle_overlay_t;
 
 FD_STATIC_ASSERT( sizeof(fd_bundle_overlay_t)<=(424UL<<20), bundle_overlay_footprint );
 
+#define FD_RUNTIME_PD_HDR_CACHE_SETS (512UL)
+#define FD_RUNTIME_PD_HDR_CACHE_WAYS (2UL)
+#define FD_RUNTIME_PD_HDR_PREFIX_SZ  (45UL)
+
+struct fd_runtime_pd_hdr_entry {
+  fd_pubkey_t pubkey;
+  uint        parent_gen;
+  uchar       valid;
+  uchar       owner[ 32UL ];
+  ulong       data_len;
+  uchar       prefix[ FD_RUNTIME_PD_HDR_PREFIX_SZ ];
+};
+typedef struct fd_runtime_pd_hdr_entry fd_runtime_pd_hdr_entry_t;
+
+enum {
+  FD_TXN_PD_SRC_NONE      = 0, /* charge only (absent/dead on parent) */
+  FD_TXN_PD_SRC_PARENT    = 1, /* distinct frozen parent fork (pd_write gate) */
+  FD_TXN_PD_SRC_SAME_FORK = 2, /* parent == cur fork (slot gate) */
+  FD_TXN_PD_SRC_OVERLAY   = 3, /* bundle overlay entry (slot gate) */
+  FD_TXN_PD_SRC_FIXTURE   = 4, /* fd_instr_harness in-memory synthetic acc */
+};
+
+struct fd_txn_pd {
+  fd_pubkey_t key;
+  uint        cur_len;
+  uint        parent_gen; /* accmeta->key.generation of frozen parent version */
+  uchar       cur_live;
+  uchar       pd_write;
+  uchar       source;
+  union {
+    fd_bundle_overlay_entry_t const * overlay;
+    fd_acc_t const *                  fixture;
+  };
+};
+typedef struct fd_txn_pd fd_txn_pd_t;
+
 struct fd_runtime {
   fd_accdb_t *      accdb;
   fd_txncache_t *   status_cache;
@@ -162,17 +198,16 @@ struct fd_runtime {
     /* fd_txn_out_t only stores pointers into this runtime-owned memory.
        Every transaction (including individual bundle members) acquires
        at most MAX_TX_ACCOUNT_LOCKS accounts from accdb at a time. */
-
-    /* The executable accounts are derived from the accounts in the
-       transaction and are used by the bpf loader program to validate
-       the program data account. */
-    ulong    executable_cnt;
-    fd_acc_t executable[ MAX_TX_ACCOUNT_LOCKS ];
-
     ulong    account_cnt;
     ulong    refcnt[ MAX_TX_ACCOUNT_LOCKS ];
     fd_acc_t account[ MAX_TX_ACCOUNT_LOCKS ];
   } accounts;
+
+  /* Per-tile 2-way cache of validated frozen parent-fork ProgramData
+     headers, keyed by (pubkey, accmeta->key.generation).  Avoids
+     repeated cold 45 B prefix reads on warm progcache hits without
+     pinning Class-7 lines. */
+  fd_runtime_pd_hdr_entry_t pd_hdr_cache[ FD_RUNTIME_PD_HDR_CACHE_SETS ][ FD_RUNTIME_PD_HDR_CACHE_WAYS ];
 
   fd_bundle_overlay_t * bundle; /* NULL on non-bundle tiles */
 
@@ -346,19 +381,11 @@ struct fd_txn_out {
     ulong       starting_data_len[ MAX_TX_ACCOUNT_LOCKS ];
     fd_pubkey_t starting_owner[ MAX_TX_ACCOUNT_LOCKS ];
 
-    ulong      executable_cnt;                          /* Number of BPF upgradeable loader accounts for the active txn. */
-    fd_acc_t * executable[ MAX_TX_ACCOUNT_LOCKS ];      /* Active txn's BPF upgradeable loader program data accounts. */
-    int        executable_from_parent[ MAX_TX_ACCOUNT_LOCKS ]; /* 1 => read-only copy from the parent fork (loader gates on pd_write); 0 => current-fork copy (loader keeps the slot check) */
-    int        executable_pd_write[ MAX_TX_ACCOUNT_LOCKS ];    /* probe result: deploy-status-changing write committed on the current fork this slot */
-    ulong      executable_cur_len[ MAX_TX_ACCOUNT_LOCKS ];     /* current-fork committed data length, ULONG_MAX if none; for loaded-account-size accounting */
-    ulong      executable_cur_lamports[ MAX_TX_ACCOUNT_LOCKS ];/* current-fork committed lamports; only meaningful when executable_cur_len!=ULONG_MAX. */
-
-    /* Programdata deployed this slot has no executable[] entry, but
-       Agave still counts its size toward loaded-accounts-data-size
-       before the invoke fails; recorded here at setup. */
-    ushort      executable_skipped_cnt;
-    fd_pubkey_t executable_skipped_key[ MAX_TX_ACCOUNT_LOCKS ];
-    ulong       executable_skipped_len[ MAX_TX_ACCOUNT_LOCKS ];
+    /* Unlisted BPF upgradeable ProgramData accounts derived from
+       declared Program accounts, probed via fd_accdb_probe_pd_batch
+       without acquiring Class-7 accdb cache lines. */
+    ushort      pd_cnt;
+    fd_txn_pd_t pd[ MAX_TX_ACCOUNT_LOCKS ];
 
     /* Flags to demarcate if an account is queued up to update the vote
        or stakes caches in the commit stage of a transaction. */
@@ -531,6 +558,11 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
                        fd_bank_t *         bank,
                        fd_txn_in_t const * txn_in,
                        fd_txn_out_t *      txn_out );
+
+static inline void
+fd_runtime_pd_hdr_cache_clear( fd_runtime_t * runtime ) {
+  fd_memset( runtime->pd_hdr_cache, 0, sizeof(runtime->pd_hdr_cache) );
+}
 
 /* Attach bundle overlay (or NULL).  Resets only the header before map[]
    so demand-paged test workspaces do not fault buf[] until used. */

@@ -2168,6 +2168,180 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
 /* process_instruction_inner() */
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L121-L178 */
+struct pd_lazy_fetch_ctx {
+  fd_runtime_t *     runtime;
+  fd_accdb_fork_id_t fork_id;
+  uchar const *      pd_pubkey;
+  uchar const *      expected_owner;
+  uchar const *      expected_prefix;
+  ulong              expected_len;
+};
+
+static uchar const *
+pd_lazy_fetch( void *  _ctx,
+               ulong * out_len ) {
+  struct pd_lazy_fetch_ctx * c = (struct pd_lazy_fetch_ctx *)_ctx;
+  ulong   lamports = 0UL;
+  int     exec     = 0;
+  uchar   owner[ 32UL ];
+  ulong   data_len = 0UL;
+  uchar * buf      = c->runtime->bpf_deploy->programdata;
+  int rc = fd_accdb_read_one_prefix( c->runtime->accdb, c->fork_id, c->pd_pubkey,
+                                     &lamports, &exec, owner, buf, FD_RUNTIME_ACC_SZ_MAX, &data_len );
+  if( FD_UNLIKELY( rc==FD_ACCDB_READ_ONE_NOCACHE_MISS || !lamports || data_len>FD_RUNTIME_ACC_SZ_MAX ) ) return NULL;
+  if( FD_UNLIKELY( data_len!=c->expected_len ||
+                   memcmp( owner, c->expected_owner, 32UL ) ||
+                   memcmp( buf, c->expected_prefix, PROGRAMDATA_METADATA_SIZE ) ) ) return NULL;
+  *out_len = data_len;
+  return buf;
+}
+
+/* pd_hdr_read resolves (owner, 45 B prefix, full data_len) for an
+   implicit accdb ProgramData account.  For frozen parent-fork reads,
+   uses the per-tile 2-way pd_hdr_cache keyed by (pubkey, parent_gen).
+   Returns 1 on success, 0 if missing/dead/undersized. */
+
+static int
+pd_hdr_read( fd_runtime_t *      runtime,
+             fd_accdb_fork_id_t  read_fork,
+             fd_pubkey_t const * pd_key,
+             int                 use_cache,
+             uint                parent_gen,
+             uchar               out_owner[ 32UL ],
+             uchar               out_prefix[ PROGRAMDATA_METADATA_SIZE ],
+             ulong *             out_len ) {
+  fd_runtime_pd_hdr_entry_t * set = NULL;
+  if( FD_LIKELY( use_cache ) ) {
+    ulong idx = fd_hash32( pd_key->uc, (ulong)parent_gen ) & (FD_RUNTIME_PD_HDR_CACHE_SETS - 1UL);
+    set = runtime->pd_hdr_cache[ idx ];
+    for( ulong w=0UL; w<FD_RUNTIME_PD_HDR_CACHE_WAYS; w++ ) {
+      fd_runtime_pd_hdr_entry_t * e = &set[ w ];
+      if( e->valid && e->parent_gen==parent_gen && fd_pubkey_eq( &e->pubkey, pd_key ) ) {
+        fd_memcpy( out_owner,  e->owner,  32UL                      );
+        fd_memcpy( out_prefix, e->prefix, PROGRAMDATA_METADATA_SIZE );
+        *out_len = e->data_len;
+        if( w==1UL ) {
+          fd_runtime_pd_hdr_entry_t tmp = set[ 0 ];
+          set[ 0 ] = set[ 1 ];
+          set[ 1 ] = tmp;
+        }
+        return 1;
+      }
+    }
+  }
+
+  ulong lamports = 0UL;
+  int   exec     = 0;
+  ulong data_len = 0UL;
+  int rc = fd_accdb_read_one_prefix( runtime->accdb, read_fork, pd_key->uc,
+                                     &lamports, &exec, out_owner, out_prefix, PROGRAMDATA_METADATA_SIZE, &data_len );
+  if( FD_UNLIKELY( rc==FD_ACCDB_READ_ONE_NOCACHE_MISS || !lamports || data_len<PROGRAMDATA_METADATA_SIZE ) ) return 0;
+
+  if( FD_LIKELY( set ) ) {
+    set[ 1 ]            = set[ 0 ];
+    set[ 0 ].pubkey     = *pd_key;
+    set[ 0 ].parent_gen = parent_gen;
+    set[ 0 ].valid      = 1;
+    set[ 0 ].data_len   = data_len;
+    fd_memcpy( set[ 0 ].owner,  out_owner,  32UL                      );
+    fd_memcpy( set[ 0 ].prefix, out_prefix, PROGRAMDATA_METADATA_SIZE );
+  }
+  *out_len = data_len;
+  return 1;
+}
+
+/* pull_upgradeable_program resolves the ProgramData account for an
+   upgradeable Loader v3 program (preferring declared accounts, then
+   implicit txn_out->accounts.pd[]), applies the provenance-aware
+   DelayVisibility gate, and pulls from progcache without pinning
+   Class-7 accdb lines.  Returns NULL if the program is not deployed. */
+
+static fd_progcache_rec_t *
+pull_upgradeable_program( fd_exec_instr_ctx_t *      ctx,
+                          fd_pubkey_t const *        program_id,
+                          fd_pubkey_t const *        pd_pubkey,
+                          fd_prog_load_env_t const * load_env ) {
+  uchar         owner_buf [ 32UL ];
+  uchar         prefix_buf[ PROGRAMDATA_METADATA_SIZE ];
+  uchar const * owner      = NULL;
+  uchar const * prefix     = NULL;
+  uchar const * full_bytes = NULL;
+  ulong         data_len   = 0UL;
+  int           check_slot = 1;
+  fd_accdb_fork_id_t read_fork = ctx->bank->accdb_fork_id;
+
+  /* 1. Declared account (reflects mutations from earlier instructions). */
+  ulong listed_idx = fd_runtime_find_index_of_account( ctx->txn_out, pd_pubkey );
+  fd_acc_t const * direct_acc = NULL;
+  if( FD_UNLIKELY( listed_idx!=ULONG_MAX ) ) {
+    direct_acc = ctx->txn_out->accounts.account[ listed_idx ];
+    if( FD_UNLIKELY( !direct_acc || !direct_acc->lamports ) ) return NULL;
+  }
+
+  /* 2. Implicit ProgramData entry probed at txn setup. */
+  fd_txn_pd_t const * pd = NULL;
+  if( FD_LIKELY( !direct_acc ) ) {
+    for( ushort i=0; i<ctx->txn_out->accounts.pd_cnt; i++ ) {
+      if( fd_pubkey_eq( &ctx->txn_out->accounts.pd[ i ].key, pd_pubkey ) ) {
+        pd = &ctx->txn_out->accounts.pd[ i ];
+        break;
+      }
+    }
+    if( FD_UNLIKELY( !pd || pd->source==FD_TXN_PD_SRC_NONE ) ) return NULL;
+    if( FD_UNLIKELY( pd->source==FD_TXN_PD_SRC_FIXTURE ) ) {
+      direct_acc = pd->fixture;
+      if( FD_UNLIKELY( !direct_acc || !direct_acc->lamports ) ) return NULL;
+    }
+  }
+
+  if( FD_UNLIKELY( direct_acc ) ) {
+    owner      = direct_acc->owner;
+    prefix     = direct_acc->data;
+    full_bytes = direct_acc->data;
+    data_len   = direct_acc->data_len;
+  } else if( FD_UNLIKELY( pd->source==FD_TXN_PD_SRC_OVERLAY ) ) {
+    fd_bundle_overlay_entry_t const * ent = pd->overlay;
+    if( FD_UNLIKELY( !ent || !ent->lamports ) ) return NULL;
+    owner      = ent->owner;
+    prefix     = ctx->runtime->bundle->buf + ent->data_off;
+    full_bytes = prefix;
+    data_len   = ent->data_len;
+  } else {
+    int is_parent = ( pd->source==FD_TXN_PD_SRC_PARENT );
+    if( FD_UNLIKELY( is_parent && pd->pd_write ) ) return NULL;
+    read_fork  = is_parent ? ctx->bank->parent_accdb_fork_id : ctx->bank->accdb_fork_id;
+    check_slot = !is_parent;
+    if( FD_UNLIKELY( !pd_hdr_read( ctx->runtime, read_fork, &pd->key, is_parent, pd->parent_gen,
+                                   owner_buf, prefix_buf, &data_len ) ) ) return NULL;
+    owner  = owner_buf;
+    prefix = prefix_buf;
+  }
+
+  if( FD_UNLIKELY( data_len<PROGRAMDATA_METADATA_SIZE ) ) return NULL;
+  fd_bpf_state_t pd_state[1];
+  if( FD_UNLIKELY( fd_bpf_state_decode( pd_state, prefix, PROGRAMDATA_METADATA_SIZE ) ||
+                   pd_state->discriminant!=FD_BPF_STATE_PROGRAM_DATA ) ) return NULL;
+  if( FD_UNLIKELY( check_slot && pd_state->inner.program_data.slot>=ctx->bank->f.slot ) ) return NULL;
+
+  fd_prog_info_t pinfo[1];
+  if( FD_UNLIKELY( !fd_prog_info_from_meta( pinfo, pd_pubkey->uc, owner, prefix, PROGRAMDATA_METADATA_SIZE, data_len ) ) ) return NULL;
+
+  if( FD_UNLIKELY( full_bytes ) ) {
+    return fd_progcache_pull_lazy( ctx->runtime->progcache, ctx->bank->progcache_fork_id,
+                                   program_id, load_env, pinfo, full_bytes, NULL, NULL );
+  }
+  struct pd_lazy_fetch_ctx fctx = {
+    .runtime         = ctx->runtime,
+    .fork_id         = read_fork,
+    .pd_pubkey       = pd_pubkey->uc,
+    .expected_owner  = owner,
+    .expected_prefix = prefix,
+    .expected_len    = data_len,
+  };
+  return fd_progcache_pull_lazy( ctx->runtime->progcache, ctx->bank->progcache_fork_id,
+                                 program_id, load_env, pinfo, NULL, pd_lazy_fetch, &fctx );
+}
+
 int
 fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L127-L153 */
@@ -2230,16 +2404,20 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
      account's respective program data account is uninitialized. This should only
      happen when the account is closed.
 
-     The programdata account here is fetched via fd_runtime_get_executable_account,
-     which may return a copy read from the parent fork.  A parent copy's
-     program_data.slot cannot reflect a current-slot deploy/upgrade/extend/close,
-     so the DelayVisibility gate below is provenance-aware: current-fork copies keep
-     the slot comparison, parent-fork copies gate on the accdb pd_write probe
-     result instead. */
+     Implicit programdata accounts are resolved via txn_out->accounts.pd[]
+     without pinning Class-7 accdb cache lines.  A frozen parent copy's
+     program_data.slot cannot reflect a current-slot deploy/upgrade/extend/
+     close, so the DelayVisibility gate below is provenance-aware: listed,
+     same-fork, and overlay copies keep the slot comparison, while frozen
+     parent copies gate on the accdb pd_write probe result instead. */
 
+  FD_STATIC_ASSERT( FD_RUNTIME_PD_HDR_PREFIX_SZ==PROGRAMDATA_METADATA_SIZE, pd_hdr_prefix_sz );
   uchar is_deprecated = !memcmp( program_account.acc->owner, &fd_solana_bpf_loader_deprecated_program_id, sizeof(fd_pubkey_t) );
 
-  fd_acc_t const * progdata_ro = program_account.acc;
+  fd_prog_load_env_t load_env[1]; fd_prog_load_env_from_bank( load_env, ctx->bank );
+  fd_progcache_t *     progcache   = ctx->runtime->progcache;
+  fd_progcache_rec_t * cache_entry = NULL;
+
   if( !memcmp( program_account.acc->owner, &fd_solana_bpf_loader_upgradeable_program_id, sizeof(fd_pubkey_t) ) ) {
     fd_bpf_state_t program_account_state[1];
     err = fd_bpf_loader_program_get_state( program_account.acc, program_account_state );
@@ -2247,71 +2425,17 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
       fd_log_collector_msg_literal( ctx, "Program is not deployed" );
       return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
     }
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/program_loader.rs#L51-L53
-       Program account and program data account discriminants get checked when loading in program accounts
-       into the program cache. If the discriminants are incorrect, the program is marked as closed. */
     if( FD_UNLIKELY( program_account_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) {
-      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L167-L176
-         Agave's program cache will add any non-migrating built-ins as built-in
-         accounts, even though they might be owned by the BPF loader. In these
-         cases, Agave does not log this message. Meanwhile, non-migrating
-         built-in programs do not use the BPF loader, by definition. */
       if( !fd_is_non_migrating_builtin_program( program_id ) ) {
         fd_log_collector_msg_literal( ctx, "Program is not deployed" );
       }
       return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
     }
-
-    fd_pubkey_t * programdata_pubkey = &program_account_state->inner.program.programdata_address;
-    int from_parent_copy   = 0;
-    int pd_write_this_slot = 0;
-    progdata_ro = fd_runtime_get_executable_account( ctx->txn_out, programdata_pubkey, &from_parent_copy, &pd_write_this_slot );
-    if( FD_UNLIKELY( !progdata_ro ) ) {
-      fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-      return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-    }
-
-    if( FD_UNLIKELY( progdata_ro->data_len<PROGRAMDATA_METADATA_SIZE ) ) {
-      fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-      return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-    }
-
-    fd_bpf_state_t program_data_account_state[1];
-    err = fd_bpf_loader_program_get_state( progdata_ro, program_data_account_state );
-    if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
-      fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-      return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-    }
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/program_loader.rs#L55-L62
-       Same as above comment. Program data discriminant must be set correctly. */
-    if( FD_UNLIKELY( program_data_account_state->discriminant!=FD_BPF_STATE_PROGRAM_DATA ) ) {
-      /* The account is closed. */
-      fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-      return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-    }
-
-    ulong program_data_slot = program_data_account_state->inner.program_data.slot;
-    if( FD_LIKELY( !from_parent_copy ) ) {
-      if( FD_UNLIKELY( program_data_slot>=ctx->bank->f.slot ) ) {
-        /* The account was likely just deployed or upgraded. Corresponds to
-           'LoadedProgramType::DelayVisibility' */
-        fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-        return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-      }
-    } else {
-      if( FD_UNLIKELY( pd_write_this_slot ) ) {
-        fd_log_collector_msg_literal( ctx, "Program is not deployed" );
-        return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
-      }
-    }
+    cache_entry = pull_upgradeable_program( ctx, program_id, &program_account_state->inner.program.programdata_address, load_env );
+  } else {
+    cache_entry = fd_progcache_pull( progcache, ctx->bank->progcache_fork_id, program_id, load_env, program_account.acc );
   }
 
-  fd_prog_load_env_t load_env[1]; fd_prog_load_env_from_bank( load_env, ctx->bank );
-  fd_progcache_t * progcache = ctx->runtime->progcache;
-  fd_progcache_rec_t * cache_entry =
-      fd_progcache_pull( progcache, ctx->bank->progcache_fork_id, program_id, load_env, progdata_ro );
   if( FD_UNLIKELY( !cache_entry ) ) {
     fd_log_collector_msg_literal( ctx, "Program is not deployed" );
     return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;

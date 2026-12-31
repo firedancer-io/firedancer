@@ -779,7 +779,7 @@ telemetry = true
     #
     # The default value of 13 GiB is large enough to have near-optimal
     # performance on mainnet.  The cache size has a minimum bound below
-    # which the validator will refuse to boot (~4.04 GiB, i.e. 5 GiB).
+    # which the validator will refuse to boot (~2.65 GiB, i.e. 3 GiB).
     # Transactions execute in-place in the cache memory to save on data
     # copies, so the minimum cache size is the smallest amount of memory
     # needed to hold a worst-case single transaction (bundle carry state
