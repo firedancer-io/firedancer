@@ -39,7 +39,7 @@ FD_FN_PURE static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_pfetch_tile_t), sizeof(fd_pfetch_tile_t)                             );
-  l = FD_LAYOUT_APPEND( l, fd_accdb_align(),          fd_accdb_footprint( tile->pfetch.max_live_slots, 0 ) );
+  l = FD_LAYOUT_APPEND( l, fd_accdb_align(),          fd_accdb_footprint( tile->pfetch.max_live_slots, FD_ACCDB_JOIN_READONLY ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -103,7 +103,7 @@ unprivileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_pfetch_tile_t * ctx    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_pfetch_tile_t), sizeof(fd_pfetch_tile_t)                             );
-  void *             _accdb = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),          fd_accdb_footprint( tile->pfetch.max_live_slots, 0 ) );
+  void *             _accdb = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),          fd_accdb_footprint( tile->pfetch.max_live_slots, FD_ACCDB_JOIN_READONLY ) );
   memset( ctx, 0, sizeof(fd_pfetch_tile_t) );
 
   fd_accdb_shmem_t * accdb_shmem_ro = fd_accdb_shmem_join( fd_topo_obj_laddr( topo, tile->pfetch.accdb_obj_id ) );

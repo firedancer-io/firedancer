@@ -14,8 +14,9 @@
 
 FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_STORE_FD_RW, stake_spill_fd_store_rw );
 FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_STORE_FD_RO, stake_spill_fd_store_ro );
-FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_ACCDB_FD_RW, stake_spill_fd_accdb_rw );
-FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_ACCDB_FD_RO, stake_spill_fd_accdb_ro );
+FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_ACCDB_FD_RW,     stake_spill_fd_accdb_rw     );
+FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_ACCDB_FD_RO,     stake_spill_fd_accdb_ro     );
+FD_STATIC_ASSERT( FD_STAKE_DELEGATIONS_FD!=FD_ACCDB_FD_DIRECT, stake_spill_fd_accdb_direct );
 
 FD_STATIC_ASSERT( offsetof( fd_stake_state_t, stake_type  )==  0UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_stake_state_t, initialized )==  4UL, layout );
