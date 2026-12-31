@@ -280,6 +280,10 @@ done_packing( fd_motor_tile_t *         ctx,
   dst->pack_start_ns    = msg->pack_start_ns;
   dst->pack_end_ns      = msg->pack_end_ns;
 
+  dst->prefix_microblock_count = msg->prefix_microblock_count;
+  dst->prefix_txn_count        = msg->prefix_txn_count;
+  dst->prefix_data_bytes       = msg->prefix_data_bytes;
+
   /* publish alpentick to replay */
 
   ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );

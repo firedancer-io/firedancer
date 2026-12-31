@@ -75,6 +75,10 @@ struct fd_poh_leader_slot_ended {
   int   pack_end_reason;
   long  pack_start_ns;
   long  pack_end_ns;
+
+  ulong prefix_microblock_count; /* see fd_done_packing_t */
+  ulong prefix_txn_count;
+  ulong prefix_data_bytes;
 };
 
 typedef struct fd_poh_leader_slot_ended fd_poh_leader_slot_ended_t;
