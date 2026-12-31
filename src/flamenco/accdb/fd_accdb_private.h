@@ -252,6 +252,7 @@ typedef struct fd_accdb_accmeta fd_accdb_accmeta_t;
 
 FD_STATIC_ASSERT( alignof(fd_accdb_accmeta_t)==64, layout );
 FD_STATIC_ASSERT( sizeof (fd_accdb_accmeta_t)==64, layout );
+FD_STATIC_ASSERT( sizeof (fd_accdb_accmeta_t)==FD_ACCDB_ACCMETA_SZ, layout );
 FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_t, cache_idx), layout );
 
 #define FD_ACCDB_DATA_CIDX(d)  ( (uint)(d) )
@@ -313,13 +314,13 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
        chain head.  Cleared only when the accmeta is reinitialized from
        the pool.
 
-   The on-disk fd_accdb_disk_meta_t.size is only the raw data length,
-   written via FD_ACCDB_SIZE_DATA.  It includes neither the executable
-   bit nor the cache/PD flags.  Compaction preserves these record
-   headers verbatim. */
+   The on-disk fd_accdb_disk_meta_t.size holds the data length and the
+   executable bit at the same positions (FD_ACCDB_DISK_*), and none of
+   the in-memory flags.  Compaction preserves record headers verbatim. */
 
 #define FD_ACCDB_SIZE_EXEC_BIT        (1U<<31)
 #define FD_ACCDB_SIZE_CACHE_VALID_BIT (1U<<30)
+#define FD_ACCDB_SIZE_HOT_BIT         (1U<<29)
 #define FD_ACCDB_SIZE_PD_WRITE_BIT    (1U<<28)
 #define FD_ACCDB_SIZE_UNLINKED_BIT    (1U<<27)
 #define FD_ACCDB_SIZE_MASK            ((1U<<27)-1U)
@@ -327,10 +328,12 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_SIZE_DATA(packed)    ((packed) & FD_ACCDB_SIZE_MASK)
 #define FD_ACCDB_SIZE_EXEC(packed)    (!!((packed) & FD_ACCDB_SIZE_EXEC_BIT))
 #define FD_ACCDB_SIZE_CACHE_VALID(p)  (!!((p) & FD_ACCDB_SIZE_CACHE_VALID_BIT))
+#define FD_ACCDB_SIZE_HOT(p)          (!!((p) & FD_ACCDB_SIZE_HOT_BIT))
 #define FD_ACCDB_SIZE_PD_WRITE(p)     (!!((p) & FD_ACCDB_SIZE_PD_WRITE_BIT))
 #define FD_ACCDB_SIZE_UNLINKED(p)     (!!((p) & FD_ACCDB_SIZE_UNLINKED_BIT))
 
 FD_STATIC_ASSERT( (10UL<<20) < (1UL<<27), unlinked_bit_collides_with_len );
+FD_STATIC_ASSERT( FD_ACCDB_SIZE_EXEC_BIT==FD_ACCDB_DISK_EXEC_BIT && FD_ACCDB_SIZE_MASK==FD_ACCDB_DISK_SIZE_MASK, disk_size_word );
 
 /* fd_accdb_acc_unlinked returns 1 if acc was unlinked from its hash
    chain after the caller loaded its map.next (see the unlinked bit
@@ -638,6 +641,10 @@ struct fd_accdb_shmem_private {
   ulong chain_cnt;
   ulong max_live_slots;
   ulong max_accounts;
+  ulong acc_max;        /* acc_pool capacity (R) */
+  ulong loc_bkt_cnt;    /* location table buckets, 0 if L is off */
+  ulong loc_off;        /* location table, from shmem base */
+  int   loc_hint_active; /* 1 while cache_region[0] holds incremental snapshot loc hints (slot_idx, rec_sz per acc_pool ele) */
   ulong chunk_max;
 
   /* Hard upper bound on concurrent joiners, set at construction.
@@ -731,6 +738,12 @@ struct fd_accdb_shmem_private {
      UINT_MAX when empty; tail is the first acc pushed, so the drain needs
      no walk to find it. */
 
+  /* acc_pool accmetas taken and not yet released (location table
+     mode drives R eviction by it), and how many the retired batch
+     holds. */
+  ulong acc_live __attribute__((aligned(64)));
+  ulong deferred_acc_cnt;
+
   uint  deferred_acc_head;
   uint  deferred_acc_tail;
   ulong deferred_epoch; /* epoch tag of the retired batch (accs and fork slots) */
@@ -805,6 +818,15 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
 }
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_accdb_shmem_loc points loc at shmem's location table (disabled,
+   bkt_cnt 0, if shmem has none). */
+
+static inline fd_accdb_loc_t *
+fd_accdb_shmem_loc( fd_accdb_shmem_t const * shmem,
+                    fd_accdb_loc_t *         loc ) {
+  return fd_accdb_loc_init( loc, (uchar *)shmem + shmem->loc_off, shmem->loc_bkt_cnt, shmem->seed+3UL );
+}
 
 /* fd_accdb_set_preevict_interval sets the minimum ticks between this
    join's background pre-eviction watermark scans (default ~100000; 0
