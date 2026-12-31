@@ -28,13 +28,11 @@
 #include "../../../util/net/fd_eth.h"
 #include "../../../util/net/fd_ip4.h"
 #include "../../../util/net/fd_gre.h"
-#include "../../../util/pod/fd_pod_format.h"
 
 #include <unistd.h>
 #include <linux/if.h> /* struct ifreq */
 #include <sys/ioctl.h>
 #include <linux/if_arp.h>
-#include <linux/rtnetlink.h>
 #include <linux/futex.h>
 
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
@@ -568,28 +566,9 @@ after_frag( fd_net_ctx_t *      ctx,
             ulong               tsorig,
             ulong               tspub,
             fd_stem_context_t * stem ) {
-  (void)seq; (void)sig; (void)tsorig; (void)tspub; (void)stem;
+  (void)seq; (void)sig; (void)tsorig; (void)tspub;
 
-  if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
-    fd_iproute_msg_t const * msg = &ctx->net.iproute_msg;
-    if( msg->op==FD_IPROUTE_OP_FLUSH ) {
-      fd_fib4_clear( ctx->net.router.fib_local );
-      fd_fib4_clear( ctx->net.router.fib_main );
-      return;
-    }
-    fd_fib4_t * fib;
-    if( msg->table_id==RT_TABLE_LOCAL ) fib = ctx->net.router.fib_local;
-    else if( msg->table_id==RT_TABLE_MAIN ) fib = ctx->net.router.fib_main;
-    else return;
-    if( msg->op==FD_IPROUTE_OP_UPSERT && FD_UNLIKELY( !fd_fib4_insert( fib, msg->dst_addr, msg->prefix, msg->prio, &msg->hop ) ) ) {
-      FD_LOG_WARNING(( "route update dropped: route table full (increase [tiles.netlink].max_routes or [tiles.netlink].max_peer_routes)" ));
-      if( FD_UNLIKELY( ctx->net.kind_id==0UL ) ) {
-        fd_stem_publish( stem, ctx->net.router.netlnk_out_idx, FD_NETLINK_ROUTE4_SYNC_SIG, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      }
-    }
-    else if( msg->op==FD_IPROUTE_OP_DELETE ) fd_fib4_remove( fib, msg->dst_addr, msg->prefix, msg->prio );
-    return;
-  }
+  if( FD_UNLIKELY( fd_net_iproute_msg_apply( &ctx->net, in_idx, ctx->net.kind_id==0UL ? stem : NULL ) ) ) return;
 
   /* Current send operation */
 
@@ -1116,17 +1095,6 @@ privileged_init( fd_topo_t const *      topo,
   }
 }
 
-static void
-init_device_table( fd_net_ctx_t * ctx,
-                   void *         netdev_tbl_shm,
-                   void *         netdev_tbl_local ) {
-  FD_TEST( fd_netdev_tbl_join( &ctx->net.router.netdev_shared, netdev_tbl_shm ) );
-  FD_TEST( fd_netdev_tbl_new( netdev_tbl_local, NETDEV_MAX, BOND_MASTER_MAX ) );
-  FD_TEST( fd_netdev_tbl_join( &ctx->net.router.netdev_tbl, netdev_tbl_local ) );
-  ctx->netdev_seq = fd_netdev_tbl_copy( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared );
-  fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
-}
-
 FD_FN_UNUSED static void
 unprivileged_init( fd_topo_t const *      topo,
                    fd_topo_tile_t const * tile ) {
@@ -1140,8 +1108,7 @@ unprivileged_init( fd_topo_t const *      topo,
   void * netdev_tbl_local = FD_SCRATCH_ALLOC_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
   void * fib_local_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_fib4_align(),       fd_fib4_footprint( tile->xdp.route_max, tile->xdp.route_peer_max ) );
   void * fib_main_mem     = FD_SCRATCH_ALLOC_APPEND( l, fd_fib4_align(),       fd_fib4_footprint( tile->xdp.route_max, tile->xdp.route_peer_max ) );
-  FD_TEST( fd_fib4_join( ctx->net.router.fib_local, fd_fib4_new( fib_local_mem, tile->xdp.route_max, tile->xdp.route_peer_max, tile->xdp.route_peer_seed ) ) );
-  FD_TEST( fd_fib4_join( ctx->net.router.fib_main,  fd_fib4_new( fib_main_mem,  tile->xdp.route_max, tile->xdp.route_peer_max, tile->xdp.route_peer_seed ) ) );
+  fd_net_router_init_fib4( &ctx->net.router, fib_local_mem, fib_main_mem, tile->xdp.route_max, tile->xdp.route_peer_max, tile->xdp.route_peer_seed );
 
   ctx->net.kind_id  = tile->kind_id;
   ctx->net.tile_cnt = fd_topo_tile_name_cnt( topo, tile->name );
@@ -1189,22 +1156,8 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->tx_flusher[ j ].prefbusy_stall_timeout_ticks = (long)( PREFBUSY_STALL_TIMEOUT_NS * fd_tempo_tick_per_ns( NULL ) );
   }
 
-  ulong neigh4_obj_id = tile->xdp.neigh4_obj_id;
-  ulong ele_max   = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.ele_max",   neigh4_obj_id );
-  ulong probe_max = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.probe_max", neigh4_obj_id );
-  ulong seed      = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.seed",      neigh4_obj_id );
-  if( FD_UNLIKELY( (ele_max==ULONG_MAX) | (probe_max==ULONG_MAX) | (seed==ULONG_MAX) ) )
-    FD_LOG_ERR(( "neigh4 hmap properties not set" ));
-  if( FD_UNLIKELY( !fd_neigh4_hmap_join(
-      ctx->net.router.neigh4,
-      fd_topo_obj_laddr( topo, neigh4_obj_id ),
-      ele_max,
-      probe_max,
-      seed ) ) ) {
-    FD_LOG_ERR(( "fd_neigh4_hmap_join failed" ));
-  }
-
-  init_device_table( ctx, fd_topo_obj_laddr( topo, tile->xdp.netdev_tbl_obj_id ), netdev_tbl_local );
+  fd_net_router_join_neigh4( &ctx->net.router, topo, tile->xdp.neigh4_obj_id );
+  ctx->netdev_seq = fd_net_tile_init_netdev( &ctx->net, fd_topo_obj_laddr( topo, tile->xdp.netdev_tbl_obj_id ), netdev_tbl_local );
 
   /* Initialize TX free ring */
 
