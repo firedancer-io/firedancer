@@ -2,7 +2,8 @@
    io_uring replaced by an in-memory accounts.db.  Every read must be 4 KiB
    aligned in offset, length and buffer (O_DIRECT), must stay inside
    the partition it started in, and every frag must carry exactly the
-   partition bytes in order. */
+   partition bytes in order, one partition at a time, in the order
+   compaction wants them. */
 
 #define _GNU_SOURCE
 #include <unistd.h>
@@ -112,6 +113,8 @@ test_submit( fd_io_uring_sq_t * sq,
 }
 
 static fd_snaprd_t       ctx[1];
+static fd_accdb_shmem_t *     shmem;
+static fd_accdb_partition_t * pool;
 static fd_stem_context_t stem[1];
 static fd_frag_meta_t *  mcache;
 static ulong             seqs[1];
@@ -134,15 +137,16 @@ setup( void ) {
   mcache = fd_mcache_join( fd_mcache_new( mcache_mem, DEPTH, 0UL, 0UL ) );
   FD_TEST( mcache );
 
-  /* the read path only looks at accdb's snapshot sync word */
+  /* snaprd reads accdb's snapshot sync word and partition state */
   ulong shmem_fp = fd_accdb_shmem_footprint( 1024UL, 16UL, 128UL, 32UL, 42UL<<20, 1UL, 1UL, 0UL );
   FD_TEST( shmem_fp );
   void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
-  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( shmem_mem, 1024UL, 16UL, 128UL, 32UL, 32UL<<20,
+  shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( shmem_mem, 1024UL, 16UL, 128UL, 32UL, PART_FULL_SZ,
                           42UL<<20, 1UL, 0, 42UL, 1UL, 0UL ) );
   FD_TEST( shmem );
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  pool = (fd_accdb_partition_t *)( (uchar *)shmem + shmem->partition_pool_off );
 
   ctx->accdb           = shmem;
   ctx->accdb_direct_fd = DIRECT_FD;
@@ -165,35 +169,57 @@ setup( void ) {
   };
 }
 
+/* part_set makes accdb partition idx hold sz bytes. */
+
+static fd_accdb_partition_t *
+part_set( ulong idx,
+          ulong sz ) {
+  fd_accdb_partition_t * p = &pool[ idx ];
+  p->write_offset      = sz;
+  p->compaction_offset = 0UL;
+  p->bytes_freed       = 0UL;
+  p->queued            = 0;
+  p->compacting_now    = 0;
+  shmem->partition_max = fd_ulong_max( shmem->partition_max, idx+1UL );
+  return p;
+}
+
+/* start_read has accdb mark the partitions to scan, as the accdb tile
+   does on SCAN, and starts reading them. */
+
 static void
 start_read( void ) {
-  ctx->state    = SNAPRD_STATE_READ;
-  ctx->part_idx = 0UL;
-  ctx->read_eom = 0;
+  memset( shmem->snap_unread_sz, 0, sizeof(shmem->snap_unread_sz) ); /* the last snapshot is done */
+  FD_TEST( fd_accdb_shmem_snap_scan_begin( shmem ) );
+  backup_disk_load( ctx );
+  ctx->state = SNAPRD_STATE_READ;
   next_partition( ctx );
 }
 
-/* run_read reads ctx->part[] to the end, checking each frag against the
-   file as snapmk would see it.  The consumer checks and releases a frag
-   once lag newer ones were published.  Returns the number of frags. */
+/* run_read reads every partition, checking each frag against the file
+   as snapmk would see it.  order holds the cnt partitions to expect.
+   The consumer checks and releases a frag once lag newer ones were
+   published.  Returns the number of frags. */
 
 static ulong
-run_read( ulong lag ) {
+run_read( ulong         lag,
+          ulong const * order,
+          ulong         cnt ) {
   FD_TEST( lag<DEPTH );
-  start_read();
   memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
+  start_read();
   read_bytes = 0UL;
 
   ulong expect_total = 0UL;
-  for( ulong i=0UL; i<ctx->part_cnt; i++ ) expect_total += ctx->part[ i ].sz;
+  for( ulong i=0UL; i<cnt; i++ ) expect_total += pool[ order[ i ] ].write_offset;
+  FD_TEST( ctx->metrics.export_total_bytes==expect_total );
 
   ulong expect_idx  = 0UL;
   ulong expect_cur  = 0UL;
   ulong expect_read = 0UL;
   ulong seq0        = seqs[0];
   ulong cons        = seq0;
-  int   eom         = 0;
-  while( !eom ) {
+  for(;;) {
     if( ctx->state==SNAPRD_STATE_READ ) {
       ulong seq = seqs[0];
       cr_avail[0] = DEPTH-(seq-cons);
@@ -204,34 +230,29 @@ run_read( ulong lag ) {
       if( ctx->state==SNAPRD_STATE_READ && seqs[0]-cons<=lag ) continue;
     }
 
-    while( expect_idx<ctx->part_cnt && expect_cur==ctx->part[ expect_idx ].sz ) {
-      expect_idx++;
-      expect_cur = 0UL;
-    }
-    ulong expect_sz = expect_idx<ctx->part_cnt ? ctx->part[ expect_idx ].sz : 0UL;
-    ulong frag_sz   = fd_ulong_min( MTU, expect_sz-expect_cur );
-
     fd_frag_meta_t const * m = mcache + fd_mcache_line_idx( cons, DEPTH );
     FD_TEST( m->seq==cons );
+    cons++;
+    if( fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_DISK_END ) {
+      FD_TEST( !m->sz && !m->tspub );
+      break;
+    }
+    FD_TEST( expect_idx<cnt );
+    ulong expect_sz = pool[ order[ expect_idx ] ].write_offset;
+    ulong frag_sz   = fd_ulong_min( MTU, expect_sz-expect_cur );
     FD_TEST( m->tspub==frag_sz );
     FD_TEST( m->sz==fd_ulong_min( frag_sz, USHORT_MAX ) );
     FD_TEST( fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_DISK_FRAG );
     FD_TEST( m->chunk>=ctx->out.chunk0 && m->chunk<=ctx->out.wmark );
-    if( frag_sz ) {
-      FD_TEST( m->sig==ctx->part[ expect_idx ].file_off+expect_cur );
-      image_check( fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ), m->sig, frag_sz );
-      expect_read += fd_ulong_align_up( frag_sz, 4096UL );
-    }
-    expect_cur += frag_sz;
-    eom = fd_frag_meta_ctl_eom( m->ctl );
-    cons++;
+    FD_TEST( m->sig==order[ expect_idx ]*PART_FULL_SZ+expect_cur );
+    image_check( fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ), m->sig, frag_sz );
+    expect_read += fd_ulong_align_up( frag_sz, 4096UL );
+    expect_cur  += frag_sz;
+    FD_TEST( fd_frag_meta_ctl_eom( m->ctl )==( expect_cur==expect_sz ) );
+    if( expect_cur==expect_sz ) { expect_idx++; expect_cur = 0UL; }
   }
 
-  while( expect_idx<ctx->part_cnt && expect_cur==ctx->part[ expect_idx ].sz ) {
-    expect_idx++;
-    expect_cur = 0UL;
-  }
-  FD_TEST( expect_idx==ctx->part_cnt );
+  FD_TEST( expect_idx==cnt );
   FD_TEST( ctx->state==SNAPRD_STATE_IDLE && cons==seqs[0] );
   FD_TEST( !fake_pending_cnt && ctx->read_head==ctx->read_tail );
   FD_TEST( ctx->metrics.bytes_read==expect_read );
@@ -241,33 +262,37 @@ run_read( ulong lag ) {
 }
 
 static void
-part_set( ulong idx,
-          ulong sz ) {
-  ctx->part[ idx ].file_off = idx*PART_FULL_SZ;
-  ctx->part[ idx ].sz       = sz;
-}
-
-static void
 test_read( void ) {
   /* a 1234 byte tail, an exact frag, a sub-block partition, empty
-     partitions at both ends; 9 frags wrap the 4 deep ring twice */
+     partitions at both ends and one compacted away; 9 frags wrap the 4
+     deep ring twice.  Idle ones go by bytes freed, most first. */
   part_set( 0UL, 0UL );
-  part_set( 1UL, 6UL*MTU+1234UL );
+  part_set( 1UL, 6UL*MTU+1234UL )->bytes_freed = 10UL;
   part_set( 2UL, MTU );
-  part_set( 3UL, 4095UL );
+  part_set( 3UL, 4095UL )->bytes_freed = 100UL;
   part_set( 4UL, 0UL );
-  ctx->part_cnt = 5UL;
+  part_set( 5UL, MTU )->compaction_offset = MTU;
+  ulong const order0[] = { 3UL, 1UL, 2UL };
   for( ulong lag=0UL; lag<DEPTH; lag++ ) {
     read_cnt = 0UL;
-    FD_TEST( run_read( lag )==9UL );
+    FD_TEST( run_read( lag, order0, 3UL )==10UL );
     /* 7 full frags take 4 short preads each, the two tails one each */
     if( ctx->ring->ioring_fd<0 ) FD_TEST( read_cnt==7UL*4UL+2UL );
   }
 
-  /* no data on disk: one empty frag carrying eom, no read */
-  ctx->part_cnt = 0UL;
+  /* being compacted, then queued in queue order, then idle */
+  part_set( 1UL, MTU )->bytes_freed = 900UL;
+  part_set( 2UL, MTU )->queued = 1; pool[ 2 ].compaction_ready_epoch = 7UL;
+  part_set( 3UL, MTU )->queued = 1; pool[ 3 ].compaction_ready_epoch = 5UL;
+  part_set( 4UL, MTU )->compacting_now = 1;
+  part_set( 5UL, MTU );
+  ulong const order1[] = { 4UL, 3UL, 2UL, 1UL, 5UL };
+  FD_TEST( run_read( 0UL, order1, 5UL )==6UL );
+
+  /* no data on disk: just the end frag, no read */
+  for( ulong i=0UL; i<6UL; i++ ) part_set( i, 0UL );
   read_cnt = 0UL;
-  FD_TEST( run_read( 0UL )==1UL );
+  FD_TEST( run_read( 0UL, NULL, 0UL )==1UL );
   FD_TEST( !read_cnt );
 }
 
@@ -275,8 +300,8 @@ test_read( void ) {
 
 static void
 test_error( void ) {
-  uint const states[] = { SNAPRD_STATE_IDLE, SNAPRD_STATE_CAPTURE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
-  for( ulong i=0UL; i<4UL; i++ ) {
+  uint const states[] = { SNAPRD_STATE_IDLE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
+  for( ulong i=0UL; i<3UL; i++ ) {
     ctx->state = states[ i ];
     ulong seq = seqs[0];
     ulong reads = read_cnt;
@@ -291,11 +316,22 @@ test_error( void ) {
     fd_frag_meta_t const * m = mcache + fd_mcache_line_idx( seq, DEPTH );
     FD_TEST( !m->sz && fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_FAIL );
   }
-  after_frag( ctx, 0UL, 2UL, FD_SNAPMK_MSG_CTRL_READ, 0UL, 0UL, 0UL, stem );
-  FD_TEST( ctx->state==SNAPRD_STATE_CAPTURE );
-  ctx->part_cnt = 1UL;
   part_set( 0UL, 4096UL );
-  FD_TEST( run_read( 0UL )==1UL && read_bytes==4096UL );
+
+  /* a write in flight holds back the reads */
+  int busy = 0;
+  int poll_in = 1;
+  shmem->joiner_cnt             = 1UL;
+  shmem->joiner_epochs[ 0 ].val = 5UL;
+  after_frag( ctx, 0UL, 2UL, FD_SNAPMK_MSG_CTRL_READ, 0UL, 0UL, 0UL, stem );
+  after_credit( ctx, stem, &poll_in, &busy );
+  FD_TEST( ctx->state==SNAPRD_STATE_DRAIN );
+  shmem->joiner_epochs[ 0 ].val = ULONG_MAX;
+  after_credit( ctx, stem, &poll_in, &busy );
+  FD_TEST( ctx->state==SNAPRD_STATE_READ );
+
+  ulong const order[] = { 0UL };
+  FD_TEST( run_read( 0UL, order, 1UL )==2UL && read_bytes==4096UL );
 }
 
 /* ERROR with reads in flight waits for them, and gives their buffers
@@ -304,7 +340,6 @@ test_error( void ) {
 static void
 test_cancel( void ) {
   part_set( 0UL, 8UL*MTU );
-  ctx->part_cnt = 1UL;
   start_read();
 
   ulong chunk = ctx->out.chunk;
