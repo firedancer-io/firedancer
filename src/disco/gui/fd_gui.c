@@ -1543,13 +1543,17 @@ fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
   }
 
   /* state transitions */
+  int has_tip_slot = gui->summary.slots_max_turbine[ 0 ].slot!=ULONG_MAX
+                  || gui->summary.slot_turbine!=ULONG_MAX
+                  || gui->summary.slots_max_repair[ 0 ].slot!=ULONG_MAX
+                  || gui->summary.slot_repair!=ULONG_MAX;
   if( FD_UNLIKELY( gui->summary.slot_caught_up!=ULONG_MAX ) ) {
     gui->summary.boot_progress.phase = FD_GUI_BOOT_PROGRESS_TYPE_RUNNING;
     for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
       fd_gui_ema_init( &gui->summary.accdb->tier_fill_bps_ema[ k ], now, FD_GUI_ACCDB_EMA_HALF_LIFE_NS );
       fd_gui_ema_init( &gui->summary.accdb->tier_free_bps_ema[ k ], now, FD_GUI_ACCDB_EMA_HALF_LIFE_NS );
     }
-  } else if( FD_LIKELY( snapshot_phase == FD_SNAPCT_STATE_SHUTDOWN && wfs_state==FD_GOSSIP_WFS_STATE_DONE && ( gui->summary.slots_max_turbine[ 0 ].slot!=ULONG_MAX || gui->summary.slot_turbine!=ULONG_MAX ) && gui->summary.slot_tower!=ULONG_MAX ) ) {
+  } else if( FD_LIKELY( snapshot_phase == FD_SNAPCT_STATE_SHUTDOWN && wfs_state==FD_GOSSIP_WFS_STATE_DONE && has_tip_slot && gui->summary.slot_tower!=ULONG_MAX ) ) {
     if( FD_UNLIKELY( fd_gui_wfs_mode( gui )==FD_WFS_MODE_MATCH ) ) {
       if( FD_UNLIKELY( gui->summary.slot_caught_up==ULONG_MAX ) ) {
         gui->summary.slot_caught_up = fd_gui_boot_snapshot_slot( gui );
