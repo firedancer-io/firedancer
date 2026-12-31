@@ -69,7 +69,7 @@ FD_ENV_STRIP_CMDLINE_IMPL( double,       double )
 
 #undef FD_ENV_STRIP_CMDLINE_IMPL
 
-#elif FD_LOG_STYLE==1 /* generic embedded target */
+#elif FD_ENV_STYLE==1 /* generic embedded target */
 
 #define FD_ENV_STRIP_CMDLINE_IMPL( T, what )                                   \
 T                                                                              \
