@@ -777,14 +777,14 @@ telemetry = true
     # have enough memory available, you could dedicate it all to the
     # cache and then never read from or write to disk during operation.
     #
-    # The default value of 13 GiB is large enough to have near-optimal
+    # The default value of 5 GiB is large enough to have near-optimal
     # performance on mainnet.  The cache size has a minimum bound below
     # which the validator will refuse to boot (~2.65 GiB, i.e. 3 GiB).
     # Transactions execute in-place in the cache memory to save on data
     # copies, so the minimum cache size is the smallest amount of memory
     # needed to hold a worst-case single transaction (bundle carry state
     # lives in execle scratch).
-    cache_size_gib = 13
+    cache_size_gib = 5
 
     # The size of the in-memory account index, in GiB.  Each account
     # version in memory takes 64 bytes.  0 keeps the index for every
@@ -798,7 +798,7 @@ telemetry = true
     # accounts file.  Using a rooted account whose index entry is not
     # cached costs one small extra read, and looking up an account that
     # does not exist costs no read at all.
-    index_cache_size_gib = 0
+    index_cache_size_gib = 1
 
 [runtime]
     # Certain slots are considered "live" in the validator if we must
