@@ -196,6 +196,15 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* fd_accdb_shmem_nearly_full returns 1 if acc_pool is running low on
+   entries (~1% left when start==0 to cancel a running snapshot, ~2%
+   when start==1 to avoid starting one that would immediately cancel;
+   at least 1/2 entries for small pools). */
+
+int
+fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb,
+                            int                      start );
+
 FD_PROTOTYPES_END
 
 /* fd_accdb_delta tracks account addresses changed since a full snap.

@@ -64,6 +64,8 @@ test_seek( int     fd,
 #include <stdlib.h>
 #include <sys/resource.h>
 
+static fd_accdb_shmem_t test_accdb_shmem[1] = {{ .max_accounts = 1000UL }};
+
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
 static void
@@ -85,6 +87,7 @@ check_disk_flush( void ) {
   ctx->zp_cnt = 1UL;
   ctx->zp_ready = 1UL;
   ctx->in_kind[0] = IN_KIND_SNAPZP;
+  ctx->accdb_shmem = test_accdb_shmem;
   ctx->state = SNAPMK_STATE_ACCDB_DISK;
   ctx->accparse->input_active = 1;
   int busy = 0, poll = 1;
@@ -120,6 +123,37 @@ check_done_replies( void ) {
   FD_TEST( !ctx->zp_ack_pending && ctx->zp_totals.account_cnt==5UL );
   FD_TEST( ctx->zp_totals.cached_account_cnt==2UL && ctx->zp_totals.disk_account_cnt==3UL );
   FD_TEST( ctx->zp_totals.compress_ticks==12UL );
+
+  /* Completion hands off DONE without blocking, publishes CREATED, and
+     disables input polling so the next start cannot share credits. */
+  fd_frag_meta_t meta[3][16] = {0};
+  fd_frag_meta_t * mcaches[] = { meta[0], meta[1], meta[2] };
+  ulong depths[] = { 16UL, 16UL, 16UL };
+  ulong seqs[]   = { 0UL, 0UL, 0UL };
+  ulong credits[] = { 16UL, 16UL, 16UL };
+  ulong min_credits = 16UL;
+  int   reliable[] = { 1, 1, 1 };
+  fd_stem_context_t stem[1] = {{
+    .mcaches = mcaches, .seqs = seqs, .depths = depths,
+    .cr_avail = credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = reliable
+  }};
+  ulong ack[2] = {0};
+  ctx->zp_cons_fseq[0] = &ack[0];
+  ctx->zp_cons_fseq[1] = &ack[1];
+  fd_snapmk_msg_t msg[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ctx->out.mem     = msg;
+  ctx->out.out_idx = 2UL;
+  ulong sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->accdb_snapshot_sync = &sync;
+  ctx->accdb_shmem         = test_accdb_shmem;
+  ctx->snap_idx            = 0U;
+  ctx->bank->slot          = 42UL;
+  int poll = 1, busy = 0;
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  FD_TEST( seqs[2]==1UL && meta[2][0].sig==FD_SNAPMK_MSG_CREATED );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && ctx->snap_idx==UINT_MAX && !poll );
 }
 
 /* Acknowledge requests to pause and resume compaction. */
@@ -139,6 +173,9 @@ mock_accdb( void * arg ) {
           int other = openat( ctx->snap_dir_fd, ".snapshot-x0.partial", O_CREAT|O_EXCL|O_RDWR, 0600 );
           FD_TEST( other>=0 && !close( other ) );
         }
+      }
+      if( ctx->accdb_shfork && ctx->accdb_root_fork && ctx->accdb_shmem ) {
+        ((fd_accdb_shmem_t *)ctx->accdb_shmem)->snap_gen = ctx->accdb_shfork[ ctx->accdb_root_fork->val ].generation;
       }
       fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
     }
@@ -177,6 +214,7 @@ check_start_error( fd_snapmk_t * ctx,
   ctx->accdb_root_fork     = &test_bank->accdb_fork_id;
   ctx->accdb_shfork        = fork;
   ctx->accdb_snapshot_sync = &sync;
+  ctx->accdb_shmem         = test_accdb_shmem;
   pthread_t thread;
   FD_TEST( !pthread_create( &thread, NULL, mock_accdb, ctx ) );
 
@@ -224,13 +262,27 @@ check_start_error( fd_snapmk_t * ctx,
 
   /* The next full sees the unusable slot before pausing accdb. */
   start.base_slot = start.slot;
+  /* While previous cleanup is still in DONE, snap_start waits (returns 0). */
+  sync = FD_ACCDB_SNAPSHOT_SYNC_DONE;
+  FD_TEST( snap_start( ctx, stem, &start )==0 );
+  sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  ctx->pool_idx = 1U;
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seq==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
-  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error && !ctx->pool_idx );
+
+  /* With accdb nearly full (start threshold = 2%), touches neither files nor accdb. */
+  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 980UL }} }};
+  ctx->accdb_shmem = full_shmem;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_ACCOUNT_SPACE );
+  FD_TEST( seq==5UL && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->pool[0].full_slot==43UL );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED && !ctx->error );
+  ctx->accdb_shmem = test_accdb_shmem;
 }
 
 /* Let the first write succeed partially and the next fail with EFBIG. */
@@ -255,6 +307,7 @@ check_partial_write( fd_snapmk_t * ctx ) {
 static void
 check_pool_loss( void ) {
   static fd_snapmk_t ctx[1];
+  ctx->accdb_shmem = test_accdb_shmem;
   char dir[] = "/tmp/test_snapmk_tile.XXXXXX";
   FD_TEST( mkdtemp( dir ) );
   int dfd = open( dir, O_RDONLY|O_DIRECTORY );
@@ -612,9 +665,16 @@ check_cancel( int             incremental,
   check_credit( ctx, stem, &busy, &blocked );
   FD_TEST( !blocked );
 
-  /* An error must get through even when a work link has no credit. */
+  /* An error must get through even when a work link has no credit.
+     snapmk cancels by itself if accdb is almost full (including deferred frees). */
+  static fd_accdb_shmem_t accdb_shmem[1];
+  accdb_shmem->max_accounts              = 1000UL;
+  accdb_shmem->shmetrics->accounts_total = 989UL;
+  accdb_shmem->deferred_acc_cnt          = 0UL;
+  ctx->accdb_shmem = accdb_shmem;
   ulong error = fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 );
-  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
+  if( err==FD_BACKUP_ERR_CANCELLED ) accdb_shmem->deferred_acc_cnt = 1UL;
+  else FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seqs[2]==1UL && meta[2][0].sig==FD_SNAPMK_MSG_CTRL_ERROR );
   FD_TEST( !snapmk_write( ctx, "more", 4UL ) );
@@ -644,6 +704,13 @@ check_cancel( int             incremental,
   FD_TEST( !returnable_frag( ctx, 2UL, 2UL, 0UL, 0UL, 0UL, reset, 0UL, 0UL, stem ) );
   check_credit( ctx, stem, &busy, &blocked );
   FD_TEST( !blocked && rd_fseq==2UL && !ctx->zp_ack_pending && !ctx->rd_reset_pending );
+  /* Even with zero snapmk_out credits, DONE fires immediately once
+     workers ack; FAILED waits until credits return and emits once. */
+  credits[2] = 0UL;
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_DONE && seqs[2]==2UL && ctx->state==SNAPMK_STATE_FAIL );
+  credits[2] = 16UL;
+
   fd_event_snapshot_created_t event[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
   fd_frag_meta_t events[16];
   ulong event_seq = 0UL;

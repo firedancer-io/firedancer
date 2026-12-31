@@ -159,10 +159,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
-   fd_accdb_read_batch_meta, fd_accdb_exists, fd_accdb_lamports,
-   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
-   join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
+   fd_accdb_read_one_meta, fd_accdb_read_batch_meta, fd_accdb_exists,
+   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are
+   supported on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -251,10 +251,9 @@ fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
 
    Forks removed by advance_root or purge hold their pool slot until
    the accdb tile has applied the request and concurrent readers have
-   drained.  If the pool is full, this call blocks until the accdb tile
-   has applied all pending requests and released retired slots (which
-   waits on concurrent readers).  It is a fatal error if the pool is
-   still full afterwards. */
+   drained.  If the pool is full, this call blocks until a retired slot
+   is released (which waits on concurrent readers), or fails fatally if
+   no requests are pending and the pool is still full. */
 
 fd_accdb_fork_id_t
 fd_accdb_attach_child( fd_accdb_t *       accdb,
@@ -586,6 +585,20 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* fd_accdb_read_one_snap reads the version of pubkey held by the
+   running snapshot of root generation snap_gen (including versions
+   marked snap-only after being superseded by newer roots). */
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.

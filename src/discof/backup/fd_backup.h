@@ -27,7 +27,8 @@ typedef enum {
   FD_BACKUP_ERR_SHORT_WRITE,
   FD_BACKUP_ERR_WRITE_FAILED,
   FD_BACKUP_ERR_MISSING_BASE,
-  FD_BACKUP_ERR_NO_USABLE_FILE
+  FD_BACKUP_ERR_NO_USABLE_FILE,
+  FD_BACKUP_ERR_NO_ACCOUNT_SPACE
 } fd_backup_err_t;
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
@@ -79,10 +80,10 @@ typedef struct fd_backup_inode fd_backup_inode_t;
    start signal. */
 
 struct fd_backup_start_msg {
-  ulong  slot;      /* slot number */
-  ulong  slot_lo;   /* lowest appendvec slot this archive may use */
-  uint   snap_idx;  /* identifies file descriptor */
-  ushort fork_id;   /* accdb fork ID */
+  ulong slot;      /* slot number */
+  ulong slot_lo;   /* lowest appendvec slot this archive may use */
+  uint  snap_idx;  /* identifies file descriptor */
+  uint  snap_gen;  /* accdb generation of the snapshot's root */
 };
 typedef struct fd_backup_start_msg fd_backup_start_msg_t;
 
