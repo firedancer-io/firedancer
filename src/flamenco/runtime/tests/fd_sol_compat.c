@@ -99,7 +99,7 @@ sol_compat_init( int log_level ) {
 void
 sol_compat_fini( void ) {
   sol_compat_cleanup_runner( runner );
-  fd_wksp_delete_anonymous( wksp );
+  fd_wksp_demand_paged_delete( wksp );
   wksp   = NULL;
   runner = NULL;
   fd_halt();

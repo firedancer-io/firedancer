@@ -36,6 +36,8 @@ struct fd_solfuzz_runner {
   fd_progcache_t       progcache[1];
 
   fd_accdb_t *         accdb;
+  fd_accdb_shmem_t *   accdb_shmem;
+  int                  accdb_fd;
   fd_accdb_fork_id_t   root_fork_id;
 
   fd_solcap_writer_t * solcap;

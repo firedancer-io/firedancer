@@ -71,8 +71,7 @@ fd_wksp_demand_paged_new( char const * name,
 
 void
 fd_wksp_demand_paged_delete( fd_wksp_t * wksp ) {
-  fd_shmem_leave_anonymous( wksp, NULL );
-  FD_TEST( fd_wksp_delete( fd_wksp_leave( wksp ) ) );
+  fd_wksp_delete_anon( wksp );
 }
 
 fd_solfuzz_runner_t *
@@ -80,6 +79,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
                        ulong                               wksp_tag,
                        fd_solfuzz_runner_options_t const * options ) {
 
+  int accdb_fd             = -1;
   int stake_delegations_fd = -1;
 
   /* Allocate objects */
@@ -95,8 +95,11 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong const writes_per_slot      = 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
-  ulong const cache_footprint      = (11UL<<30UL);
   ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max( 1 );
+  ulong cache_footprint = 0UL;
+  for( ulong class_idx=0UL; class_idx<FD_ACCDB_CACHE_CLASS_CNT; class_idx++ ) {
+    cache_footprint += fd_accdb_cache_class_min_reserved( acquire_acct_max, class_idx ) * fd_accdb_cache_slot_sz[ class_idx ];
+  }
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,
                                                    writes_per_slot, partition_cnt,
@@ -124,8 +127,9 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   runner->wksp_tag = wksp_tag;
 
   /* Create accdb backed by memfd */
-  int accdb_fd = memfd_create( "accdb_fuzz", 0 );
+  accdb_fd = memfd_create( "accdb_fuzz", 0 );
   if( FD_UNLIKELY( accdb_fd<0 ) ) { FD_LOG_WARNING(( "memfd_create failed (%i-%s)", errno, fd_io_strerror( errno ) )); goto bail1; }
+  runner->accdb_fd = accdb_fd;
   stake_delegations_fd = memfd_create( "stake_delegations_fuzz", 0 );
   if( FD_UNLIKELY( stake_delegations_fd<0 ) ) { FD_LOG_WARNING(( "memfd_create failed (%i-%s)", errno, fd_io_strerror( errno ) )); goto bail1; }
   runner->stake_delegations_fd = stake_delegations_fd;
@@ -137,7 +141,8 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 0 ) );
   if( FD_UNLIKELY( !accdb ) ) goto bail1;
-  runner->accdb = accdb;
+  runner->accdb_shmem = shmem;
+  runner->accdb       = accdb;
 
   /* Create root fork (sentinel parent) */
   runner->root_fork_id = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val=USHORT_MAX } );
@@ -184,9 +189,12 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   return runner;
 
 bail2:
+  fd_wksp_free_laddr( runner->runtime_stack );
+  fd_wksp_free_laddr( runner->runtime );
   if( runner->spad ) fd_spad_delete( fd_spad_leave( runner->spad ) );
   if( shpcache     ) fd_progcache_shmem_delete( shpcache );
 bail1:
+  if( accdb_fd>=0 ) close( accdb_fd );
   if( stake_delegations_fd>=0 ) close( stake_delegations_fd );
   fd_wksp_free_laddr( scratch      );
   fd_wksp_free_laddr( pcache_mem   );
@@ -203,12 +211,18 @@ void
 fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
 
   /* accdb cleanup is handled by the memfd close */
-  /* TODO: proper accdb teardown if needed */
 
+  uchar * scratch = runner->progcache->scratch;
   fd_progcache_shmem_t * shpcache = NULL;
   fd_progcache_leave( runner->progcache, &shpcache );
 
+  fd_wksp_free_laddr( scratch );
   fd_wksp_free_laddr( fd_progcache_shmem_delete( shpcache ) );
+  fd_wksp_free_laddr( runner->runtime_stack );
+  fd_wksp_free_laddr( runner->runtime );
+  fd_wksp_free_laddr( runner->accdb );
+  fd_wksp_free_laddr( runner->accdb_shmem );
+  FD_TEST( !close( runner->accdb_fd ) );
   fd_wksp_free_laddr( fd_spad_delete( fd_spad_leave( runner->spad ) ) );
   FD_TEST( !close( runner->stake_delegations_fd ) );
   fd_wksp_free_laddr( runner->banks );
