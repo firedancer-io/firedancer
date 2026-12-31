@@ -1699,6 +1699,74 @@ test_gap_skip_ack_and_conn_close_drain( void ) {
 }
 
 static void
+test_key_limit( void ) {
+  FD_LOG_NOTICE(( "test_key_limit" ));
+
+  struct tile_harness th;
+  tile_harness_init( &th, 0 /* retry=0 */ );
+
+  long   now      = th.ctx->now;
+  uint   srv_ip4  = FD_IP4_ADDR( 203, 0, 113, 45 );
+  uint   cli_ip4  = FD_IP4_ADDR( 198, 51, 100, 78 );
+  ushort srv_port = 8009U;
+  ushort cli_port = 48002U;
+
+  slow_test_owned_ep_t cli;
+  cli_ep_init( &cli, 0x62U, now );
+  fd_slow_conn_t * c = cli_ep_connect( &cli, srv_ip4, srv_port, cli_ip4, cli_port, now );
+  FD_TEST( c != NULL );
+  drive_cli_hs( &th, &cli, c, &now );
+  FD_TEST( c->state == FD_SLOW_CONN_STATE_ACTIVE );
+  fd_tpu_conn_t * srv_c = quic_conn_query( th.ctx, FD_LOAD( ulong, c->peer_cid.buf ) );
+  FD_TEST( srv_c != NULL );
+
+  /* Flush delayed ACKs */
+  now += 100000000L;
+  th.ctx->now = now;
+  slow_test_ep_service_timers( &cli.ep, now );
+  pump_cli_to_tile( &th, &cli );
+  quic_service_timers( th.ctx );
+  pump_tile_to_cli( &th, &cli, now );
+  FD_TEST( srv_c->conn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  /* Exhaust key with an unacknowledged key update */
+  FD_TEST( slow_test_ep_key_update( &cli.ep, c ) == 0 );
+  cli_ep_send_ping( &cli, c );
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+  FD_TEST( srv_c->conn->key_update_in_flight == 1U );
+  srv_c->conn->tx_key.aead_cnt = FD_SLOW_AEAD_CONF_LIMIT - 1UL;
+
+  ulong aborted_before = FD_MCNT_GET( QUIC, CONN_ABORTED );
+  cli_ep_send_ping( &cli, c );
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+  now += 100000000L;
+  th.ctx->now = now;
+  quic_service_timers( th.ctx );
+  FD_TEST( srv_c->conn->state          == FD_SLOW_CONN_STATE_CLOSING );
+  FD_TEST( srv_c->conn->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+  FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_CLOSING ].cnt == 1U );
+  pump_tile_to_cli( &th, &cli, now );
+  FD_TEST( c->state          == FD_SLOW_CONN_STATE_DRAINING );
+  FD_TEST( c->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+
+  /* No timer spin while closing */
+  ulong tx_closed = FD_MCNT_GET( QUIC, PKT_TX );
+  ulong fired     = 0UL;
+  for( ulong i=0UL; i<4000UL; i++ ) {
+    now += 1000000L;
+    th.ctx->now = now;
+    fired += quic_service_timers( th.ctx );
+  }
+  FD_TEST( fired == 1UL );
+  FD_TEST( FD_MCNT_GET( QUIC, PKT_TX       ) == tx_closed );
+  FD_TEST( FD_MCNT_GET( QUIC, CONN_ABORTED ) == aborted_before + 1UL );
+  FD_TEST( quic_conn_pool_free( th.ctx->conn_pool ) == quic_conn_pool_max( th.ctx->conn_pool ) );
+
+  slow_test_owned_ep_destroy( &cli );
+  tile_harness_fini( &th );
+}
+
+static void
 test_pkt_retransmitted_metric( void ) {
   FD_LOG_NOTICE(( "test_pkt_retransmitted_metric" ));
 
@@ -1881,7 +1949,7 @@ test_pkt_retransmitted_metric( void ) {
     ulong p_base = sc->tx_pktnum;
     for( ulong k=0UL; k<FD_SLOW_INFLIGHT_PKT_THRESHOLD; k++ ) {
       sc->send_ping = 1U;
-      quic_tx_1rtt_ctrl( th.ctx, sc );
+      quic_tx_1rtt_ctrl( th.ctx, sc_tpu );
     }
     pump_tile_to_cli( &th, NULL, now );
     FD_TEST( FD_MCNT_GET( QUIC, PKT_RETRANSMITTED_APP ) == 1UL );
@@ -1910,7 +1978,7 @@ test_pkt_retransmitted_metric( void ) {
 
     /* Bare 1-RTT PING PTO probe must not increment the APP retx counter. */
     sc->send_ping = 1U;
-    quic_tx_1rtt_ctrl( th.ctx, sc );
+    quic_tx_1rtt_ctrl( th.ctx, sc_tpu );
     quic_sync_timers( th.ctx, sc );
     pump_tile_to_cli( &th, NULL, now );
     long ping_pto = fd_slow_conn_next_pto_deadline( sc, NULL, th.ctx->inflight_pool );
@@ -1970,6 +2038,7 @@ main( int     argc,
   test_hs_qos_reasm_cap_retry_and_bogon();
   test_ssl_key_log_file();
   test_gap_skip_ack_and_conn_close_drain();
+  test_key_limit();
   test_pkt_retransmitted_metric();
   test_metrics_write_twice();
 

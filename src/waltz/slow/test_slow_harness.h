@@ -571,6 +571,7 @@ slow_test_tx_1rtt_ctrl( slow_test_ep_t * ep,
     slow_test_emit_tx_ex( ep, conn->self_ip4, conn->self_port, conn->peer_ip4, conn->peer_port,
                           buf, sz, ack_only, had_hsdone );
   }
+  if( fd_slow_conn_tx_exhausted( conn ) ) slow_test_ep_close_conn( ep, conn, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0, now );
 }
 
 static inline void
@@ -1296,7 +1297,7 @@ slow_test_send_1rtt_frame( slow_test_ep_t *                 ep,
   fd_slow_tx_pkt_t pkt;
   uint prev_kp = conn->key_phase;
   if( !fd_slow_tx_1rtt_begin( &pkt, buf, fd_ulong_min( conn->peer_max_udp_payload, sizeof(buf) ), conn ) ) {
-    rc = conn->tx_key.aead_cnt >= FD_SLOW_AEAD_CONF_LIMIT ? SLOW_TEST_SEND_ERR_AEAD : SLOW_TEST_SEND_ERR_STATE;
+    rc = conn->tx_key.aead_cnt >= FD_SLOW_AEAD_CONF_LIMIT - 1UL ? SLOW_TEST_SEND_ERR_AEAD : SLOW_TEST_SEND_ERR_STATE;
     goto fail;
   }
   if( conn->key_phase != prev_kp ) ep->metrics.key_update_tx_cnt++;

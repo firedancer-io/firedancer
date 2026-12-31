@@ -388,6 +388,7 @@ votor_quic_tx_1rtt_ctrl( fd_votor_tile_t * ctx,
                             MIDX( COUNTER, VOTOR, SERVER_PKT_RETRANSMITTED_APP ), 1UL );
   }
   votor_quic_tx_publish_conn( ctx, ep, conn, sz );
+  if( FD_UNLIKELY( fd_slow_conn_tx_exhausted( conn ) ) ) votor_quic_ep_close_conn( ctx, ep, conn, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0, now );
 }
 
 /* votor_quic_tx_hs sends the pending Initial and Handshake packets of a
@@ -464,7 +465,10 @@ votor_quic_ep_send_dgram( fd_votor_tile_t * ctx,
   if( FD_UNLIKELY( !buf ) ) return FD_SLOW_PN_NONE;
   ulong            buf_max = fd_ulong_min( conn->peer_max_udp_payload, FD_SLOW_UDP_PAYLOAD_MAX );
   fd_slow_tx_pkt_t pkt;
-  if( FD_UNLIKELY( !fd_slow_tx_1rtt_begin( &pkt, buf, buf_max, conn ) ) ) return FD_SLOW_PN_NONE;
+  if( FD_UNLIKELY( !fd_slow_tx_1rtt_begin( &pkt, buf, buf_max, conn ) ) ) {
+    if( fd_slow_conn_tx_exhausted( conn ) ) votor_quic_ep_close_conn( ctx, ep, conn, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0, now );
+    return FD_SLOW_PN_NONE;
+  }
 
   /* Piggyback a pending ACK if there is space for both */
   int ack_sent = conn->ack_rx.ack_needed != FD_SLOW_ACK_NONE &&

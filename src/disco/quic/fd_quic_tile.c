@@ -555,13 +555,17 @@ quic_close_conn( fd_quic_ctx_t * ctx,
 }
 
 static void
-quic_tx_1rtt_ctrl( fd_quic_ctx_t *  ctx,
-                   fd_slow_conn_t * conn ) {
+quic_tx_1rtt_ctrl( fd_quic_ctx_t * ctx,
+                   fd_tpu_conn_t * tpu_conn ) {
+  fd_slow_conn_t * conn = tpu_conn->conn;
+
   int   is_retx = 0;
   ulong sz      = fd_slow_tx_1rtt_ctrl( conn, quic_tx_buf( ctx ), FD_QUIC_TX_PAYLOAD_MAX, ctx->inflight_pool,
                                         FD_QUIC_INFLIGHT_PAGES_PER_SPACE, ctx->now, &is_retx );
   if( is_retx ) FD_MCNT_INC( QUIC, PKT_RETRANSMITTED_APP, 1UL );
   quic_tx_publish_conn( ctx, conn, sz );
+
+  if( FD_UNLIKELY( fd_slow_conn_tx_exhausted( conn ) ) ) quic_close_conn( ctx, tpu_conn, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0UL );
 }
 
 /* quic_tx_hs sends the pending Initial and Handshake packets of a conn. */
@@ -597,7 +601,7 @@ quic_conn_flush( fd_quic_ctx_t * ctx,
       quic_evict_move( ctx, tpu_conn, FD_QUIC_EVICT_PROB );
     }
   }
-  if( fd_slow_conn_ctrl_pending( conn ) ) quic_tx_1rtt_ctrl( ctx, conn );
+  if( fd_slow_conn_ctrl_pending( conn ) ) quic_tx_1rtt_ctrl( ctx, tpu_conn );
   quic_sync_timers( ctx, conn );
 }
 
@@ -1170,7 +1174,7 @@ quic_service_timers( fd_quic_ctx_t * ctx ) {
       }
       break;
     case FD_SLOW_TIMER_ACK:
-      quic_tx_1rtt_ctrl( ctx, conn );
+      quic_tx_1rtt_ctrl( ctx, tpu_conn );
       quic_sync_timers( ctx, conn );
       break;
     case FD_SLOW_TIMER_PTO_LOSS:
