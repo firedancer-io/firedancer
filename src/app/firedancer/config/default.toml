@@ -1292,6 +1292,15 @@ telemetry = true
     #   packet data path.  Bonding is supported when every bond member
     #   is a port on the same NIC.
     #
+    #  "mlx4"
+    #   Very fast userspace networking for Mellanox ConnectX-3 and
+    #   ConnectX-3 Pro NICs (mlx4_core).  Explicit opt-in only (not
+    #   selected by "auto").  Requires mlx4_core managed flow steering
+    #   (log_num_mgm_entry_size=-1) and a power-of-two net_tile_count
+    #   in [1, 8].  If migrating from "xdp", run
+    #   `configure fini ethtool-channels` before switching
+    #   [net.provider] away from "xdp".
+    #
     #  "iavf"
     #   Very fast userspace networking for Intel ice and i40e driver
     #   based NICs. Requires SR-IOV and IOMMU to be enabled in system
@@ -1515,6 +1524,21 @@ telemetry = true
         rx_queue_size = 32768
         tx_queue_size = 4096
 
+    # This section contains Mellanox ConnectX-3 / ConnectX-3 Pro
+    # specific network configuration.  Only active if [net.provider] is
+    # set to "mlx4".
+    [net.mlx4]
+        # Controls the depths of receive (RX) and transmit (TX) queues.
+        # Queue depth values must be a power of two in [128, 8192].
+        rx_queue_size = 8192
+        tx_queue_size = 4096
+
+        # Controls whether to receive IPv4/GRE tunnel traffic (e.g.
+        # DoubleZero) on ConnectX-3 NICs.  Enabling this allocates a
+        # private mirror receive ring per tile, mirrors all port ingress
+        # for software GRE filtering (including host traffic and direct
+        # UDP copies), and requires ConnectX-3 firmware sniffer support.
+        listen_gre = false
 
     # This section contains Intel i40e/ice specific network
     # configuration. Only active if [net.provider] is set to "iavf".

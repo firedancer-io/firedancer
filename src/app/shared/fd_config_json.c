@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464600UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24464616UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -475,6 +475,11 @@ fd_config_to_json( fd_config_t const * config,
     jw_obj_open( &w, "mlx5" );
       jw_ulong( &w, "rx_queue_size", config->net.mlx5.rx_queue_size );
       jw_ulong( &w, "tx_queue_size", config->net.mlx5.tx_queue_size );
+    jw_obj_close( &w );
+    jw_obj_open( &w, "mlx4" );
+      jw_ulong( &w, "rx_queue_size", config->net.mlx4.rx_queue_size );
+      jw_ulong( &w, "tx_queue_size", config->net.mlx4.tx_queue_size );
+      jw_bool ( &w, "listen_gre",    config->net.mlx4.listen_gre    );
     jw_obj_close( &w );
 
     jw_obj_open( &w, "iavf" );

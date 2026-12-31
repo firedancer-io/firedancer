@@ -116,7 +116,7 @@ udpecho_cmd_fn( args_t *   args,
     fd_topo_install_xdp_simple( &config->topo, config->net.bind_address_parsed );
   }
   fd_topo_join_workspaces( topo, FD_SHMEM_JOIN_MODE_READ_WRITE, FD_TOPO_CORE_DUMP_LEVEL_DISABLED );
-  if( 0==strcmp( config->net.provider, "mlx5" ) ) {
+  if( fd_net_provider_is_mlx( config->net.provider ) ) {
     fd_topo_install_mlx5( topo, NULL );
   }
   if( 0==strcmp( config->net.provider, "iavf" ) ) {

@@ -134,7 +134,7 @@ run_firedancer_threaded( config_t * config,
      name, when it should be (name, mode)). */
 
   fd_topo_join_workspaces( &config->topo, FD_SHMEM_JOIN_MODE_READ_WRITE, config->development.core_dump_level );
-  if( 0==strcmp( config->net.provider, "mlx5" ) ) {
+  if( fd_net_provider_is_mlx( config->net.provider ) ) {
     fd_topo_install_mlx5( &config->topo, NULL );
   }
   if( 0==strcmp( config->net.provider, "iavf" ) ) {

@@ -163,6 +163,9 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( boolau, net.xdp.native_bond                              );
   CFG_POP      ( uint,   net.mlx5.rx_queue_size                           );
   CFG_POP      ( uint,   net.mlx5.tx_queue_size                           );
+  CFG_POP      ( uint,   net.mlx4.rx_queue_size                           );
+  CFG_POP      ( uint,   net.mlx4.tx_queue_size                           );
+  CFG_POP      ( bool,   net.mlx4.listen_gre                              );
   CFG_POP      ( uint,   net.iavf.vf_index                                );
   CFG_POP      ( uint,   net.iavf.rx_queue_size                           );
   CFG_POP      ( uint,   net.iavf.tx_queue_size                           );

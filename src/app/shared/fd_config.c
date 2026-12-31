@@ -222,6 +222,12 @@ fd_config_fill_net( fd_config_t * config ) {
                  "or newer. interface `%s` uses `%s`", config->net.interface, driver ));
   }
 
+  if( !strcmp( config->net.provider, "mlx4" ) && FD_UNLIKELY( strcmp( driver, "mlx4_core" ) ) ) {
+    FD_LOG_ERR(( "[net.provider] is set to \"mlx4\" but the network interface in use is not using the "
+                 "mlx4_core driver. Please ensure you are using a Mellanox ConnectX-3 or ConnectX-3 Pro NIC. "
+                 "interface `%s` uses `%s`", config->net.interface, driver ));
+  }
+
   if( 0==strcmp( config->net.provider, "iavf" ) ) {
     char members[ FD_IAVF_MEMBER_MAX ][ 16 ];
     ulong member_cnt;
@@ -700,6 +706,24 @@ fd_config_validate( fd_config_t const * config ) {
                      config->net.mlx5.tx_queue_size>FD_MLX5_QUEUE_DEPTH_MAX ) ) {
       FD_LOG_ERR(( "invalid mlx5 queue depth: RX and TX must not exceed %u", FD_MLX5_QUEUE_DEPTH_MAX ));
     }
+  } else if( 0==strcmp( config->net.provider, "mlx4" ) ) {
+    CFG_HAS_POW2( net.mlx4.rx_queue_size );
+    CFG_HAS_POW2( net.mlx4.tx_queue_size );
+    if( FD_UNLIKELY( config->net.mlx4.rx_queue_size<=FD_MLX5_BATCH_SIZE ||
+                     config->net.mlx4.rx_queue_size>FD_MLX4_QUEUE_DEPTH_MAX ) ) {
+      FD_LOG_ERR(( "invalid mlx4 RX queue depth %u: must exceed %u and must not exceed %u",
+                   config->net.mlx4.rx_queue_size, FD_MLX5_BATCH_SIZE, FD_MLX4_QUEUE_DEPTH_MAX ));
+    }
+    if( FD_UNLIKELY( config->net.mlx4.tx_queue_size<FD_MLX4_TX_QUEUE_DEPTH_MIN ||
+                     config->net.mlx4.tx_queue_size>FD_MLX4_QUEUE_DEPTH_MAX ) ) {
+      FD_LOG_ERR(( "invalid mlx4 TX queue depth %u: must be at least %u and must not exceed %u",
+                   config->net.mlx4.tx_queue_size, FD_MLX4_TX_QUEUE_DEPTH_MIN, FD_MLX4_QUEUE_DEPTH_MAX ));
+    }
+    if( FD_UNLIKELY( config->layout.net_tile_count>FD_MLX5_TILE_MAX ||
+                     !fd_uint_is_pow2( config->layout.net_tile_count ) ) ) {
+      FD_LOG_ERR(( "invalid mlx4 net tile count %u: must be a power of two in [1,%lu]",
+                   config->layout.net_tile_count, FD_MLX5_TILE_MAX ));
+    }
   } else if( 0==strcmp( config->net.provider, "iavf" ) ) {
     CFG_HAS_POW2( net.iavf.rx_queue_size );
     CFG_HAS_POW2( net.iavf.tx_queue_size );
@@ -723,7 +747,7 @@ fd_config_validate( fd_config_t const * config ) {
   } else if( 0==strcmp( config->net.provider, "auto" ) ) {
     /* "auto" is resolved after interface discovery in fd_config_fill(). */
   } else {
-    FD_LOG_ERR(( "invalid `net.provider`: \"%s\"; must be \"auto\", \"xdp\", \"socket\", \"mlx5\" or \"iavf\"",
+    FD_LOG_ERR(( "invalid `net.provider`: \"%s\"; must be \"auto\", \"xdp\", \"socket\", \"mlx5\", \"mlx4\" or \"iavf\"",
                  config->net.provider ));
   }
 

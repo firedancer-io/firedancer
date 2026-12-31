@@ -6,8 +6,9 @@ system so Firedancer can run correctly. It does the following:
 
 * **iavf** Configures VFs, clears and installs PF ntuple rules and loads the
   `vfio-pci` kernel module required by the iavf network provider.
-* **mlx5** Loads the `ib_uverbs` kernel module required by the mlx5
-  network provider and clears network configuration left by XDP.
+* **mlx5** Loads the `ib_uverbs` kernel module required by the mlx5 and
+  mlx4 network providers, and clears network configuration left by XDP on
+  mlx5.
 * **hugetlbfs** Reserves huge and gigantic pages for use by Firedancer.
 * **sysctl** Sets required kernel parameters.
 * **hyperthreads** Checks hyperthreaded pair for critical CPU cores.
@@ -91,23 +92,28 @@ and its PF has exactly one VF (PFs with multiple VFs retain all of them), it doe
 unload `vfio-pci`.
 
 ## mlx5
-The mlx5 network provider sets up the network device through the
+The mlx5 and mlx4 network providers set up the network device through the
 `/dev/infiniband/uverbs*` devices, which are provided by the `ib_uverbs`
-kernel module. The module is not always loaded at boot. This stage only
-runs when `[net.provider]` is `mlx5` or if `auto` selects `mlx5`.
+kernel module. The module is not always loaded at boot. This stage runs
+when `[net.provider]` is `mlx5`, `mlx4`, or if `auto` selects `mlx5`.
 
 If the uverbs interface is unavailable, the stage runs
 `modprobe ib_uverbs` to load the module. If the interface is still unavailable
 after loading the module, the stage fails and `[net.provider]` should
 be set to `xdp`.
 
-The stage also clears network configuration left by XDP on
+For `mlx5`, the stage also clears network configuration left by XDP on
 `[net.interface]`. When leftover configuration is found, `init` automatically
 calls `fini` to reset the device before loading the module if needed.
 Cleanup deletes all ntuple rules, restores the default
 RSS indirection table, and restores the maximum channel count, capped
 by the number of online CPUs. For a bonded interface, it resets each
 bond member. Devices already at defaults are left unchanged.
+
+For `mlx4`, `init` only loads `ib_uverbs` and does not change host NIC
+ethtool settings, and `fini` is a no-op. If migrating from `xdp` to
+`mlx4`, run `firedancer configure fini ethtool-channels` while
+`[net.provider]` is still `xdp`.
 
 Run this stage after boot if the uverbs interface is unavailable, or
 when switching from XDP to mlx5. If leftover XDP configuration is

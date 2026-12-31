@@ -45,6 +45,7 @@ enum {
   FD_METRICS_COUNTER_MLX5_PKT_TX_SLOW_PATH_SUBMITTED_OFF,
   FD_METRICS_GAUGE_MLX5_TX_BUFFER_USED_OFF,
   FD_METRICS_GAUGE_MLX5_TX_BUFFER_FREE_OFF,
+  FD_METRICS_COUNTER_MLX5_GRE_MIRROR_PKT_SKIPPED_OFF,
 };
 
 #define FD_METRICS_COUNTER_MLX5_PKT_RX_NAME "mlx5_pkt_rx"
@@ -131,7 +132,12 @@ enum {
 #define FD_METRICS_GAUGE_MLX5_TX_BUFFER_FREE_DESC "TX buffers available for a new transmit job"
 #define FD_METRICS_GAUGE_MLX5_TX_BUFFER_FREE_CVT  (FD_METRICS_CONVERTER_NONE)
 
-#define FD_METRICS_MLX5_TOTAL (29UL)
+#define FD_METRICS_COUNTER_MLX5_GRE_MIRROR_PKT_SKIPPED_NAME "mlx5_gre_mirror_pkt_skipped"
+#define FD_METRICS_COUNTER_MLX5_GRE_MIRROR_PKT_SKIPPED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_MLX5_GRE_MIRROR_PKT_SKIPPED_DESC "Mirrored packets skipped by the mlx4 GRE filter (non-IPv4, non-GRE including direct UDP copies, non-tunnel, non-UDP inner, or unmatched bind address/port); 0 when mlx4 listen_gre is disabled"
+#define FD_METRICS_COUNTER_MLX5_GRE_MIRROR_PKT_SKIPPED_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_MLX5_TOTAL (30UL)
 extern const fd_metrics_meta_t FD_METRICS_MLX5[FD_METRICS_MLX5_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_mlx5_h */

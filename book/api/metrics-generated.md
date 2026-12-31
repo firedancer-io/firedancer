@@ -2107,6 +2107,7 @@
 | <span class="metrics-name">mlx5_&#8203;pkt_&#8203;tx_&#8203;slow_&#8203;path_&#8203;submitted</span> | counter | Packets submitted to a kernel socket on the slow path |
 | <span class="metrics-name">mlx5_&#8203;tx_&#8203;buffer_&#8203;used</span> | gauge | TX buffers pending or submitted to the NIC |
 | <span class="metrics-name">mlx5_&#8203;tx_&#8203;buffer_&#8203;free</span> | gauge | TX buffers available for a new transmit job |
+| <span class="metrics-name">mlx5_&#8203;gre_&#8203;mirror_&#8203;pkt_&#8203;skipped</span> | counter | Mirrored packets skipped by the mlx4 GRE filter (non-IPv4, non-GRE including direct UDP copies, non-tunnel, non-UDP inner, or unmatched bind address/port); 0 when mlx4 listen_gre is disabled |
 
 </div>
 

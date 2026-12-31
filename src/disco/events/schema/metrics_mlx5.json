@@ -154,6 +154,7 @@
                 "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" }
             }
         },
-        "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" }
+        "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" },
+        "gre_mirror_pkt_skipped":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Mirrored packets skipped by the mlx4 GRE filter (non-IPv4, non-GRE including direct UDP copies, non-tunnel, non-UDP inner, or unmatched bind address/port); 0 when mlx4 listen_gre is disabled" }
     }
 }

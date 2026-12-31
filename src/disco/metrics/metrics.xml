@@ -292,6 +292,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="PktTxSlowPathSubmitted" summary="Packets submitted to a kernel socket on the slow path" />
     <gauge name="TxBufferUsed" summary="TX buffers pending or submitted to the NIC" />
     <gauge name="TxBufferFree" summary="TX buffers available for a new transmit job" />
+    <counter name="GreMirrorPktSkipped" summary="Mirrored packets skipped by the mlx4 GRE filter (non-IPv4, non-GRE including direct UDP copies, non-tunnel, non-UDP inner, or unmatched bind address/port); 0 when mlx4 listen_gre is disabled" />
 </tile>
 
 <tile name="iavf">

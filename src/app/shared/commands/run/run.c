@@ -357,7 +357,7 @@ main_pid_namespace( void * _args ) {
     fd_topo_install_iavf( (fd_topo_t *)&config->topo, &iavf_fds );
   }
 
-  int need_mlx5 = 0==strcmp( config->net.provider, "mlx5" );
+  int need_mlx5 = fd_net_provider_is_mlx( config->net.provider );
   fd_mlx5_fds_t mlx5_fds = { .cmd_fd=-1, .async_fd=-1 };
   if( need_mlx5 ) {
     fd_topo_install_mlx5( (fd_topo_t *)&config->topo, &mlx5_fds );
@@ -1066,11 +1066,17 @@ fdctl_check_configure( config_t const * config ) {
                   "on the loopback device.", check.message, FD_BINARY_NAME ));
   }
 
-  if( FD_LIKELY( 0==strcmp( config->net.provider, "mlx5" ) ) ) {
+  if( FD_LIKELY( fd_net_provider_is_mlx( config->net.provider ) ) ) {
     check = fd_cfg_stage_mlx5.check( config, FD_CONFIGURE_CHECK_TYPE_RUN );
-    if( FD_UNLIKELY( check.result!=CONFIGURE_OK ) )
-      FD_LOG_ERR(( "Network %s. You can run `%s configure init mlx5` to configure mlx5 network devices and load the ib_uverbs kernel module.",
-                   check.message, FD_BINARY_NAME ));
+    if( FD_UNLIKELY( check.result!=CONFIGURE_OK ) ) {
+      if( !strcmp( config->net.provider, "mlx4" ) ) {
+        FD_LOG_ERR(( "Network %s. You can run `%s configure init mlx5` to load the ib_uverbs kernel module.",
+                     check.message, FD_BINARY_NAME ));
+      } else {
+        FD_LOG_ERR(( "Network %s. You can run `%s configure init mlx5` to configure mlx5 network devices and load the ib_uverbs kernel module.",
+                     check.message, FD_BINARY_NAME ));
+      }
+    }
   }
 
   if( FD_LIKELY( 0==strcmp( config->net.provider, "iavf" ) ) ) {

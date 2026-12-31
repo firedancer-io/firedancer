@@ -54,6 +54,10 @@ static char const cfg_str_iavf[] =
   "[net]\nprovider = \"iavf\"\n"
   "[net.iavf]\nrx_queue_size = 128\ntx_queue_size = 64\n";
 
+static char const cfg_str_mlx4[] =
+  "[net]\nprovider = \"mlx4\"\n"
+  "[net.mlx4]\nrx_queue_size = 2048\ntx_queue_size = 1024\nlisten_gre = true\n";
+
 extern uchar const firedancer_default_config[];
 extern ulong const firedancer_default_config_sz;
 
@@ -341,6 +345,26 @@ main( int     argc,
   FD_TEST( config->net.iavf.rx_queue_size==128U && config->net.iavf.tx_queue_size==64U );
   config->layout.net_tile_count = 1U;
   fd_config_validate( config );
+
+  pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
+  FD_TEST( fd_toml_parse( cfg_str_mlx4, sizeof(cfg_str_mlx4)-1UL, pod, scratch, sizeof(scratch), NULL )==FD_TOML_SUCCESS );
+  FD_TEST( fd_config_extract_pod( pod, config )==config );
+  FD_TEST( 0==strcmp( config->net.provider, "mlx4" ) );
+  FD_TEST( config->net.mlx4.rx_queue_size==2048U && config->net.mlx4.tx_queue_size==1024U && config->net.mlx4.listen_gre==1 );
+  config->layout.net_tile_count = 1U;
+  fd_config_validate( config );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.rx_queue_size, 64U    ) );
+  FD_TEST(  uint_config_is_valid( config, &config->net.mlx4.rx_queue_size, 128U   ) );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.rx_queue_size, 3000U  ) );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.rx_queue_size, 16384U ) );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.tx_queue_size, 64U    ) );
+  FD_TEST(  uint_config_is_valid( config, &config->net.mlx4.tx_queue_size, 128U   ) );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.tx_queue_size, 3000U  ) );
+  FD_TEST( !uint_config_is_valid( config, &config->net.mlx4.tx_queue_size, 16384U ) );
+  FD_TEST( !uint_config_is_valid( config, &config->layout.net_tile_count,  0U     ) );
+  FD_TEST( !uint_config_is_valid( config, &config->layout.net_tile_count,  3U     ) );
+  FD_TEST( !uint_config_is_valid( config, &config->layout.net_tile_count,  16U    ) );
+  FD_TEST(  uint_config_is_valid( config, &config->layout.net_tile_count,  8U     ) );
   strcpy( config->net.provider, "xdp" );
 
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.development.genesis.max_file_size_mib, 4055UL ) );
