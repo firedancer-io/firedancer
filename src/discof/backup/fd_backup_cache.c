@@ -27,9 +27,8 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
                       fd_accdb_shmem_t *  accdb,
                       ulong *             epoch_fseq ) {
   ulong max_live_slots = accdb->max_live_slots;
-  ulong max_accounts   = accdb->max_accounts;
-
-  ulong chain_cnt = fd_ulong_pow2_up( (max_accounts>>1) + (max_accounts&1UL) );
+  ulong max_accounts   = accdb->acc_max;   /* acc_pool capacity */
+  ulong chain_cnt      = accdb->chain_cnt;
 
   FD_SCRATCH_ALLOC_INIT( l, accdb );
   /*                       */FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                );
@@ -52,6 +51,7 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
     .epoch_slot   = epoch_fseq,
     .epoch        = &accdb->epoch
   };
+  fd_accdb_shmem_loc( accdb, &idx.loc );
 
   return fd_backup_cache_init( backup, cache, accdb->cache_class_max, &idx );
 }
@@ -161,6 +161,32 @@ filter_batch( fd_backup_cache_t * backup,
 
 }
 
+/* loc_filter_batch (U+L location table) keeps a line if its bound
+   accmeta is a RESIDENT rooted entry in L.  frag->acc_idx becomes the
+   stable L slot index. */
+
+static void
+loc_filter_batch( fd_backup_cache_t *     backup,
+                  fd_backup_cache_msg_t * frag ) {
+  fd_accdb_loc_t const * loc = &backup->idx.loc;
+  for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
+    uint a = frag->acc_idx[ i ];
+    if( a==UINT_MAX ) continue;
+    fd_accdb_accmeta_t const * m = &backup->idx.acc_pool[ a ];
+    ulong off = FD_VOLATILE_CONST( m->offset_fork ) & FD_ACCDB_OFF_MASK;
+    ulong * slot = NULL;
+    if( !FD_ACCDB_OFF_CLEAN( off ) && FD_VOLATILE_CONST( m->lamports ) ) {
+      slot = fd_accdb_loc_find_resident( loc, fd_accdb_loc_key( loc, frag->pubkey[ i ].uc ), a );
+    }
+    if( slot ) {
+      frag->acc_idx[ i ] = fd_accdb_loc_slot_idx( loc, slot );
+    } else {
+      frag->acc_idx[ i ] = UINT_MAX;
+      memset( frag->pubkey[ i ].uc, 0, sizeof(fd_pubkey_t) );
+    }
+  }
+}
+
 fd_backup_cache_msg_t *
 fd_backup_cache_scan( fd_backup_cache_t * backup,
                       fd_backup_cache_msg_t * frag ) {
@@ -230,11 +256,67 @@ fd_backup_cache_scan( fd_backup_cache_t * backup,
 
   /* Filter out freed/invisible and non-rooted accounts */
 
-  filter_batch( backup, frag );
+  if( fd_backup_accidx_loc( accidx ) ) loc_filter_batch( backup, frag );
+  else                                 filter_batch    ( backup, frag );
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accidx->epoch_slot ) = ULONG_MAX;
   return frag;
+}
+
+/* cache_read_loc is fd_backup_cache_read for U+L: slot_idx is the
+   key's L slot.  If still RESIDENT and bound to a cache line, copies
+   the line unheld and rechecks *slot == w; otherwise returns MISS so
+   snapzp waits for writeback and hands off to the disk pass. */
+
+static int
+cache_read_loc( fd_backup_cache_t * ctx,
+                fd_pubkey_t const * pubkey,
+                uint                slot_idx,
+                uchar *             out,
+                ulong *             out_sz,
+                ulong               out_max ) {
+  fd_backup_accidx_t const * accidx = &ctx->idx;
+  fd_accdb_loc_t const *     loc    = &accidx->loc;
+  if( FD_UNLIKELY( (ulong)slot_idx>=fd_accdb_loc_slot_cnt( loc ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+
+  ulong const * slot = fd_accdb_loc_slot_at( loc, slot_idx );
+  ulong         w    = FD_VOLATILE_CONST( *slot );
+  if( FD_UNLIKELY( !fd_accdb_loc_slot_resident( w ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  uint a = fd_accdb_loc_slot_acc_idx( w );
+  if( FD_UNLIKELY( !fd_backup_accidx_valid( accidx, a ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+
+  fd_accdb_accmeta_t const * accmeta = &accidx->acc_pool[ a ];
+  if( FD_UNLIKELY( memcmp( accmeta->key.pubkey, pubkey->uc, sizeof(fd_pubkey_t) ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  ulong d  = FD_VOLATILE_CONST( accmeta->data );
+  uint  es = FD_ACCDB_DATA_ES( d );
+  if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  uint  cidx = FD_ACCDB_DATA_CIDX( d );
+  ulong cls  = FD_ACCDB_ACC_CIDX_CLASS( cidx );
+  if( FD_UNLIKELY( cls>=FD_ACCDB_CACHE_CLASS_CNT || FD_ACCDB_ACC_CIDX_IDX( cidx )>=ctx->cache_max[ cls ] ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  fd_accdb_cache_line_t const * line = cache_line( ctx, cls, FD_ACCDB_ACC_CIDX_IDX( cidx ) );
+  ulong lamports = FD_VOLATILE_CONST( accmeta->lamports );
+
+  ulong data_len = (ulong)FD_ACCDB_SIZE_DATA( es );
+  ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
+  ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
+  if( FD_UNLIKELY( *out_sz + rec_sz > out_max ) ) return FD_BACKUP_CACHE_ERR_SPACE;
+
+  snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( out + *out_sz );
+  memset( hdr, 0, sizeof(snap_acc_hdr_t) );
+  fd_memcpy( hdr->pubkey.uc, pubkey->uc, sizeof(fd_pubkey_t) );
+  uchar * dst = (uchar *)hdr + sizeof(snap_acc_hdr_t);
+  FD_COMPILER_MFENCE();  /* the word before the line */
+  if( FD_UNLIKELY( !fd_accdb_line_read_unheld( line, &accmeta->data, d, hdr->owner.uc, dst, data_len ) ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  FD_COMPILER_MFENCE();  /* the copy before the recheck */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( *slot )!=w ) ) return FD_BACKUP_CACHE_ERR_MISS;
+  if( data_pad ) memset( dst + data_len, 0, data_pad );
+
+  hdr->lamports   = lamports;
+  hdr->executable = !!FD_ACCDB_SIZE_EXEC( es );
+  hdr->data_len   = data_len;
+  *out_sz += rec_sz;
+  return FD_BACKUP_CACHE_SUCCESS;
 }
 
 int
@@ -249,6 +331,8 @@ fd_backup_cache_read( fd_backup_cache_t * ctx,
   fd_backup_accidx_t const * accidx = &ctx->idx;
 
   FD_DCHECK_CRIT( FD_VOLATILE_CONST( *accidx->epoch_slot )!=ULONG_MAX, "caller must publish epoch" );
+
+  if( fd_backup_accidx_loc( accidx ) ) return cache_read_loc( ctx, pubkey, acc_idx, out, out_sz, out_max );
 
   if( FD_UNLIKELY( !fd_backup_accidx_valid( accidx, acc_idx ) ) ) {
     return FD_BACKUP_CACHE_ERR_MISS;

@@ -101,7 +101,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
     cache_footprint += fd_accdb_cache_class_min_reserved( acquire_acct_max, class_idx ) * fd_accdb_cache_slot_sz[ class_idx ];
   }
 
-  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,
+  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, 0UL, max_live_slots,
                                                    writes_per_slot, partition_cnt,
                                                    cache_footprint, acquire_acct_max, 1UL, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( max_live_slots, FD_ACCDB_JOIN_WRITER );
@@ -135,7 +135,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   runner->stake_delegations_fd = stake_delegations_fd;
 
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( accdb_shmem, max_accounts, max_live_slots,
+      fd_accdb_shmem_new( accdb_shmem, max_accounts, 0UL, max_live_slots,
                           writes_per_slot, partition_cnt,
                           partition_sz, cache_footprint, acquire_acct_max, 42UL, 1UL, 0UL ) );
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
