@@ -435,6 +435,7 @@ fd_accdb_shmem_try_enqueue_compaction( fd_accdb_shmem_t * accdb,
   fd_accdb_partition_t * partition_pool = (fd_accdb_partition_t *)( (uchar *)accdb + accdb->partition_pool_off );
   fd_accdb_partition_t * partition = partition_pool_ele( partition_pool, partition_idx );
 
+  if( FD_UNLIKELY( !partition->write_offset ) ) return;
   if( FD_UNLIKELY( partition->bytes_freed<(accdb->partition_sz*FD_ACCDB_COMPACTION_THRESHOLD_PCT/100UL) ) ) return;
   if( FD_UNLIKELY( partition->marked_compaction ) ) return;
 

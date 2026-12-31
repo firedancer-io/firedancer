@@ -171,10 +171,12 @@ fd_accdb_join_readonly( void *             ljoin,
                         int                fd_ro );
 
 /* fd_accdb_snapshot_load_{begin,end} suspend compaction while snapshot
-   writers build the index.  New layer-0 partitions are tagged Cold;
-   load_end waits for any pending root / purge requests to complete and
-   opens a fresh Hot partition for runtime writes.  Call begin before
-   any writer starts and end after all writers stop. */
+   writers build the index: begin requires no compaction queued or
+   running (fatal if any compaction queue is non-empty) and suppresses
+   new enqueues and background_compact until end.  New layer-0
+   partitions are tagged Cold; load_end waits for pending root / purge
+   requests and opens a fresh Hot partition.  Call begin before any
+   writer starts and end after all writers and any rollback finish. */
 
 void
 fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
@@ -209,27 +211,21 @@ struct fd_accdb_snapshot_recovery {
 
 typedef struct fd_accdb_snapshot_recovery fd_accdb_snapshot_recovery_t;
 
-/* fd_accdb_snapshot_save_whead captures the current layer-0 write head,
-   partition state, and disk_current_bytes metric into the provided
-   recovery struct.  Also captures the save-point partition's
-   bytes_freed. */
+/* fd_accdb_snapshot_save_whead captures layer-0 write head, partition
+   state, disk_current_bytes, and save-point bytes_freed.  Must be
+   called between snapshot_load_begin and snapshot_load_end, with no
+   active writers and before compaction has freed any partitions. */
 
 void
 fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
                               fd_accdb_snapshot_recovery_t * out );
 
 /* fd_accdb_snapshot_revert_whead restores the layer-0 write head to a
-   previously saved position.
-
-   It waits for the accdb tile to apply pending root / purge requests
-   (including the purge of the incremental fork) and release what they
-   retired before releasing partitions.
-
-   Previously allocated partitions (with indices in the range
-   [saved_partition_max, current partition_max)) are released back
-   to the partition pool.  disk_current_bytes is restored to the saved
-   value rather than computed per-partition, and the save-point
-   partition's bytes_freed and write_offset are reset. */
+   saved position (before snapshot_load_end, after purging the failed
+   incremental fork).  Waits for pending root / purge requests and
+   releases partitions in [saved_partition_max, partition_max) back to
+   the pool, restoring disk_current_bytes and the save-point partition's
+   bytes_freed and write_offset. */
 
 void
 fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
@@ -673,9 +669,15 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
 /* fd_accdb_snapshot_write_batch processes up to
    FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
    prefetching to overlap hash chain memory latency with useful work.
-   It is thread safe across distinct joins and locks each
-   pubkey's hash chain across lookup and commit.  Snapshot loading
-   excludes non-snapshot accdb operations while these locks are held.
+   It is thread safe across distinct joins: new versions prepend via
+   head CAS without locking chains (so acc_map stays walkable for the
+   accdb tile and readers of already-frozen forks), and same-load
+   duplicate updates serialize per-accmeta on cache_idx.  Only one
+   snapshot load (generation) may run at a time; drain prior root/purge
+   work before starting writers, issue no root/purge requests while
+   writers are active, issue no cache-binding acquires across the full
+   and incremental load sequence (they overwrite cache_idx), and do not
+   read the loading fork until loading finishes.
    Each pubkey[i] points to a 32-byte public key.
    *out_replaced_lamports is set to the sum of the lamports of all
    accounts replaced by this batch (i.e. the previous lamports value
@@ -684,14 +686,15 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    batch (i.e. the lamports of each input account whose write was
    dropped because an acc with a higher slot already exists).
    Returns 0 on success, -1 if a pubkey appears more than once at the
-   same slot, either in this batch or an earlier one (a corrupt-snapshot
-   signal — the caller should flag the snapshot malformed).  Output
-   counters are not meaningful when -1 is returned.
+   same slot, either in this batch or matching the current winning slot
+   from an earlier one (a corrupt-snapshot signal — the caller should
+   flag the snapshot malformed).  Output counters are not meaningful
+   when -1 is returned.
 
-   Each slots[i] must be <= UINT_MAX.  Slots are held in a 32-bit
-   scratch field during snapshot loading; the accdb format must be
-   widened before Solana reaches slot 2^32.  Passing a larger slot
-   crashes the process.
+   Each slots[i] must be < UINT_MAX (UINT_MAX is reserved as a busy
+   sentinel).  Slots are held in a 32-bit scratch field during snapshot
+   loading; the accdb format must be widened before Solana reaches slot
+   2^32-1.  Passing a larger slot crashes the process.
 
    file_offsets[i] is the pre-reserved on-disk location for pubkeys[i].
 
