@@ -49,6 +49,7 @@ setup_topo_store( fd_topo_t *  topo,
                   ulong        shred_storage_gib,
                   ulong        shred_cache_mib,
                   ulong        fec_set_cnt,
+                  ulong        fec_pending_cnt,
                   ulong        max_shreds_per_block,
                   char const * db_path,
                   ulong        shred_tile_cnt );

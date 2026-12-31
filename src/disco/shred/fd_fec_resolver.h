@@ -118,18 +118,19 @@ FD_FN_CONST ulong fd_fec_resolver_align    ( void );
 /* fd_fec_resolver_new formats a region of memory as a FEC resolver.
    shmem must have the required alignment and footprint.  depth,
    partial_depth, complete_depth, and done_depth are as defined above
-   and must be positive.  The sum of depth, partial_depth, and
-   complete_depth must be less than UINT_MAX.  slot_max is the maximum
-   number of slots above the root slot that the resolver tracks; if
-   slot_max is 0, the resolver does not limit the slot range.  sets is a
-   pointer to the first of depth+partial_depth+complete_depth FEC sets
-   that this resolver will take ownership of.  The FEC resolver retains
-   a write interest in these FEC sets and the shreds they point to until
-   the resolver is deleted.  These FEC sets and the memory for the
-   shreds they point to are the only values that will be returned in the
-   out_shred and out_fec_set output parameters of add_shred. seed is an
-   arbitrary ulong used to seed various data structures.  It should be
-   set to a different value on each validator.
+   and must be positive.  depth + partial_depth and complete_depth + 1
+   must each be less than UINT_MAX.  slot_max is the maximum number of
+   slots above the root slot that the resolver tracks; if slot_max is 0,
+   the resolver does not limit the slot range.  complete_sets is a
+   pointer to the first of complete_depth+1 full 64-shred FEC sets used
+   for recovery and returned in out_fec_set (and out_shred on
+   COMPLETES).  pending_sets is a pointer to the first of
+   depth+partial_depth compact 32-shred pending FEC sets used to stage
+   in-progress shreds and returned in out_shred on OKAY/DUPLICATE/IGNORED.
+   The FEC resolver retains a write interest in complete_sets and
+   pending_sets until the resolver is deleted.  seed is an arbitrary
+   ulong used to seed various data structures.  It should be set to a
+   different value on each validator.
 
    Resigned shreds are copied out with a zero retransmitter signature,
    received and recovered alike: the resolver does not sign.
@@ -146,7 +147,8 @@ fd_fec_resolver_new( void                    * shmem,
                      ulong                     complete_depth,
                      ulong                     done_depth,
                      ulong                     slot_max,
-                     fd_fec_set_t            * sets,
+                     fd_fec_set_t            * complete_sets,
+                     fd_fec_pending_t        * pending_sets,
                      ulong                     seed );
 
 fd_fec_resolver_t * fd_fec_resolver_join( void * shmem );

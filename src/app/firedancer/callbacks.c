@@ -127,7 +127,7 @@ fd_topo_obj_callbacks_t fd_obj_cb_fec_sets = {
 static ulong
 store_footprint( fd_topo_t const * topo,
                  fd_topo_obj_t const * obj ) {
-  return fd_store_footprint( VAL("fec_max"), VAL("fec_data_max"), VAL("shred_storage_gib"), VAL("shred_cache_bytes"), VAL("fec_set_cnt"), VAL("shred_tile_cnt") );
+  return fd_store_footprint( VAL("fec_max"), VAL("fec_data_max"), VAL("shred_storage_gib"), VAL("shred_cache_bytes"), VAL("fec_set_cnt"), VAL("fec_pending_cnt"), VAL("shred_tile_cnt") );
 }
 
 static ulong
@@ -143,7 +143,7 @@ store_new( fd_topo_t const *     topo,
   FD_TEST( fd_store_new( fd_topo_obj_laddr( topo, obj->id ),
                          VAL("fec_max"), VAL("fec_data_max"),
                          VAL("shred_storage_gib"), VAL("shred_cache_bytes"),
-                         VAL("fec_set_cnt"), VAL("max_shreds_per_block"),
+                         VAL("fec_set_cnt"), VAL("fec_pending_cnt"), VAL("max_shreds_per_block"),
                          disk_seed, VAL("shred_tile_cnt") ) );
 }
 

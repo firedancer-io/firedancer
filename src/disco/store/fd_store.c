@@ -305,6 +305,7 @@ fd_store_new( void       * shmem,
               ulong        shred_storage_gib,
               ulong        shred_cache_bytes,
               ulong        fec_set_cnt,
+              ulong        fec_pending_cnt,
               ulong        max_shreds_per_block,
               ulong        seed,
               ulong        shred_tile_cnt ) {
@@ -322,7 +323,7 @@ fd_store_new( void       * shmem,
                  shred_storage_gib, FD_SHREDB_MAX_SIZE_GIB ));
   }
 
-  ulong footprint = fd_store_footprint( fec_max, fec_data_max, shred_storage_gib, shred_cache_bytes, fec_set_cnt, shred_tile_cnt );
+  ulong footprint = fd_store_footprint( fec_max, fec_data_max, shred_storage_gib, shred_cache_bytes, fec_set_cnt, fec_pending_cnt, shred_tile_cnt );
   if( FD_UNLIKELY( !footprint ) ) { FD_LOG_WARNING(( "invalid or overflowing store footprint" )); return NULL; }
 
   fd_wksp_t * wksp = fd_wksp_containing( shmem );
@@ -347,9 +348,12 @@ fd_store_new( void       * shmem,
   ulong *        cache_free     = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),           sizeof(ulong)*cache_slot_cnt        );
   uint *         spill_free     = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),            sizeof(uint)*fec_max                );
   uchar *        spill_read_mem = FD_SCRATCH_ALLOC_APPEND( l, FD_STORE_PAYLOAD_PAGE_SZ, payload_slot_sz                      );
-  fd_fec_set_t * fec_sets       = fec_set_cnt
-                                ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*fec_set_cnt )
-                                : NULL;
+  fd_fec_set_t *     fec_sets    = fec_set_cnt
+                                 ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*fec_set_cnt )
+                                 : NULL;
+  fd_fec_pending_t * fec_pending = fec_pending_cnt
+                                 ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_fec_pending_t), sizeof(fd_fec_pending_t)*fec_pending_cnt )
+                                 : NULL;
 
   void *                   shred_map_mem  = NULL;
   fd_shredb_ring_entry_t * ring_pool_mem  = NULL;
@@ -411,6 +415,8 @@ fd_store_new( void       * shmem,
   store->spill_read_data_gaddr = fd_wksp_gaddr_fast( wksp, spill_read_mem );
   store->fec_set_cnt           = fec_set_cnt;
   store->fec_sets_gaddr        = fec_set_cnt ? fd_wksp_gaddr_fast( wksp, fec_sets ) : 0UL;
+  store->fec_pending_cnt       = fec_pending_cnt;
+  store->fec_pending_gaddr     = fec_pending_cnt ? fd_wksp_gaddr_fast( wksp, fec_pending ) : 0UL;
   store->max_shreds_per_block  = max_shreds_per_block;
   fd_rwlock_new( &store->cache_lock );
   fd_rwlock_new( &store->spill_read_lock );

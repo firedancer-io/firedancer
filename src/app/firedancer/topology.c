@@ -214,6 +214,7 @@ setup_topo_store( fd_topo_t *  topo,
                   ulong        shred_storage_gib,
                   ulong        shred_cache_mib,
                   ulong        fec_set_cnt,
+                  ulong        fec_pending_cnt,
                   ulong        max_shreds_per_block,
                   char const * db_path,
                   ulong        shred_tile_cnt ) {
@@ -235,6 +236,7 @@ setup_topo_store( fd_topo_t *  topo,
   FD_TEST( fd_pod_insertf_ulong( topo->props, shred_storage_gib, "obj.%lu.shred_storage_gib", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, shred_cache_bytes, "obj.%lu.shred_cache_bytes", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, fec_set_cnt,       "obj.%lu.fec_set_cnt",       obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, fec_pending_cnt,   "obj.%lu.fec_pending_cnt",   obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, max_shreds_per_block, "obj.%lu.max_shreds_per_block", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, seed,              "obj.%lu.seed",              obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, shred_tile_cnt,    "obj.%lu.shred_tile_cnt",    obj->id ) );
@@ -1269,9 +1271,10 @@ fd_topo_initialize( config_t * config ) {
   /* Auto layout must run after all fd_topob_tile() calls so every tile gets a blocklist-aware CPU assignment. */
   if( FD_UNLIKELY( is_auto_affinity ) ) fd_topob_auto_layout( topo );
 
-  ulong fec_set_cnt = fd_shred_tile_fec_set_cnt( FD_SHRED_FIREDANCER_FEC_EXPOSURE,
-                                                  config->tiles.shred.max_pending_shred_sets );
-  ulong store_fec_set_cnt = shred_tile_cnt*fec_set_cnt;
+  ulong fec_set_cnt           = fd_shred_tile_fec_set_cnt    ( FD_SHRED_FIREDANCER_FEC_EXPOSURE );
+  ulong fec_pending_cnt       = fd_shred_tile_fec_pending_cnt( config->tiles.shred.max_pending_shred_sets );
+  ulong store_fec_set_cnt     = shred_tile_cnt*fec_set_cnt;
+  ulong store_fec_pending_cnt = shred_tile_cnt*fec_pending_cnt;
 
   /* store_fec_max is the maximum number of FEC sets Store retains.
 
@@ -1315,6 +1318,7 @@ fd_topo_initialize( config_t * config ) {
                                                 rserve_enabled ? config->tiles.rserve.shred_storage_limit_gib : 0UL,
                                                 config->tiles.shred.shred_cache_size_mib,
                                                 store_fec_set_cnt,
+                                                store_fec_pending_cnt,
                                                 config->limits.max_shreds_per_block,
                                                 config->paths.shredb,
                                                 shred_tile_cnt );

@@ -171,10 +171,13 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
 
   /* Build a resolver configured for the fixture's shred version/root
      context. */
-  ulong const resolver_set_cnt = RESOLVER_DEPTH + RESOLVER_PARTIAL_DEPTH + RESOLVER_COMPLETE_DEPTH;
+  ulong const resolver_complete_cnt = RESOLVER_COMPLETE_DEPTH + 1UL;
+  ulong const resolver_pending_cnt  = RESOLVER_DEPTH + RESOLVER_PARTIAL_DEPTH;
 
   fd_fec_set_t * resolver_sets =
-      fd_spad_alloc( runner->spad, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*resolver_set_cnt );
+      fd_spad_alloc( runner->spad, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*resolver_complete_cnt );
+  fd_fec_pending_t * resolver_pending =
+      fd_spad_alloc( runner->spad, alignof(fd_fec_pending_t), sizeof(fd_fec_pending_t)*resolver_pending_cnt );
 
   ulong  resolver_footprint = fd_fec_resolver_footprint( RESOLVER_DEPTH,
                                                          RESOLVER_PARTIAL_DEPTH,
@@ -193,6 +196,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       RESOLVER_DONE_DEPTH,
       RESOLVER_SLOT_MAX,
       resolver_sets,
+      resolver_pending,
       0UL ) );
   FD_TEST( resolver );
 

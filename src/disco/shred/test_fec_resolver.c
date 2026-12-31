@@ -15,8 +15,9 @@
 #define PERF_TEST_SZ (10UL*1024UL*1024UL)
 uchar perf_test_entry_batch[ PERF_TEST_SZ ];
 
-fd_fec_set_t out_sets[ 16UL ];
-fd_fec_set_t _set[ 16UL ];
+fd_fec_set_t     out_sets[ 16UL ];
+fd_fec_pending_t pending_sets[ 16UL ];
+fd_fec_set_t     _set[ 16UL ];
 
 uchar res_mem[ 1024UL*1024UL ] __attribute__((aligned(FD_FEC_RESOLVER_ALIGN)));
 
@@ -140,9 +141,9 @@ test_one_batch( void ) {
 
   ulong foot = fd_fec_resolver_footprint( 4UL, 1UL, 1UL, 1UL );
   fd_fec_resolver_t *r1, *r2, *r3;
-  r1 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+0UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets,     SEED ) );
-  r2 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+1UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets+4UL, SEED ) );
-  r3 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+2UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets+8UL, SEED ) );
+  r1 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+0UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets,     pending_sets,     SEED ) );
+  r2 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+1UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets+4UL, pending_sets+4UL, SEED ) );
+  r3 = fd_fec_resolver_join( fd_fec_resolver_new( res_mem+2UL*foot, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets+8UL, pending_sets+8UL, SEED ) );
 
   fd_fec_resolver_set_shred_version( r1, SHRED_VER );
   fd_fec_resolver_set_shred_version( r2, SHRED_VER );
@@ -160,7 +161,7 @@ test_one_batch( void ) {
 
     for( ulong j=0UL; j<FD_FEC_SHRED_CNT-1UL; j++ ) ADD_SHRED( r1, set->data_shreds  [ j ], OKAY    );
     ADD_SHRED( r1, set->data_shreds[ FD_FEC_SHRED_CNT-1UL ], COMPLETES );
-    FD_TEST( *out_fec==out_sets+(i%4UL) );
+    FD_TEST( *out_fec==out_sets+(i%2UL) );
     FD_TEST( sets_eq( set, *out_fec ) );
     FD_TEST( (*out_fec)->turbine_shred_rcvd==fd_ulong_mask_lsb( FD_FEC_SHRED_CNT ) );
     FD_TEST( (*out_fec)->repair_shred_rcvd==0UL );
@@ -179,14 +180,14 @@ test_one_batch( void ) {
     for( ulong j=5UL; j<10UL; j++ )  ADD_SHRED_SRC( r2, set->parity_shreds[ j ], FD_FEC_RESOLVER_SHRED_SRC_BAD_REPAIR, IGNORED   );
     ADD_SHRED_SRC( r2, set->data_shreds[ 0 ], FD_FEC_RESOLVER_SHRED_SRC_REPAIR, COMPLETES );
 
-    FD_TEST( *out_fec==out_sets+4UL+(i%4UL) );
+    FD_TEST( *out_fec==out_sets+4UL+(i%2UL) );
     FD_TEST( sets_eq( set, *out_fec ) );
     FD_TEST( (*out_fec)->turbine_shred_rcvd==(ulong)fd_ulong_mask( FD_FEC_SHRED_CNT, FD_FEC_SHRED_CNT+9 ) );
     FD_TEST( (*out_fec)->repair_shred_rcvd==(ulong)(fd_ulong_mask( FD_FEC_SHRED_CNT+10, 2*FD_FEC_SHRED_CNT-2 ) | fd_ulong_mask_bit( 0 ) ));
 
     for( ulong j=1UL; j<FD_FEC_SHRED_CNT;     j++ ) ADD_SHRED( r3, set->parity_shreds[ j ], OKAY    );
     ADD_SHRED( r3, set->parity_shreds[ 0 ], COMPLETES );
-    FD_TEST( *out_fec==out_sets+8UL+(i%4UL) );
+    FD_TEST( *out_fec==out_sets+8UL+(i%2UL) );
     FD_TEST( sets_eq( set, *out_fec ) );
     FD_TEST( (*out_fec)->turbine_shred_rcvd==fd_ulong_mask( FD_FEC_SHRED_CNT, 2*FD_FEC_SHRED_CNT-1 ) );
     FD_TEST( (*out_fec)->repair_shred_rcvd==0UL );
@@ -226,7 +227,7 @@ test_interleaved( void ) {
   fd_shred_t const   * out_shred[1];
   fd_bmtree_node_t     out_merkle_root[1];
 
-  fd_fec_resolver_t * resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, SEED ) );
+  fd_fec_resolver_t * resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( resolver, SHRED_VER );
   for( ulong j=0UL; j<FD_FEC_SHRED_CNT-1UL; j++ ) {
     ADD_SHRED( resolver, set0->data_shreds[ j ], OKAY );
@@ -267,7 +268,7 @@ test_rolloff( void ) {
   FD_TEST( fd_shredder_fini_batch( shredder ) );
 
   fd_fec_resolver_t * resolver;
-  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, SEED ) );
+  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( resolver, SHRED_VER );
   for( ulong j=0UL; j<FD_FEC_SHRED_CNT-1UL; j++ ) { ADD_SHRED( resolver, set0->data_shreds[ j ], OKAY ); }
 
@@ -331,7 +332,7 @@ perf_test( void ) {
 static void
 test_new_formats( void ) {
   fd_fec_resolver_t * resolver;
-  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 5UL, 1UL, 5UL, 4UL, SLOT_MAX, out_sets, SEED ) );
+  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 5UL, 1UL, 5UL, 4UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( resolver, 27350 );
   fd_fec_resolver_advance_slot_old( resolver, 385970983UL ); /* the fixture's parent slot, so its slot is inside the slot_max window */
 
@@ -420,7 +421,7 @@ test_shred_version( void ) {
 
   FD_TEST( fd_shredder_init_batch( shredder, test_bin, test_bin_sz, 0UL, meta ) );
 
-  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, SEED ) );
+  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( r, SHRED_VER );
 
   fd_fec_set_t const * out_fec[1];
@@ -485,7 +486,7 @@ test_shred_reject( void ) {
 
   FD_TEST( fd_shredder_init_batch( shredder, test_bin, test_bin_sz, 2UL, meta ) );
 
-  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, SEED ) );
+  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( r, SHRED_VER );
 
   fd_fec_set_t const * out_fec[1];
@@ -610,7 +611,7 @@ test_merkle_root( void ) {
 
   FD_TEST( fd_shredder_init_batch( shredder, test_bin, test_bin_sz, 2UL, meta ) );
 
-  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, SEED ) );
+  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 1UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( r, SHRED_VER );
 
   fd_fec_set_t const * out_fec[1];
@@ -696,7 +697,7 @@ test_chained_merkle_shreds( void ) {
   fd_shred_t const   * out_shred[1];
   fd_bmtree_node_t     out_merkle_root[1];
 
-  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, SEED ) );
+  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( resolver, SHRED_VER );
 
 #define MAX_SLOTS (4UL)
@@ -761,7 +762,7 @@ test_slot_old( void ) {
   fd_bmtree_node_t     out_merkle_root[1];
   uchar                chained_merkle_root[32] = { 0 };
 
-  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, SEED ) );
+  resolver = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 8UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( resolver, SHRED_VER );
 
   fd_shredder_init_batch( shredder, perf_test_entry_batch, PERF_TEST_SZ, 0UL, meta );
@@ -882,7 +883,7 @@ test_partial_padding( void ) {
   fd_bmtree_node_t     out_merkle_root[1];
   uchar                chained_merkle_root[32] = { 0 };
 
-  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 64UL, SLOT_MAX, out_sets, SEED ) );
+  fd_fec_resolver_t * r = fd_fec_resolver_join( fd_fec_resolver_new( res_mem, 2UL, 1UL, 1UL, 64UL, SLOT_MAX, out_sets, pending_sets, SEED ) );
   fd_fec_resolver_set_shred_version( r, SHRED_VER );
 
   fd_entry_batch_meta_t meta[1];
@@ -890,6 +891,8 @@ test_partial_padding( void ) {
   meta->parent_offset  = 1UL;
   meta->block_complete = 1;
 
+  fd_fec_set_t         prev_set[ 1 ];
+  fd_fec_set_t const * prev_out_fec = NULL;
   ulong full_sz = 0UL;
   for( ulong c=0UL; c<10UL; c++ ) {
     ulong slot = 1UL+c;
@@ -946,8 +949,14 @@ test_partial_padding( void ) {
     /* Received: all data shreds.  Recovered: all parity shreds, under a
        different slot so the first attempt does not shadow the second. */
     for( ulong i=0UL; i<FD_FEC_SHRED_CNT-1UL; i++ ) ADD_SHRED( r, set->data_shreds[ i ], OKAY );
-    if( expect_ok ) ADD_SHRED( r, set->data_shreds[ FD_FEC_SHRED_CNT-1UL ], COMPLETES );
-    else            ADD_SHRED( r, set->data_shreds[ FD_FEC_SHRED_CNT-1UL ], REJECTED  );
+    if( expect_ok ) {
+      ADD_SHRED( r, set->data_shreds[ FD_FEC_SHRED_CNT-1UL ], COMPLETES );
+      prev_set[ 0 ] = **out_fec;
+      prev_out_fec  = *out_fec;
+    } else {
+      ADD_SHRED( r, set->data_shreds[ FD_FEC_SHRED_CNT-1UL ], REJECTED );
+      FD_TEST( prev_out_fec && sets_eq( prev_set, prev_out_fec ) );
+    }
 
     for( ulong i=0UL; i<FD_FEC_SHRED_CNT; i++ ) {
       set->data_shreds  [ i ].s->slot += 100UL;
@@ -955,8 +964,14 @@ test_partial_padding( void ) {
     }
     reseal( set, signer_ctx );
     for( ulong i=0UL; i<FD_FEC_SHRED_CNT-1UL; i++ ) ADD_SHRED( r, set->parity_shreds[ i ], OKAY );
-    if( expect_ok ) ADD_SHRED( r, set->parity_shreds[ FD_FEC_SHRED_CNT-1UL ], COMPLETES );
-    else            ADD_SHRED( r, set->parity_shreds[ FD_FEC_SHRED_CNT-1UL ], REJECTED  );
+    if( expect_ok ) {
+      ADD_SHRED( r, set->parity_shreds[ FD_FEC_SHRED_CNT-1UL ], COMPLETES );
+      prev_set[ 0 ] = **out_fec;
+      prev_out_fec  = *out_fec;
+    } else {
+      ADD_SHRED( r, set->parity_shreds[ FD_FEC_SHRED_CNT-1UL ], REJECTED );
+      FD_TEST( prev_out_fec && sets_eq( prev_set, prev_out_fec ) );
+    }
   }
 
   fd_fec_resolver_delete( fd_fec_resolver_leave( r ) );

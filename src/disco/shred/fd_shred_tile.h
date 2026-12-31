@@ -14,9 +14,16 @@
 #define FD_SHRED_SIGN_PEND_MAX ( 2UL*FD_SHRED_BATCH_FEC_SETS_MAX )
 
 FD_FN_CONST static inline ulong
-fd_shred_tile_fec_set_cnt( ulong fec_exposure,
-                           ulong fec_resolver_depth ) {
-  return 2UL*fec_exposure + fec_resolver_depth + FD_SHRED_SIGN_PEND_MAX + 2UL;
+fd_shred_tile_fec_set_cnt( ulong fec_exposure ) {
+  /* Leader: fec_exposure + FD_SHRED_SIGN_PEND_MAX.
+     Resolver completed ring: complete_depth + 1 (complete_depth = fec_exposure + 1). */
+  return 2UL*fec_exposure + FD_SHRED_SIGN_PEND_MAX + 2UL;
+}
+
+FD_FN_CONST static inline ulong
+fd_shred_tile_fec_pending_cnt( ulong fec_resolver_depth ) {
+  /* Resolver pending + partial_depth (=1) compact 32-shred sets. */
+  return fec_resolver_depth + 1UL;
 }
 
 /* Forward declarations */

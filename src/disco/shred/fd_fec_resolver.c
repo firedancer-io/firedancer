@@ -57,7 +57,7 @@ struct __attribute__((aligned(32UL))) set_ctx {
 
   ulong                 total_rx_shred_cnt;
 
-  fd_fec_set_t *        set;
+  fd_fec_pending_t *    pending;
 
   union {
     fd_bmtree_commit_t  tree[1];
@@ -217,24 +217,24 @@ struct __attribute__((aligned(FD_FEC_RESOLVER_ALIGN))) fd_fec_resolver {
      ordering between them. */
   ctx_treap_t ctx_treap[1];
 
-  /* free_list and complete_list are slists (using fd_slist)
-     of FEC set contexts that are not in ctx_map.  See the long comment
-     in the header for why there are two.  In order to satisfy the
-     invariants, technically we only need to store the FEC set memory,
-     not the full context, but it's not that big of a difference
-     (especially if partial_depth and complete_depth are small), and it
-     simplifies memory management.
+  /* free_list is an slist (using fd_slist) of pending FEC set contexts
+     that are not in ctx_map.
 
      Invariant: at every entry and exit to fd_fec_resolver_add_shred:
      - free_list has between partial_depth and partial_depth+depth
-       elements.
-     - complete_list has complete_depth elements
-       (all these counts are inclusive). */
+       elements (inclusive). */
   ctx_list_t  free_list[1];
-  ctx_list_t  complete_list[1];
 
   /* free_list_cnt: The number of items in free_list. */
   ulong free_list_cnt;
+
+  /* complete_sets is a ring of complete_depth+1 full 64-shred
+     fd_fec_set_t buffers.  complete_idx indexes the next buffer used
+     for recovery and only advances on SHRED_COMPLETES, so the last
+     complete_depth completed sets remain untouched even if a subsequent
+     set fails recovery/validation. */
+  fd_fec_set_t * complete_sets;
+  ulong          complete_idx;
 
   /* completion_lag_hist: histogram of how much earlier repair made a
      FEC set complete.  Completion needs any FD_FEC_SHRED_CNT shreds, so
@@ -305,15 +305,15 @@ fd_fec_resolver_footprint( ulong depth,
   if( FD_UNLIKELY( (depth==0UL) | (partial_depth==0UL) | (complete_depth==0UL) | (done_depth==0UL) ) ) return 0UL;
   if( FD_UNLIKELY( (depth>UINT_MAX) | (partial_depth>UINT_MAX) | (complete_depth>UINT_MAX)         ) ) return 0UL;
 
-  ulong depth_sum = depth + partial_depth + complete_depth;
-  if( FD_UNLIKELY( depth_sum>=UINT_MAX ) ) return 0UL;
+  ulong pending_cnt = depth + partial_depth;
+  if( FD_UNLIKELY( (pending_cnt>=UINT_MAX) | (complete_depth+1UL>=UINT_MAX) ) ) return 0UL;
 
   ulong ctx_chain_cnt  = ctx_map_chain_cnt_est ( depth      );
   ulong done_chain_cnt = done_map_chain_cnt_est( done_depth );
 
   ulong layout = FD_LAYOUT_INIT;
   layout = FD_LAYOUT_APPEND( layout, FD_FEC_RESOLVER_ALIGN,    sizeof(fd_fec_resolver_t)                           );
-  layout = FD_LAYOUT_APPEND( layout, alignof(set_ctx_t),       sizeof(set_ctx_t)*depth_sum                         );
+  layout = FD_LAYOUT_APPEND( layout, alignof(set_ctx_t),       sizeof(set_ctx_t)*pending_cnt                       );
   layout = FD_LAYOUT_APPEND( layout, ctx_map_align(),          ctx_map_footprint  ( ctx_chain_cnt  )               );
   layout = FD_LAYOUT_APPEND( layout, done_pool_align(),        done_pool_footprint( done_depth     )               );
   layout = FD_LAYOUT_APPEND( layout, done_map_align(),         done_map_footprint ( done_chain_cnt )               );
@@ -337,13 +337,15 @@ fd_fec_resolver_new( void                    * shmem,
                      ulong                     complete_depth,
                      ulong                     done_depth,
                      ulong                     slot_max,
-                     fd_fec_set_t            * sets,
+                     fd_fec_set_t            * complete_sets,
+                     fd_fec_pending_t        * pending_sets,
                      ulong                     seed ) {
   if( FD_UNLIKELY( (depth==0UL) | (partial_depth==0UL) | (complete_depth==0UL) | (done_depth==0UL) ) ) return NULL;
   if( FD_UNLIKELY( (depth>UINT_MAX) | (partial_depth>UINT_MAX) | (complete_depth>UINT_MAX)         ) ) return NULL;
+  if( FD_UNLIKELY( !complete_sets || !pending_sets                                                 ) ) return NULL;
 
-  ulong depth_sum = depth + partial_depth + complete_depth;
-  if( FD_UNLIKELY( depth_sum>=UINT_MAX ) ) return NULL;
+  ulong pending_cnt = depth + partial_depth;
+  if( FD_UNLIKELY( (pending_cnt>=UINT_MAX) | (complete_depth+1UL>=UINT_MAX) ) ) return NULL;
 
   ulong ctx_chain_cnt  = ctx_map_chain_cnt_est ( depth      );
   ulong done_chain_cnt = done_map_chain_cnt_est( done_depth );
@@ -357,7 +359,7 @@ fd_fec_resolver_new( void                    * shmem,
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   void * self        = FD_SCRATCH_ALLOC_APPEND( l, FD_FEC_RESOLVER_ALIGN,    sizeof(fd_fec_resolver_t)                           );
-  void * _ctx_pool   = FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*depth_sum                         );
+  void * _ctx_pool   = FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*pending_cnt                       );
   void * _ctx_map    = FD_SCRATCH_ALLOC_APPEND( l, ctx_map_align(),          ctx_map_footprint  ( ctx_chain_cnt  )               );
   void * _done_pool  = FD_SCRATCH_ALLOC_APPEND( l, done_pool_align(),        done_pool_footprint( done_depth     )               );
   void * _done_map   = FD_SCRATCH_ALLOC_APPEND( l, done_map_align(),         done_map_footprint ( done_chain_cnt )               );
@@ -367,13 +369,11 @@ fd_fec_resolver_new( void                    * shmem,
   fd_fec_resolver_t * resolver = (fd_fec_resolver_t *)self;
   void * _ctx_treap     = resolver->ctx_treap;
   void * _free_list     = resolver->free_list;
-  void * _complete_list = resolver->complete_list;
   void * _done_heap     = resolver->done_heap;
 
   if( FD_UNLIKELY( !ctx_map_new         ( _ctx_map, ctx_chain_cnt, seed0          ) ) ) { FD_LOG_WARNING(( "ctx_map_new fail"       )); return NULL; }
-  if( FD_UNLIKELY( !ctx_treap_new       ( _ctx_treap, depth_sum                   ) ) ) { FD_LOG_WARNING(( "ctx_treap_new fail"     )); return NULL; }
+  if( FD_UNLIKELY( !ctx_treap_new       ( _ctx_treap, pending_cnt                 ) ) ) { FD_LOG_WARNING(( "ctx_treap_new fail"     )); return NULL; }
   if( FD_UNLIKELY( !ctx_list_new        ( _free_list                              ) ) ) { FD_LOG_WARNING(( "ctx_list_new fail"      )); return NULL; }
-  if( FD_UNLIKELY( !ctx_list_new        ( _complete_list                          ) ) ) { FD_LOG_WARNING(( "ctx_list_new fail"      )); return NULL; }
   if( FD_UNLIKELY( !done_pool_new       ( _done_pool, done_depth                  ) ) ) { FD_LOG_WARNING(( "done_pool_new fail"     )); return NULL; }
   if( FD_UNLIKELY( !done_map_new        ( _done_map, done_chain_cnt, seed1        ) ) ) { FD_LOG_WARNING(( "done_map_new fail"      )); return NULL; }
   if( FD_UNLIKELY( !done_heap_new       ( _done_heap, done_depth                  ) ) ) { FD_LOG_WARNING(( "done_heap_new fail"     )); return NULL; }
@@ -382,18 +382,14 @@ fd_fec_resolver_new( void                    * shmem,
   fd_histf_join( fd_metrics_histf_new_ns( resolver->completion_lag_hist, FD_MHIST_EDGES_NS( SHRED, REPAIR_LEAD_DELAY_NANOS ) ) );
 
   set_ctx_t * ctx_pool = (set_ctx_t *)_ctx_pool;
-  fd_memset( ctx_pool, '\0', sizeof(set_ctx_t)*depth_sum );
-  for( ulong i=0UL; i<depth_sum; i++ ) ctx_pool[i].set = sets + i;
-  ctx_treap_seed( ctx_pool, depth_sum, seed2 );
+  fd_memset( ctx_pool, '\0', sizeof(set_ctx_t)*pending_cnt );
+  for( ulong i=0UL; i<pending_cnt; i++ ) ctx_pool[i].pending = pending_sets + i;
+  ctx_treap_seed( ctx_pool, pending_cnt, seed2 );
 
-  /* Initialize all the lists */
-  ctx_list_t * free_list     = ctx_list_join( _free_list     );    FD_TEST( free_list    ==resolver->free_list     );
-  ctx_list_t * complete_list = ctx_list_join( _complete_list );    FD_TEST( complete_list==resolver->complete_list );
-
-  for( ulong i=0UL;                 i<depth+partial_depth; i++ ) { ctx_list_idx_push_tail( free_list,     i, ctx_pool ); }
-  for( ulong i=depth+partial_depth; i<depth_sum;           i++ ) { ctx_list_idx_push_tail( complete_list, i, ctx_pool ); }
-  ctx_list_leave( complete_list );
-  ctx_list_leave( free_list     );
+  /* Initialize the free list */
+  ctx_list_t * free_list = ctx_list_join( _free_list ); FD_TEST( free_list==resolver->free_list );
+  for( ulong i=0UL; i<pending_cnt; i++ ) { ctx_list_idx_push_tail( free_list, i, ctx_pool ); }
+  ctx_list_leave( free_list );
 
   resolver->depth                  = depth;
   resolver->partial_depth          = partial_depth;
@@ -402,7 +398,9 @@ fd_fec_resolver_new( void                    * shmem,
   resolver->slot_max               = slot_max;
   resolver->expected_shred_version = 0;
   resolver->bypass_verify          = 0;
-  resolver->free_list_cnt          = depth+partial_depth;
+  resolver->free_list_cnt          = pending_cnt;
+  resolver->complete_sets          = complete_sets;
+  resolver->complete_idx           = 0UL;
   resolver->slot_old               = 0UL;
   resolver->seed                   = seed3;
   return shmem;
@@ -416,15 +414,15 @@ fd_fec_resolver_join( void * shmem ) {
   ulong complete_depth = resolver->complete_depth;
   ulong done_depth     = resolver->done_depth;
 
-  ulong depth_sum = depth + partial_depth + complete_depth;
-  if( FD_UNLIKELY( depth_sum>=UINT_MAX ) ) return NULL;
+  ulong pending_cnt = depth + partial_depth;
+  if( FD_UNLIKELY( (pending_cnt>=UINT_MAX) | (complete_depth+1UL>=UINT_MAX) ) ) return NULL;
 
   ulong ctx_chain_cnt  = ctx_map_chain_cnt_est ( depth      );
   ulong done_chain_cnt = done_map_chain_cnt_est( done_depth );
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   /*     self     */   FD_SCRATCH_ALLOC_APPEND( l, FD_FEC_RESOLVER_ALIGN,    sizeof(fd_fec_resolver_t)                           );
-  void * _ctx_pool   = FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*depth_sum                         );
+  void * _ctx_pool   = FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*pending_cnt                       );
   void * _ctx_map    = FD_SCRATCH_ALLOC_APPEND( l, ctx_map_align(),          ctx_map_footprint  ( ctx_chain_cnt  )               );
   void * _done_pool  = FD_SCRATCH_ALLOC_APPEND( l, done_pool_align(),        done_pool_footprint( done_depth     )               );
   void * _done_map   = FD_SCRATCH_ALLOC_APPEND( l, done_map_align(),         done_map_footprint ( done_chain_cnt )               );
@@ -438,7 +436,6 @@ fd_fec_resolver_join( void * shmem ) {
   resolver->verifier      = fd_ed25519_verifier_join( _verifier );  if( FD_UNLIKELY( !resolver->verifier   ) ) return NULL;
   if( FD_UNLIKELY(      ctx_treap_join( resolver->ctx_treap     )!=      resolver->ctx_treap     ) ) return NULL;
   if( FD_UNLIKELY(      ctx_list_join ( resolver->free_list     )!=      resolver->free_list     ) ) return NULL;
-  if( FD_UNLIKELY(      ctx_list_join ( resolver->complete_list )!=      resolver->complete_list ) ) return NULL;
   if( FD_UNLIKELY(      done_heap_join( resolver->done_heap     )!=      resolver->done_heap     ) ) return NULL;
 
   return resolver;
@@ -527,7 +524,6 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
   ulong partial_depth = resolver->partial_depth;
 
   ctx_list_t  * free_list     = resolver->free_list;
-  ctx_list_t  * complete_list = resolver->complete_list;
   ctx_map_t   * ctx_map       = resolver->ctx_map;
   ctx_treap_t * ctx_treap     = resolver->ctx_treap;
   set_ctx_t   * ctx_pool      = resolver->ctx_pool;
@@ -538,8 +534,7 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
   fd_reedsol_t * reedsol       = resolver->reedsol;
 
   /* Invariants:
-      * each set_ctx_t is in exactly one of ctx_map, freelist, or
-        complete_list */
+      * each set_ctx_t is in exactly one of ctx_map or free_list */
 
   /* Is this shred for a slot we've already rooted or otherwise don't
      care about? */
@@ -804,11 +799,11 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
     ctx->total_rx_shred_cnt = 0UL;
     ctx->root               = *_root;
 
-    /* Reset the FEC set */
-    ctx->set->data_shred_rcvd    = 0U;
-    ctx->set->parity_shred_rcvd  = 0U;
-    ctx->set->turbine_shred_rcvd = 0UL;
-    ctx->set->repair_shred_rcvd  = 0UL;
+    /* Reset the pending FEC set */
+    ctx->pending->data_shred_rcvd    = 0U;
+    ctx->pending->parity_shred_rcvd  = 0U;
+    ctx->pending->turbine_shred_rcvd = 0UL;
+    ctx->pending->repair_shred_rcvd  = 0UL;
 
     ctx_map_ele_insert  ( ctx_map,   ctx, ctx_pool );
     ctx_treap_ele_insert( ctx_treap, ctx, ctx_pool );
@@ -901,10 +896,11 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
        to make sure we have the right ctx, and we don't have a way to
        map shred ctx precisely without deriving the Merkle root, so that
        doesn't make sense anymore. */
-    int shred_dup = !!(fd_uint_if( is_data_shred, ctx->set->data_shred_rcvd, ctx->set->parity_shred_rcvd ) & (1U << in_type_idx));
+    int shred_dup = !!(fd_uint_if( is_data_shred, ctx->pending->data_shred_rcvd, ctx->pending->parity_shred_rcvd ) & (1U << in_type_idx));
 
     if( FD_UNLIKELY( shred_dup ) ) {
-      *out_shred = is_data_shred ? ctx->set->data_shreds[ in_type_idx ].s : ctx->set->parity_shreds[ in_type_idx ].s;
+      ulong slot = ctx->pending->idx_to_slot[ shred_idx ];
+      *out_shred = ctx->pending->shreds[ slot ].s;
       return fd_int_if( is_repair, FD_FEC_RESOLVER_SHRED_DUPLICATE, FD_FEC_RESOLVER_SHRED_IGNORED );
     }
   }
@@ -913,8 +909,10 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
      We also know that ctx is a pointer to the set_ctx_t where this
      shred belongs. */
 
-  /* Copy the shred to memory the FEC resolver owns */
-  uchar * dst = is_data_shred ? ctx->set->data_shreds[ in_type_idx ].b : ctx->set->parity_shreds[ in_type_idx ].b;
+  /* Copy the shred into the next dense slot of the pending set */
+  fd_fec_pending_t * pending = ctx->pending;
+  ulong              slot    = ctx->total_rx_shred_cnt;
+  uchar            * dst     = pending->shreds[ slot ].b;
   fd_memcpy( dst, shred, fd_shred_sz( shred ) );
 
   /* Resigned shreds are relayed with a zero retransmitter signature:
@@ -924,11 +922,13 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
     memset( dst + fd_shred_retransmitter_sig_off( (fd_shred_t *)dst ), 0, 64UL );
   }
 
-  ctx->set->data_shred_rcvd   |= (uint)(!!is_data_shred)<<in_type_idx;
-  ctx->set->parity_shred_rcvd |= (uint)( !is_data_shred)<<in_type_idx;
+  pending->slot_to_idx[ slot      ] = (uchar)shred_idx;
+  pending->idx_to_slot[ shred_idx ] = (uchar)slot;
+  pending->data_shred_rcvd   |= (uint)(!!is_data_shred)<<in_type_idx;
+  pending->parity_shred_rcvd |= (uint)( !is_data_shred)<<in_type_idx;
   ulong shred_bit = 1UL<<shred_idx;
-  if( source==FD_FEC_RESOLVER_SHRED_SRC_TURBINE ) ctx->set->turbine_shred_rcvd |= shred_bit;
-  else                                            ctx->set->repair_shred_rcvd  |= shred_bit;
+  if( source==FD_FEC_RESOLVER_SHRED_SRC_TURBINE ) pending->turbine_shred_rcvd |= shred_bit;
+  else                                            pending->repair_shred_rcvd  |= shred_bit;
   ctx->total_rx_shred_cnt++;
 
   /* Do we have enough to begin reconstruction? */
@@ -956,9 +956,9 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
     done->key.slot              = ctx->slot;
     done->key.fec_idx           = ctx->fec_set_idx;
     done->complete_ts           = (ulong)fd_tickcount() & ((1UL<<56)-1UL);
-    done->post_done_turbine_rem = (uchar)fd_ulong_popcnt( ctx->set->repair_shred_rcvd );
+    done->post_done_turbine_rem = (uchar)fd_ulong_popcnt( pending->repair_shred_rcvd );
 
-    if( FD_LIKELY( !!ctx->set->repair_shred_rcvd ) ) {
+    if( FD_LIKELY( !!pending->repair_shred_rcvd ) ) {
       FD_MCNT_INC( SHRED, REPAIR_COMPLETION_ASSISTED, 1UL );
     }
     /* We need to finish the reedsol_recover and inserting all the
@@ -978,10 +978,24 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
   ctx_map_ele_remove_fast( ctx_map,   ctx, ctx_pool );
   ctx_treap_ele_remove   ( ctx_treap, ctx, ctx_pool );
   /* At this point, ctx is not in any of the data structures, so we need
-     to be sure to add it to one of the lists before exiting. */
+     to be sure to push it to free_list before exiting. */
 
-  fd_fec_set_t       * set  = ctx->set;
+  /* Scatter the 32 received shreds from the compact pending buffer into
+     the next completed 64-shred fd_fec_set_t slot.  complete_idx only
+     advances on SHRED_COMPLETES, so any fatal rejection leaves the
+     previous complete_depth completed sets untouched. */
+  fd_fec_set_t       * set  = resolver->complete_sets + resolver->complete_idx;
   fd_bmtree_commit_t * tree = ctx->tree;
+
+  set->data_shred_rcvd    = pending->data_shred_rcvd;
+  set->parity_shred_rcvd  = pending->parity_shred_rcvd;
+  set->turbine_shred_rcvd = pending->turbine_shred_rcvd;
+  set->repair_shred_rcvd  = pending->repair_shred_rcvd;
+  for( ulong k=0UL; k<FD_FEC_SHRED_CNT; k++ ) {
+    ulong idx = pending->slot_to_idx[ k ];
+    if( idx<FD_FEC_SHRED_CNT ) fd_memcpy( set->data_shreds  [ idx                  ].b, pending->shreds[ k ].b, FD_SHRED_MIN_SZ );
+    else                       fd_memcpy( set->parity_shreds[ idx-FD_FEC_SHRED_CNT ].b, pending->shreds[ k ].b, FD_SHRED_MAX_SZ );
+  }
 
   reedsol = fd_reedsol_recover_init( (void*)reedsol, reedsol_protected_sz );
   for( ulong i=0UL; i<FD_FEC_SHRED_CNT; i++ ) {
@@ -1204,13 +1218,15 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
       memset( set->parity_shreds[i].b + fd_shred_retransmitter_sig_off( set->parity_shreds[i].s ), 0, 64UL );
   }
 
-  /* Finally... A valid FEC set.  Forward it along. */
-  ctx_list_ele_push_tail( complete_list, ctx, ctx_pool );
-  ctx_list_idx_push_tail( free_list, ctx_list_idx_pop_head( complete_list, ctx_pool ), ctx_pool );
+  /* Finally... A valid FEC set.  Release the pending context to the
+     tail of free_list (honoring partial_depth for earlier out_shred
+     pointers) and advance the completed ring. */
+  ctx_list_ele_push_tail( free_list, ctx, ctx_pool );
   resolver->free_list_cnt++;
+  resolver->complete_idx = (resolver->complete_idx + 1UL) % (resolver->complete_depth + 1UL);
 
   *out_fec_set = set;
-  *out_shred   = (fd_shred_t const *)dst;
+  *out_shred   = is_data_shred ? set->data_shreds[ in_type_idx ].s : set->parity_shreds[ in_type_idx ].s;
 
   return FD_FEC_RESOLVER_SHRED_COMPLETES;
 }
@@ -1219,7 +1235,6 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
 void * fd_fec_resolver_leave( fd_fec_resolver_t * resolver ) {
   fd_ed25519_verifier_leave( resolver->verifier );
   done_heap_leave       ( resolver->done_heap     );
-  ctx_list_leave        ( resolver->complete_list );
   ctx_list_leave        ( resolver->free_list     );
   ctx_treap_leave       ( resolver->ctx_treap     );
   done_map_leave        ( resolver->done_map      );
@@ -1233,16 +1248,15 @@ void * fd_fec_resolver_delete( void * shmem ) {
   fd_fec_resolver_t * resolver = (fd_fec_resolver_t *)shmem;
   ulong depth          = resolver->depth;
   ulong partial_depth  = resolver->partial_depth;
-  ulong complete_depth = resolver->complete_depth;
   ulong done_depth     = resolver->done_depth;
 
-  ulong depth_sum      = depth + partial_depth + complete_depth;
+  ulong pending_cnt    = depth + partial_depth;
   ulong ctx_chain_cnt  = ctx_map_chain_cnt_est ( depth      );
   ulong done_chain_cnt = done_map_chain_cnt_est( done_depth );
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   /*     self      */  FD_SCRATCH_ALLOC_APPEND( l, FD_FEC_RESOLVER_ALIGN,    sizeof(fd_fec_resolver_t)                           );
-  /*     _ctx_pool */  FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*depth_sum                         );
+  /*     _ctx_pool */  FD_SCRATCH_ALLOC_APPEND( l, alignof(set_ctx_t),       sizeof(set_ctx_t)*pending_cnt                       );
   void * _ctx_map    = FD_SCRATCH_ALLOC_APPEND( l, ctx_map_align(),          ctx_map_footprint  ( ctx_chain_cnt  )               );
   void * _done_pool  = FD_SCRATCH_ALLOC_APPEND( l, done_pool_align(),        done_pool_footprint( done_depth     )               );
   void * _done_map   = FD_SCRATCH_ALLOC_APPEND( l, done_map_align(),         done_map_footprint ( done_chain_cnt )               );
@@ -1253,7 +1267,6 @@ void * fd_fec_resolver_delete( void * shmem ) {
   done_heap_delete       ( resolver->done_heap     );
   done_map_delete        ( _done_map               );
   done_pool_delete       ( _done_pool              );
-  ctx_list_delete        ( resolver->complete_list );
   ctx_list_delete        ( resolver->free_list     );
   ctx_treap_delete       ( resolver->ctx_treap     );
   ctx_map_delete         ( _ctx_map                );

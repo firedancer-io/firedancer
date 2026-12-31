@@ -252,9 +252,12 @@ struct fd_store {
      original Store capacity contract. */
   fd_rwlock_t  fec_lock;
 
-  /* Arena used by shred tiles for assembly and recovery. */
+  /* Arenas used by shred tiles for assembly (compact 32-shred pending
+     sets) and recovery/leader broadcast (full 64-shred FEC sets). */
   ulong        fec_set_cnt;
   ulong        fec_sets_gaddr;
+  ulong        fec_pending_cnt;
+  ulong        fec_pending_gaddr;
 
   /* On-disk shred index. Lives in the wire region of the shared file
      at byte offset wire_off + ring_idx*sizeof(entry).  shred_map keys
@@ -328,6 +331,7 @@ fd_store_footprint( ulong fec_max,
                     ulong shred_storage_gib,
                     ulong shred_cache_bytes,
                     ulong fec_set_cnt,
+                    ulong fec_pending_cnt,
                     ulong shred_tile_cnt ) {
   if( FD_UNLIKELY( !fec_max || !fec_data_max || fec_max>UINT_MAX || fec_data_max>UINT_MAX ||
                    shred_storage_gib>FD_SHREDB_MAX_SIZE_GIB ) ) return 0UL;
@@ -348,7 +352,8 @@ fd_store_footprint( ulong fec_max,
                    fd_store_layout_append( &l, alignof(ulong),           cache_slot_cnt, sizeof(ulong) ) ||
                    fd_store_layout_append( &l, alignof(uint),            fec_max,         sizeof(uint) ) ||
                    fd_store_layout_append( &l, FD_STORE_PAYLOAD_PAGE_SZ, 1UL,             payload_slot_sz ) ) ) return 0UL;
-  if( FD_UNLIKELY( fec_set_cnt && fd_store_layout_append( &l, alignof(fd_fec_set_t), fec_set_cnt, sizeof(fd_fec_set_t) ) ) ) return 0UL;
+  if( FD_UNLIKELY( fec_set_cnt     && fd_store_layout_append( &l, alignof(fd_fec_set_t),     fec_set_cnt,     sizeof(fd_fec_set_t)     ) ) ) return 0UL;
+  if( FD_UNLIKELY( fec_pending_cnt && fd_store_layout_append( &l, alignof(fd_fec_pending_t), fec_pending_cnt, sizeof(fd_fec_pending_t) ) ) ) return 0UL;
   if( shred_storage_gib ) {
     ulong max_shreds     = fd_shredb_max_shreds( shred_storage_gib );
     ulong max_slots      = fd_shredb_max_slots( shred_storage_gib );
@@ -378,6 +383,7 @@ fd_store_new( void       * shmem,
               ulong        shred_storage_gib,
               ulong        shred_cache_bytes,
               ulong        fec_set_cnt,
+              ulong        fec_pending_cnt,
               ulong        max_shreds_per_block,
               ulong        seed,
               ulong        shred_tile_cnt );
@@ -399,11 +405,16 @@ fd_store_wksp( fd_store_t const * store ) {
   return (fd_wksp_t *)( ( (ulong)store ) - store->store_gaddr );
 }
 
-/* Optional FEC-set arena, partitioned among shred tile kind_ids. */
+/* Optional FEC-set arenas, partitioned among shred tile kind_ids. */
 
 FD_FN_PURE static inline fd_fec_set_t *
 fd_store_fec_sets( fd_store_t const * store ) {
   return store->fec_set_cnt ? fd_wksp_laddr_fast( fd_store_wksp( store ), store->fec_sets_gaddr ) : NULL;
+}
+
+FD_FN_PURE static inline fd_fec_pending_t *
+fd_store_fec_pending( fd_store_t const * store ) {
+  return store->fec_pending_cnt ? fd_wksp_laddr_fast( fd_store_wksp( store ), store->fec_pending_gaddr ) : NULL;
 }
 
 /* Joins the FEC map using caller-owned local scratch. */

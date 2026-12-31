@@ -1380,9 +1380,11 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ulong fec_resolver_footprint = fd_fec_resolver_footprint( tile->shred.fec_resolver_depth, 1UL, fec_exposure+1UL,
                                                             128UL * tile->shred.fec_resolver_depth );
-  ulong fec_set_cnt            = fd_shred_tile_fec_set_cnt( fec_exposure, tile->shred.fec_resolver_depth );
+  ulong fec_set_cnt            = fd_shred_tile_fec_set_cnt    ( fec_exposure );
+  ulong fec_pending_cnt        = fd_shred_tile_fec_pending_cnt( tile->shred.fec_resolver_depth );
 
-  void * fec_sets_shmem = NULL;
+  void * fec_sets_shmem    = NULL;
+  void * fec_pending_shmem = NULL;
 
   ctx->rtx_fseq = NULL;
   ctx->rtx_slot = 0UL;
@@ -1413,31 +1415,38 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->shred_out_wmark  = fd_dcache_compact_wmark ( ctx->shred_out_mem, shred_out->dcache, shred_out->mtu );
     ctx->shred_out_chunk  = ctx->shred_out_chunk0;
     FD_TEST( fd_dcache_compact_is_safe( ctx->shred_out_mem, shred_out->dcache, shred_out->mtu, shred_out->depth ) );
-    ulong fec_sets_required_cnt = fec_set_cnt*ctx->round_robin_cnt;
+    ulong fec_sets_required_cnt    = fec_set_cnt*ctx->round_robin_cnt;
+    ulong fec_pending_required_cnt = fec_pending_cnt*ctx->round_robin_cnt;
     if( FD_LIKELY( ctx->store ) ) {
-      FD_TEST( ctx->store->fec_set_cnt>=fec_sets_required_cnt );
-      fd_fec_set_t * store_fec_sets = fd_store_fec_sets( ctx->store );
-      FD_TEST( store_fec_sets );
+      FD_TEST( ctx->store->fec_set_cnt    >=fec_sets_required_cnt    );
+      FD_TEST( ctx->store->fec_pending_cnt>=fec_pending_required_cnt );
+      fd_fec_set_t *     store_fec_sets    = fd_store_fec_sets   ( ctx->store );
+      fd_fec_pending_t * store_fec_pending = fd_store_fec_pending( ctx->store );
+      FD_TEST( store_fec_sets && store_fec_pending );
 
-      fec_sets_shmem = store_fec_sets + ctx->round_robin_id*fec_set_cnt;
+      fec_sets_shmem    = store_fec_sets    + ctx->round_robin_id*fec_set_cnt;
+      fec_pending_shmem = store_fec_pending + ctx->round_robin_id*fec_pending_cnt;
     } else {
       ulong fec_sets_obj_id = fd_pod_query_ulong( topo->props, "fec_sets", ULONG_MAX );
       FD_TEST( fec_sets_obj_id!=ULONG_MAX );
 
       ulong fec_sets_sz = fd_pod_queryf_ulong( topo->props, 0UL, "obj.%lu.sz", fec_sets_obj_id );
-      FD_TEST( fec_sets_sz>=fec_sets_required_cnt*sizeof(fd_fec_set_t) );
+      ulong needed_sz   = fec_sets_required_cnt*sizeof(fd_fec_set_t) + fec_pending_required_cnt*sizeof(fd_fec_pending_t);
+      FD_TEST( fec_sets_sz>=needed_sz );
 
-      fd_fec_set_t * fec_sets = fd_topo_obj_laddr( topo, fec_sets_obj_id );
+      fd_fec_set_t *     fec_sets    = fd_topo_obj_laddr( topo, fec_sets_obj_id );
       FD_TEST( fec_sets );
+      fd_fec_pending_t * fec_pending = (fd_fec_pending_t *)(fec_sets + fec_sets_required_cnt);
 
-      fec_sets_shmem = fec_sets + ctx->round_robin_id*fec_set_cnt;
+      fec_sets_shmem    = fec_sets    + ctx->round_robin_id*fec_set_cnt;
+      fec_pending_shmem = fec_pending + ctx->round_robin_id*fec_pending_cnt;
     }
 
     ulong rnonce_ss_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "rnonce_ss" );
     FD_TEST( rnonce_ss_id!=ULONG_MAX );
     memcpy( ctx->repair_nonce_ss, fd_topo_obj_laddr( topo, rnonce_ss_id ), sizeof(fd_rnonce_ss_t) );
   }
-  if( FD_UNLIKELY( !fec_sets_shmem ) ) FD_LOG_ERR(( "missing FEC-set backing memory" ));
+  if( FD_UNLIKELY( !fec_sets_shmem || !fec_pending_shmem ) ) FD_LOG_ERR(( "missing FEC-set backing memory" ));
 
   if( FD_UNLIKELY( !tile->shred.fec_resolver_depth ) ) FD_LOG_ERR(( "fec_resolver_depth not set" ));
   if( FD_UNLIKELY( !tile->shred.shred_listen_port  ) ) FD_LOG_ERR(( "shred_listen_port not set" ));
@@ -1446,7 +1455,8 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _resolver = FD_SCRATCH_ALLOC_APPEND( l, fd_fec_resolver_align(),          fec_resolver_footprint             );
   void * _shredder = FD_SCRATCH_ALLOC_APPEND( l, fd_shredder_align(),              fd_shredder_footprint()            );
 
-  fd_fec_set_t * fec_sets  = (fd_fec_set_t *)fec_sets_shmem;
+  fd_fec_set_t     * fec_sets    = (fd_fec_set_t *)fec_sets_shmem;
+  fd_fec_pending_t * fec_pending = (fd_fec_pending_t *)fec_pending_shmem;
 
 #define NONNULL( x ) (__extension__({                                        \
       __typeof__((x)) __x = (x);                                             \
@@ -1477,6 +1487,7 @@ unprivileged_init( fd_topo_t const *      topo,
                                                                         128UL * tile->shred.fec_resolver_depth,
                                                                         tile->shred.slot_max,
                                                                         resolver_sets,
+                                                                        fec_pending,
                                                                         ctx->resolver_seed ) ) );
   FD_TEST( fd_sha512_join( fd_sha512_new( ctx->sha512 ) ) );
   ctx->new_root    = 0UL;
