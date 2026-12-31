@@ -608,7 +608,7 @@ fd_topo_initialize( config_t * config ) {
 
   if( FD_LIKELY( failover_enabled ) ) {
     /**/               fd_topob_link( topo, "failov_sign",   "failov_sign",   128UL,                                    130UL,                         1UL );
-    /**/               fd_topob_link( topo, "sign_failov",   "sign_failov",   128UL,                                    sizeof(fd_ed25519_sig_t),      1UL );
+    /**/               fd_topob_link( topo, "sign_failov",   "sign_failov",   128UL,                                    FD_KEYGUARD_FAILOVER_HYBRID_SZ, 1UL );
   }
 
   FOR(shred_tile_cnt)  fd_topob_link( topo, "shred_out",     "shred_out",     shred_depth,                              sizeof(fd_shred_message_t),     FD_SHRED_STEM_BURST );

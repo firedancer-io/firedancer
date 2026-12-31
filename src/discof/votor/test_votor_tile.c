@@ -1173,6 +1173,7 @@ test_id_keyswitch( void ) {
   ctx.auth_vtr_path_cnt = 0UL;
   bls_pubkey_client_init( ctx.keyguard_client, bls_keys, 2UL ); /* any bytes sign the old identity's vote history, then the new identity's key, asked on resume */
   ctx.keyguard_client->response_mtu = FD_CHUNK_SZ;              /* the 64 byte signature */
+  fd_mcache_publish( ctx.keyguard_client->response, 128UL, 0UL, FD_KEYGUARD_SIGN_TYPE_ED25519, 0UL, FD_ED25519_SIG_SZ, 0UL, 0UL, 0UL );
   ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_LOCKED   ) );
   FD_TEST( ctx.auth_vtr_keyswitch && ctx.id_keyswitch );

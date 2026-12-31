@@ -5,6 +5,8 @@
    components. */
 
 #include "../fd_disco_base.h"
+#include "../../ballet/ed25519/fd_ed25519.h"
+#include "../../ballet/mldsa44/fd_mldsa44.h"
 
 FD_PROTOTYPES_BEGIN
 
@@ -41,8 +43,16 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
    admission payload. */
 #define FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN "FD_FAILOVER_CLI1"
 #define FD_KEYGUARD_FAILOVER_SERVER_DOMAIN "FD_FAILOVER_SRV1"
+#define FD_KEYGUARD_FAILOVER_CLIENT_V2     "FD_FAILOVER_CLI2"
+#define FD_KEYGUARD_FAILOVER_SERVER_V2     "FD_FAILOVER_SRV2"
+#define FD_KEYGUARD_FAILOVER_CONTEXT       "fd-failover/admission/2"
 #define FD_KEYGUARD_FAILOVER_DOMAIN_SZ     (16UL)
 #define FD_KEYGUARD_FAILOVER_PROOF_SZ      (FD_KEYGUARD_FAILOVER_DOMAIN_SZ+32UL)
+#define FD_KEYGUARD_FAILOVER_HYBRID_SZ     (FD_ED25519_SIG_SZ+FD_MLDSA44_SIG_SZ)
+
+#define FD_KEYGUARD_FAILOVER_KEY_ADMISSION (0U)
+#define FD_KEYGUARD_FAILOVER_KEY_TLS       (1U)
+#define FD_KEYGUARD_FAILOVER_KEY_CNT       (2U)
 
 /* Payload types ******************************************************/
 
@@ -84,7 +94,10 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_SIGN_TYPE_BLS                   (3)  /* bls_sign(vote) */
 #define FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY            (4)  /* ulong authority index -> 48-byte public key, no signing */
 #define FD_KEYGUARD_SIGN_TYPE_MLDSA44               (5)  /* mldsa44_sign */
-#define FD_KEYGUARD_SIGN_TYPE_CNT                   (6)  /* number of sign types */
+#define FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY         (6)  /* uchar key selector -> 1312-byte ML-DSA-44 public key, no signing */
+#define FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF          (7)  /* ed25519_sign(proof) || mldsa44_sign(proof) */
+#define FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS            (8)  /* mldsa44_sign(TLS CertificateVerify input) */
+#define FD_KEYGUARD_SIGN_TYPE_CNT                   (9)  /* number of sign types */
 
 /* Type confusion/ambiguity checks ************************************/
 

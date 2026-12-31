@@ -407,6 +407,11 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
   }
 
   case FD_KEYGUARD_ROLE_FAILOV: {
+    if( sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ||
+        sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF  ||
+        sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS )
+      return payload_mask==FD_KEYGUARD_PAYLOAD_FAILOV;
+
     int proof_ok = payload_mask==FD_KEYGUARD_PAYLOAD_FAILOV;
     int tls_ok   = (!!( payload_mask & FD_KEYGUARD_PAYLOAD_TLS_CV )) &&
                    ( fd_keyguard_authorize_tls_cv    ( authority, data, sz, sign_type ) ||

@@ -98,6 +98,7 @@ fd_keyguard_client_sign_sz( fd_keyguard_client_t * client,
   FD_TEST( chunk>=client->response_chunk0 && chunk<=client->response_wmark );
 
   FD_TEST( signature_sz<=client->response_mtu );
+  FD_TEST( meta.sz==signature_sz );
   uchar * src = fd_chunk_to_laddr( client->response_mem, chunk );
   fd_memcpy( signature, src, signature_sz );
 
@@ -115,10 +116,13 @@ fd_keyguard_client_sign( fd_keyguard_client_t * client,
                          int                    sign_type ) {
   ulong signature_sz;
   switch( sign_type ) {
-    case FD_KEYGUARD_SIGN_TYPE_BLS:        signature_sz = FD_BLS_SIG_SZ;            break;
-    case FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY: signature_sz = FD_BLS_PUB_COMPRESSED_SZ; break;
-    case FD_KEYGUARD_SIGN_TYPE_MLDSA44:    signature_sz = FD_MLDSA44_SIG_SZ;        break;
-    default:                               signature_sz = FD_ED25519_SIG_SZ;        break;
+    case FD_KEYGUARD_SIGN_TYPE_BLS:           signature_sz = FD_BLS_SIG_SZ;                  break;
+    case FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY:    signature_sz = FD_BLS_PUB_COMPRESSED_SZ;       break;
+    case FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY: signature_sz = FD_MLDSA44_PUBKEY_SZ;           break;
+    case FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF:  signature_sz = FD_KEYGUARD_FAILOVER_HYBRID_SZ; break;
+    case FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS:
+    case FD_KEYGUARD_SIGN_TYPE_MLDSA44:       signature_sz = FD_MLDSA44_SIG_SZ;              break;
+    default:                                  signature_sz = FD_ED25519_SIG_SZ;              break;
   }
   fd_keyguard_client_sign_sz( client, signature, signature_sz, sign_data, sign_data_len, (ulong)(uint)sign_type );
 }

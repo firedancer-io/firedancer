@@ -12,6 +12,8 @@
 #include "../../ballet/base58/fd_base58.h"
 #include "../metrics/fd_metrics.h"
 #include "../../ballet/bls/fd_bls.h"
+#include "../../ballet/hmac/fd_hkdf.h"
+#include "../../ballet/hmac/fd_hmac.h"
 #include "../../ballet/mldsa44/fd_mldsa44.h"
 
 #include "../../util/hist/fd_histf.h"
@@ -24,6 +26,15 @@
 #define FD_KEYGUARD_BLS_KEY_MAX (FD_KEYGUARD_AUTH_VOTERS_MAX+1UL) /* identity plus authorized voters */
 
 FD_STATIC_ASSERT( sizeof(fd_keyguard_bls_key_t)*FD_KEYGUARD_BLS_KEY_MAX<=4096UL, bls_keys_fit_protected_page );
+
+typedef struct {
+  uchar public_key [ FD_MLDSA44_PUBKEY_SZ  ];
+  uchar private_key[ FD_MLDSA44_PRIVKEY_SZ ];
+} fd_failover_mldsa44_key_t;
+
+FD_STATIC_ASSERT( sizeof(fd_failover_mldsa44_key_t)*FD_KEYGUARD_FAILOVER_KEY_CNT<=2UL*4096UL, failover_keys_fit_protected_pages );
+FD_STATIC_ASSERT( FD_MLDSA44_SEED_SZ==FD_SHA256_HASH_SZ, failover_seed_sz );
+FD_STATIC_ASSERT( FD_MLDSA44_PUBKEY_SZ<=FD_KEYGUARD_FAILOVER_HYBRID_SZ, failover_pubkey_fits_response );
 
 /* fd_sign_in_ctx_t is a context object for each in (producer) mcache
    connected to the sign tile. */
@@ -64,8 +75,9 @@ typedef struct {
   uchar *           public_key;
   uchar *           private_key;
 
-  uchar const *     failover_junk_key;     /* the junk key that failover installs after it hands away its staked identity, NULL if none */
-  uchar *           failover_key;          /* the staked identity failover hands off */
+  uchar const *               failover_junk_key;     /* the junk key that failover installs after it hands away its staked identity, NULL if none */
+  uchar *                     failover_key;          /* the staked identity failover hands off */
+  fd_failover_mldsa44_key_t * failover_mldsa44_keys; /* admission and TLS keys derived from failover_key on sign tile 0 */
 
   fd_keyguard_bls_key_t * bls_keys;
 
@@ -120,6 +132,27 @@ derive_fields( fd_sign_ctx_t * ctx ) {
   fd_memzero_explicit( seed, sizeof(seed) );
 }
 
+static void FD_FN_SENSITIVE
+derive_failover_keys( fd_sign_ctx_t * ctx ) {
+  if( !ctx->failover_mldsa44_keys ) return;
+
+  static uchar const salt[ FD_SHA256_HASH_SZ ] = {0};
+  static uchar const admission[] = "fd-failover/2/ML-DSA-44/admission\x01";
+  static uchar const tls[]       = "fd-failover/2/ML-DSA-44/tls\x01";
+  uchar prk [ FD_SHA256_HASH_SZ  ];
+  uchar seed[ FD_MLDSA44_SEED_SZ ];
+  fd_hkdf_extract( prk, salt, sizeof(salt), ctx->failover_key, 32UL );
+
+  fd_failover_mldsa44_key_t * admission_key = &ctx->failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_ADMISSION ];
+  fd_failover_mldsa44_key_t * tls_key       = &ctx->failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS       ];
+  fd_hmac_sha256( admission, sizeof(admission)-1UL, prk, sizeof(prk), seed );
+  fd_mldsa44_keygen( admission_key->public_key, admission_key->private_key, seed );
+  fd_hmac_sha256( tls, sizeof(tls)-1UL, prk, sizeof(prk), seed );
+  fd_mldsa44_keygen( tls_key->public_key, tls_key->private_key, seed );
+  fd_memzero_explicit( prk,  sizeof(prk)  );
+  fd_memzero_explicit( seed, sizeof(seed) );
+}
+
 /* A failover switch passes only a public key, we copy the junk key or
    the failover identity into the identity key. */
 
@@ -156,6 +189,7 @@ failover_keyswitch( fd_sign_ctx_t * ctx ) {
     int allowed = failover_identity_allowed( ctx, ctx->keyswitch->bytes+32UL );
     if( FD_LIKELY( allowed ) ) fd_memcpy( ctx->failover_key, ctx->keyswitch->bytes, 64UL );
     fd_memzero_explicit( ctx->keyswitch->bytes, 64UL );
+    if( FD_LIKELY( allowed ) ) derive_failover_keys( ctx );
     ctx->keyswitch->result = allowed ? FD_ADMINCTL_RESULT_SUCCESS : FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER;
     fd_keyswitch_state( ctx->keyswitch, allowed ? FD_KEYSWITCH_STATE_COMPLETED : FD_KEYSWITCH_STATE_FAILED );
     return 1;
@@ -187,6 +221,7 @@ during_housekeeping_sensitive( fd_sign_ctx_t * ctx ) {
     memcpy( ctx->public_key, ctx->keyswitch->bytes+32UL, 32UL );
 
     derive_fields( ctx );
+    derive_failover_keys( ctx );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 
@@ -391,11 +426,35 @@ after_frag_sensitive( void *              _ctx,
     out_sz = FD_MLDSA44_SIG_SZ;
     break;
   }
+  case FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY: {
+    FD_TEST( sig==FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY && ctx->_data[0]<FD_KEYGUARD_FAILOVER_KEY_CNT );
+    fd_memcpy( dst, ctx->failover_mldsa44_keys[ ctx->_data[0] ].public_key, FD_MLDSA44_PUBKEY_SZ );
+    out_sz = FD_MLDSA44_PUBKEY_SZ;
+    break;
+  }
+  case FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF: {
+    FD_TEST( sig==FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF );
+    uchar const rnd[ FD_MLDSA44_RND_SZ ] = {0};
+    static uchar const context[] = FD_KEYGUARD_FAILOVER_CONTEXT;
+    uchar const * key = ctx->failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_ADMISSION ].private_key;
+    failover_sign( ctx, dst, sz );
+    fd_mldsa44_sign( dst+FD_ED25519_SIG_SZ, ctx->_data, sz, key, context, sizeof(context)-1UL, rnd );
+    out_sz = FD_KEYGUARD_FAILOVER_HYBRID_SZ;
+    break;
+  }
+  case FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS: {
+    FD_TEST( sig==FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS );
+    uchar const rnd[ FD_MLDSA44_RND_SZ ] = {0};
+    uchar const * key = ctx->failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS ].private_key;
+    fd_mldsa44_sign( dst, ctx->_data, sz, key, NULL, 0UL, rnd );
+    out_sz = FD_MLDSA44_SIG_SZ;
+    break;
+  }
   default:
     FD_LOG_EMERG(( "invalid sign type: %d", sign_type ));
   }
 
-  if( FD_LIKELY( sign_type!=FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY ) ) {
+  if( FD_LIKELY( sign_type!=FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY && sign_type!=FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ) ) {
     sign_duration += fd_tickcount();
     fd_histf_sample( ctx->sign_duration, (ulong)sign_duration );
   }
@@ -420,8 +479,9 @@ static void FD_FN_SENSITIVE
 load_keys( fd_sign_ctx_t *        ctx,
            fd_topo_t const *      topo,
            fd_topo_tile_t const * tile ) {
-  ctx->failover_junk_key = NULL;
-  ctx->failover_key      = NULL;
+  ctx->failover_junk_key     = NULL;
+  ctx->failover_key          = NULL;
+  ctx->failover_mldsa44_keys = NULL;
   int standby = !strcmp( tile->sign.identity_key_path, FD_KEYLOAD_FAILOVER_JUNK );
   if( FD_UNLIKELY( tile->sign.failover_enabled ) ) {
     ulong failov_idx = fd_topo_find_tile( topo, "failov", 0UL );
@@ -441,6 +501,7 @@ load_keys( fd_sign_ctx_t *        ctx,
       FD_LOG_EMERG(( "The public key in the failover identity key file does not match the public key derived from the private key. "
                      "Firedancer will not use the key pair to sign as it might leak the private key." ));
     }
+    if( tile->kind_id==0UL ) ctx->failover_mldsa44_keys = fd_keyload_alloc_protected_pages( 2UL, 2UL );
   } else {
     FD_TEST( !standby );
   }
@@ -518,6 +579,7 @@ unprivileged_init_sensitive( fd_topo_t const *      topo,
 
   ctx->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
   derive_fields( ctx );
+  derive_failover_keys( ctx );
   for( ulong i=0UL; i<ctx->authorized_voters_cnt; i++ ) {
     fd_keyguard_bls_key_derive( &ctx->bls_keys[ i+1UL ],
                                 ctx->authorized_voter_pubkeys[ i ],
@@ -596,8 +658,8 @@ unprivileged_init_sensitive( fd_topo_t const *      topo,
       ctx->in[ i ].role = FD_KEYGUARD_ROLE_FAILOV;
       FD_TEST( !strcmp( out_link->name, "sign_failov" ) );
       FD_TEST( in_link->mtu==130UL );
-      FD_TEST( out_link->mtu==64UL );
-      FD_TEST( ctx->failover_junk_key && ctx->failover_key );
+      FD_TEST( out_link->mtu==FD_KEYGUARD_FAILOVER_HYBRID_SZ );
+      FD_TEST( ctx->failover_junk_key && ctx->failover_key && ctx->failover_mldsa44_keys );
     } else {
       FD_LOG_CRIT(( "unexpected link %s", in_link->name ));
     }

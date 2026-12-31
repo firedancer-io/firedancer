@@ -95,11 +95,19 @@ fd_keyguard_client_delete( void * shclient ) { return shclient; }
     FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY is a public-key query: sign_data
     contains a ulong authority index and no signing is performed.
 
+    FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY is also a public-key query:
+    sign_data contains one byte selecting FD_KEYGUARD_FAILOVER_KEY_ADMISSION
+    or FD_KEYGUARD_FAILOVER_KEY_TLS.
+
     The response is written into the signature buffer, which must be at
     least FD_BLS_SIG_SZ (192) bytes for FD_KEYGUARD_SIGN_TYPE_BLS,
     FD_BLS_PUB_COMPRESSED_SZ (48) bytes for
     FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY, FD_MLDSA44_SIG_SZ (2420) bytes for
-    FD_KEYGUARD_SIGN_TYPE_MLDSA44, or 64 bytes for every other type.
+    FD_KEYGUARD_SIGN_TYPE_MLDSA44 or FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS,
+    FD_MLDSA44_PUBKEY_SZ (1312) bytes for FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY,
+    FD_KEYGUARD_FAILOVER_HYBRID_SZ (2484) bytes for
+    FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF (Ed25519 followed by ML-DSA-44),
+    or 64 bytes for every other type.
 
     sign_type is in FD_KEYGUARD_SIGN_TYPE_{...}. */
 
