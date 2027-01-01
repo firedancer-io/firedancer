@@ -41,8 +41,8 @@ static const fd_bundle_crank_3_t fd_bundle_crank_3_base[1] = {{
 
     .change_tip_receiver = {
         .prog_id = 17,
-        .acct_cnt = 13,
-        .acct_idx = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+        .acct_cnt = 14,
+        .acct_idx = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15 },
         .data_sz = 8,
         .ix_discriminator = { FD_BUNDLE_CRANK_DISC_CHANGE_TIP_RCV }
     },
@@ -106,8 +106,8 @@ static const fd_bundle_crank_2_t fd_bundle_crank_2_base[1] = {{
 
     .change_tip_receiver = {
         .prog_id = 17,
-        .acct_cnt = 13,
-        .acct_idx = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+        .acct_cnt = 14,
+        .acct_idx = { 10, 11, 13, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0, 15 },
         .data_sz = 8,
         .ix_discriminator = { FD_BUNDLE_CRANK_DISC_CHANGE_TIP_RCV }
     },
