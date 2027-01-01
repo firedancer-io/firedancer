@@ -151,11 +151,12 @@ fd_pcap_iter_next( fd_pcap_iter_t * iter,
 
   }
 
-  if( FD_UNLIKELY( fread( hdr+1, pkt_sz-sizeof(fd_eth_hdr_t), 1, file )!=1 ) ) {
+  if( FD_UNLIKELY( fread( hdr+1, 1, pkt_sz-sizeof(fd_eth_hdr_t), file )!=pkt_sz-sizeof(fd_eth_hdr_t) ) ) {
     if( FD_UNLIKELY( !feof( file ) ) )
       FD_LOG_WARNING(( "packet payload fread failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     else
       FD_LOG_WARNING(( "packet payload fread failed (truncated pcap file?)" ));
+    return 0UL;
   }
 
   *_pkt_ts = ((long)pcap->usec) + 1000000000L*((long)pcap->sec); /* Note: assumes ns resolution capture */
@@ -334,11 +335,12 @@ fd_pcap_iter_next_split( fd_pcap_iter_t * iter,
     return 0;
   }
 
-  if( FD_UNLIKELY( fread( pld_buf, pkt_rem, 1, file )!=1 ) ) {
+  if( FD_UNLIKELY( fread( pld_buf, 1, pkt_rem, file )!=pkt_rem ) ) {
     if( FD_UNLIKELY( !feof( file ) ) )
       FD_LOG_WARNING(( "packet payload fread failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     else
       FD_LOG_WARNING(( "packet payload fread failed (truncated pcap file?)" ));
+    return 0;
   }
 
   *pld_sz = pkt_rem;

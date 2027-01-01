@@ -61,9 +61,11 @@ FD_FN_CONST static inline void * fd_pcap_iter_delete( fd_pcap_iter_t * iter ) { 
    tagging that mangles cooked sll dir/ha_type/ha_len fields into the
    dst mac and the ha into the src mac).
 
-   On a failed return, pkt and pkt_ts are untouched.  If not a normal
-   EOF, the iterator's underlying stream may have consumed an
-   indeterminant number of bytes. */
+   On a failed return, pkt_ts is untouched.  If a normal EOF, pkt is
+   also untouched.  In other failure cases, an indeterminate number of
+   bytes between 0 and pkt_max, inclusive, may be written to pkt and the
+   iterator's underlying stream may have consumed an indeterminate
+   number of bytes. */
 
 ulong
 fd_pcap_iter_next( fd_pcap_iter_t * iter,
