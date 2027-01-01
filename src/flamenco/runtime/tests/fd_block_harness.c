@@ -19,6 +19,7 @@
 #include "generated/block.pb.h"
 #include "../../capture/fd_capture_ctx.h"
 #include "../../capture/fd_solcap_writer.h"
+#include "../../events/fd_event_runtime.h"
 #include <stdlib.h>
 
 /* Templatized leader schedule sort helper functions */
@@ -426,6 +427,11 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       fd_solcap_writer_init( capture_ctx->capture, solcap_fd );
     }
 
+    if( FD_UNLIKELY( runner->events_sink ) ) {
+      fd_event_runtime_slot_diffs_reset( runner->bank->idx );
+      fd_event_runtime_epoch_reset();
+    }
+
     fd_rewards_recalculate_partitioned_rewards( runner->bank, runner->accdb, runner->runtime_stack, capture_ctx );
 
     /* Process new epoch may push a new spad frame onto the runtime spad. We should make sure this frame gets
@@ -447,21 +453,20 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
 
       /* Execute the transaction against the runtime */
       res = FD_RUNTIME_EXECUTE_SUCCESS;
-      fd_txn_in_t  txn_in = { .txn = txn, .bundle.is_bundle = 0 };
+      fd_txn_in_t  txn_in = { .txn = txn, .bundle.is_bundle = 0, .index_in_slot = i };
       fd_runtime_t * runtime = runner->runtime;
       fd_log_collector_t log[1];
       runtime->log.log_collector = log;
       fd_solfuzz_txn_ctx_exec( runner, runtime, &txn_in, &res, txn_out, 1 );
-      txn_out->err.exec_err = res;
 
       if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
-        fd_runtime_cancel_txn( runtime, NULL, NULL, txn_out );
+        fd_runtime_cancel_txn( runtime, runner->bank, &txn_in, txn_out );
         has_err = 1;
         continue;
       }
 
       /* Finalize the transaction */
-      fd_runtime_commit_txn( runtime, runner->bank, NULL, txn_out );
+      fd_runtime_commit_txn( runtime, runner->bank, &txn_in, txn_out );
 
       if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
         has_err = 1;
@@ -472,8 +477,22 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
     /* At this point we want to set the poh.  This is what will get
        updated in the blockhash queue. */
     runner->bank->f.poh = *poh;
+
+    ulong execution_fees_pre_settle = runner->bank->f.execution_fees;
+    ulong priority_fees_pre_settle  = runner->bank->f.priority_fees;
+    ulong tips_pre_settle           = runner->bank->f.tips;
+
     /* Finalize the block */
     fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+
+    if( FD_UNLIKELY( runner->events_sink ) ) {
+      uchar zero_id[ 32 ] = {0};
+      fd_sol_sysvar_clock_t clock = {0};
+      fd_sysvar_clock_read( runner->accdb, runner->bank->accdb_fork_id, &clock );
+      fd_event_runtime_block_emit( runner->bank, zero_id, zero_id, zero_id,
+                                   execution_fees_pre_settle, priority_fees_pre_settle, tips_pre_settle,
+                                   0UL, &clock, NULL, 0UL );
+    }
 
     return !has_err;
   } FD_SPAD_FRAME_END;

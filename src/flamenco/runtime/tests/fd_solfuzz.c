@@ -123,8 +123,9 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   /* Create objects */
   fd_memset( runner, 0, sizeof(fd_solfuzz_runner_t) );
-  runner->wksp     = wksp;
-  runner->wksp_tag = wksp_tag;
+  runner->wksp      = wksp;
+  runner->wksp_tag  = wksp_tag;
+  runner->events_fd = -1;
 
   /* Create accdb backed by memfd */
   accdb_fd = memfd_create( "accdb_fuzz", 0 );

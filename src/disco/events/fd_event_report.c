@@ -24,6 +24,7 @@ fd_event_reporter_join( fd_event_reporter_t * r,
   r->sleep    = NULL;
   r->link_id  = link->id;
   r->wake_cnt = 0UL;
+  r->emit_fn  = NULL;
   if( FD_UNLIKELY( topo->sleep_obj_id!=ULONG_MAX ) ) {
     r->sleep = fd_sleep_join( fd_topo_obj_laddr( topo, topo->sleep_obj_id ) );
     FD_TEST( r->sleep );

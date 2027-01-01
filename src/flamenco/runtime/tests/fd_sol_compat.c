@@ -2,6 +2,8 @@
 #include "fd_solfuzz_private.h"
 #include "fd_sol_compat.h"
 #include "../../capture/fd_solcap_writer.h"
+#include "../../events/fd_event_runtime.h"
+#include "../../../disco/events/fd_event_file_sink.h"
 #include "fd_gossip_harness.h"
 
 #include "generated/block.pb.h"
@@ -44,6 +46,29 @@ sol_compat_setup_runner( fd_solfuzz_runner_options_t const * options ) {
     FD_TEST( runner->solcap );
   }
 
+  char const * events_path = getenv( "FD_EVENTS_PATH" );
+  if( events_path ) {
+    int fd = open( events_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
+    if( FD_UNLIKELY( fd == -1 ) ) {
+      FD_LOG_ERR(( "open($FD_EVENTS_PATH=%s) failed (%i-%s)", events_path, errno, fd_io_strerror( errno ) ));
+    }
+    runner->events_fd = fd;
+    FD_LOG_NOTICE(( "Logging runtime events to %s", events_path ));
+
+    void * sink_mem = fd_wksp_alloc_laddr( runner->wksp, fd_event_file_sink_align(), fd_event_file_sink_footprint(), 1UL );
+    FD_TEST( sink_mem );
+    runner->events_sink = fd_event_file_sink_init( sink_mem, fd );
+    FD_TEST( runner->events_sink );
+
+    ulong bank_max = runner->banks->max_total_banks;
+    void * slot_diffs = fd_wksp_alloc_laddr( runner->wksp, 8UL, bank_max * FD_EVENT_RUNTIME_SLOT_DIFFS_FOOTPRINT, 1UL );
+    FD_TEST( slot_diffs );
+    runner->events_slot_diffs = slot_diffs;
+    fd_event_runtime_slot_diffs_init( slot_diffs, bank_max );
+
+    runner->banks->report_runtime_diffs = 1;
+  }
+
   return runner;
 }
 
@@ -57,6 +82,19 @@ sol_compat_cleanup_runner( fd_solfuzz_runner_t * runner ) {
       close( (int)(ulong)runner->solcap_file );
       runner->solcap_file = NULL;
     }
+  }
+  if( runner->events_sink ) {
+    fd_event_file_sink_fini( (fd_event_file_sink_t *)runner->events_sink );
+    fd_wksp_free_laddr( runner->events_sink );
+    runner->events_sink = NULL;
+  }
+  if( runner->events_slot_diffs ) {
+    fd_wksp_free_laddr( runner->events_slot_diffs );
+    runner->events_slot_diffs = NULL;
+  }
+  if( runner->events_fd>=0 ) {
+    close( runner->events_fd );
+    runner->events_fd = -1;
   }
   fd_solfuzz_runner_delete( runner );
 }
