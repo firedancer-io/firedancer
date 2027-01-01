@@ -1149,16 +1149,17 @@ enforce_min_auth( fd_failover_channel_t * ch,
     *busy = 1;
   }
 
-  if( ch->live <= (ulong)( ch->paired_idx>=0 ) ) return;
+  /* Admission holds new candidates to min_auth, only a change leaves some below it. */
+  if( FD_LIKELY( !changed || ch->live <= (ulong)( ch->paired_idx>=0 ) ) ) return;
   for( ulong i=0; i<FD_FAILOVER_CHANNEL_CANDIDATE_MAX; i++ ) {
     struct candidate * c = &ch->candidates[i];
     if( c->fd==-1 || (int)i==ch->paired_idx ) continue;
-    int picked = c->auth || c->phase>=PHASE_TLS;                             /* admission picked its auth scheme */
+    int picked = c->auth || c->phase>=PHASE_TLS;                  /* admission picked its auth scheme */
     int weak   = picked && !fd_failover_auth_ok( c->auth, min_auth );
-    int stale  = changed && c->dialed && c->phase>PHASE_CONNECT && !c->auth; /* we offered for another min_auth */
+    int stale  = c->dialed && c->phase>PHASE_CONNECT && !c->auth; /* we offered for another min_auth */
     if( FD_LIKELY( !weak && !stale ) ) continue;
-    if( c->dialed && changed ) { close_candidate( ch, c ); redial_now( ch ); }
-    else                       drop( ch, i, now );
+    if( c->dialed ) { close_candidate( ch, c ); redial_now( ch ); }
+    else            drop( ch, i, now );
     *busy = 1;
   }
 }

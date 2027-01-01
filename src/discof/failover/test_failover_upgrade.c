@@ -174,8 +174,13 @@ test_min_auth_eviction( void ) {
   uchar  payload[ FD_FAILOVER_PAYLOAD_MAX ];
   FD_TEST( !fd_failover_channel_poll( listener, now, FD_FAILOVER_AUTH_ED25519, &busy, &type, payload, &sz ) );
   FD_TEST( listener->live==FD_FAILOVER_CHANNEL_SESSION_MAX-1UL );
+  int unpicked[2]; /* a candidate that has not picked its auth scheme stays */
+  FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, unpicked ) );
+  start( listener, UNAUTHENTICATED_IDX, unpicked[0], FD_IP4_ADDR(10,8,0,9), now, PHASE_START_RECV );
   FD_TEST( !fd_failover_channel_poll( listener, now, 2U, &busy, &type, payload, &sz ) );
-  FD_TEST( busy && listener->live==1UL && listener->sessions[OUTBOUND_IDX+1UL].owner!=-1 );
+  FD_TEST( busy && listener->live==2UL && listener->sessions[OUTBOUND_IDX+1UL].owner!=-1 );
+  drop( listener, UNAUTHENTICATED_IDX, now );
+  close( unpicked[1] );
   for( ulong s=OUTBOUND_IDX+2UL; s<FD_FAILOVER_CHANNEL_SESSION_MAX; s++ ) {
     FD_TEST( listener->sessions[s].owner==-1 );
   }
