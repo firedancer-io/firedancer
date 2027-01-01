@@ -917,6 +917,27 @@ test_safe_to_skip_removes_head_middle_tail( void ) {
   add_vote_helper( ss, &skip9, epoch_info, &t );
   FD_TEST( t.ok && t.o.safe_to_notar_cnt==0UL && t.o.safe_to_skip_cnt==1UL && ss->sent_safe_to_skip && fd_bls_set_is_null( t.o.bad ) );
   FD_TEST( ss->votes.notar_hash_stake_cnt==3UL && hash_stake_cnt( g_states.notar_hash_stake_map, pool )==3UL );
+
+  /* hash[0] was removed after latching notar_agg while hash[1] already
+     held ranks {0, 6}; subsequent votes for hash[1] must never produce
+     a partial cached aggregate missing {0, 6}. */
+  ulong extra_ranks[ 4 ] = { 1UL, 2UL, 4UL, 10UL };
+  for( ulong k=0UL; k<4UL; k++ ) {
+    ulong r = extra_ranks[ k ];
+    fd_vote_t v = fd_vote_construct_notar( sec_sign_fn, &g_state_sk[r], test_bls_public_key, slot, &hash[1], (ushort)r, STATE_SHRED_VERSION );
+    add_vote_helper( ss, &v, epoch_info, &t );
+    FD_TEST( t.ok && fd_bls_set_is_null( t.o.bad ) );
+  }
+  fd_bls_agg_t check_agg[1];
+  fd_bls_set_t check_bad[ fd_bls_set_word_cnt ];
+  FD_TEST( verify_subtract_votes( ss, &g_states, FD_VOTE_KIND_NOTAR, &hash[1], check_agg, check_bad ) );
+  FD_TEST( fd_bls_set_is_null( check_bad ) );
+  FD_TEST( fd_bls_set_cnt( check_agg->set )==6UL );
+  FD_TEST( fd_bls_set_test( check_agg->set, 0UL ) && fd_bls_set_test( check_agg->set, 6UL ) );
+  FD_TEST( fd_bls_set_test( check_agg->set, 1UL ) && fd_bls_set_test( check_agg->set, 2UL ) && fd_bls_set_test( check_agg->set, 4UL ) && fd_bls_set_test( check_agg->set, 10UL ) );
+  FD_TEST( ss->votes.has_notar_agg && !memcmp( &ss->votes.notar_agg_hash, &hash[1], sizeof(fd_block_hash_t) ) );
+  FD_TEST( fd_bls_set_cnt( ss->votes.notar_agg.set )==6UL );
+
   slot_state_null( ss, &g_states );
   assert_maps_empty( ss );
   free( em );
