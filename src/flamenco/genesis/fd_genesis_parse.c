@@ -157,6 +157,22 @@ fd_genesis_parse( fd_genesis_t * genesis,
     return NULL;
   }
   CHECK_LEFT( 8UL ); genesis->epoch_schedule.leader_schedule_slot_offset = FD_LOAD( ulong, CURSOR ); INC( 8UL );
+  /* Agave load_genesis requires
+       ceil(leader_schedule_slot_offset / slots_per_epoch)
+         <= MAX_LEADER_SCHEDULE_EPOCH_OFFSET
+     Equivalent for nonzero slots_per_epoch:
+       offset <= MAX * slots_per_epoch
+     slots_per_epoch is already capped, so the product cannot
+     overflow. */
+  if( FD_UNLIKELY( genesis->epoch_schedule.slots_per_epoch &&
+                   genesis->epoch_schedule.leader_schedule_slot_offset >
+                     FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET*genesis->epoch_schedule.slots_per_epoch ) ) {
+    FD_LOG_WARNING(( "genesis leader_schedule_slot_offset %lu exceeds %lu epochs of %lu slots",
+                     genesis->epoch_schedule.leader_schedule_slot_offset,
+                     (ulong)FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
+                     genesis->epoch_schedule.slots_per_epoch ));
+    return NULL;
+  }
   CHECK_LEFT( 1UL ); genesis->epoch_schedule.warmup                      = FD_LOAD( uchar, CURSOR ); INC( 1UL );
   CHECK( genesis->epoch_schedule.warmup<=1U );
   CHECK_LEFT( 8UL ); genesis->epoch_schedule.first_normal_epoch          = FD_LOAD( ulong, CURSOR ); INC( 8UL );
