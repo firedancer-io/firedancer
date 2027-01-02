@@ -30,6 +30,7 @@
 #include "../fd_ballet_base.h"
 
 #include "../ed25519/fd_ed25519.h"
+#include "../mldsa44/fd_mldsa44.h"
 
 /* FD_TXN_VLEGACY: the initial, pre-V0 transaction format. */
 #define FD_TXN_VLEGACY ((uchar)0xFF)
@@ -43,6 +44,22 @@
    only transaction format that supports an MTU greater than 1232
    bytes. */
 #define FD_TXN_V1      ((uchar)0x01)
+/* FD_TXN_V2: The fourth transaction format ("Transaction V2").
+   See https://github.com/solana-foundation/solana-improvement-documents/pull/759
+
+   This format is identical to V1 except that the signatures are
+   replaced by typed signatures, see fd_txn_sig_t. */
+#define FD_TXN_V2      ((uchar)0x02)
+
+/* FD_TXN_SIG_SCHEME_*: The signature schemes of a V2 typed signature. */
+#define FD_TXN_SIG_SCHEME_ED25519 ((uchar)0x00)
+#define FD_TXN_SIG_SCHEME_MLDSA44 ((uchar)0x01)
+
+/* FD_TXN_TYPED_SIG_SZ_*: The size (in bytes) of a serialized V2 typed
+   signature of each scheme: scheme || bump || public key || signature.
+   Ed25519 typed signatures have no bump or public key. */
+#define FD_TXN_TYPED_SIG_SZ_ED25519 (1UL+FD_ED25519_SIG_SZ)
+#define FD_TXN_TYPED_SIG_SZ_MLDSA44 (1UL+1UL+FD_MLDSA44_PUBKEY_SZ+FD_MLDSA44_SIG_SZ)
 
 /* FD_TXN_SIGNATURE_SZ: The size (in bytes) of an Ed25519 signature. */
 #define FD_TXN_SIGNATURE_SZ (64UL)
@@ -138,16 +155,16 @@
    transaction, across all transaction version formats. */
 #define FD_TXN_MTU                  (8192UL)
 
-/* FD_TXN_MTU_V1_4K: The maximum size (in bytes, inclusive) of a
-   serialized V1 transaction before tx_v1_8k_size_limit_enabled is
+/* FD_TXN_MTU_4K: The maximum size (in bytes, inclusive) of a
+   serialized transaction before tx_v1_8k_size_limit_enabled is
    activated. */
-#define FD_TXN_MTU_V1_4K            (4096UL)
+#define FD_TXN_MTU_4K               (4096UL)
 
 /* FD_TXN_MTU_V0: The maximum size (in bytes, inclusive) of a serialized
    legacy or V0 transaction.
 
-   Any transaction that has an MTU larger than this is required to
-   use the transaction V1 format. */
+   Any transaction that has an MTU larger than this can not be a
+   legacy or V0 transaction. */
 #define FD_TXN_MTU_V0               (1232UL)
 
 /* FD_TXN_MIN_SERIALIZED_SZ: The minimum size (in bytes) of a serialized
@@ -155,17 +172,18 @@
 
    Minimum legacy transaction size: 134
    Minimum v0 transaction size:     136
-   Minimum v1 transaction size:     138 */
+   Minimum v1 transaction size:     138
+   Minimum v2 transaction size:     139 */
 #define FD_TXN_MIN_SERIALIZED_SZ     (134UL)
 
 /* BEGIN Agave limits */
 
 /* Maximum number of accounts that a transaction may lock. */
 #define MAX_TX_ACCOUNT_LOCKS         (128UL)
-/* Maximum number of accounts that a v1 transaction may lock after
+/* Maximum number of accounts that a transaction may lock after
    increase_tx_v1_account_lock_limit_96 is activated and before
    increase_tx_v1_account_lock_limit_128 is activated. */
-#define MAX_TX_ACCOUNT_LOCKS_V1_96   (96UL)
+#define MAX_TX_ACCOUNT_LOCKS_96      (96UL)
 /* Maximum number of accounts that a v0 or legacy transaction may
    lock. */
 #define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)
@@ -242,7 +260,7 @@ typedef struct fd_txn_instr fd_txn_instr_t;
    - potentially (if it's a V0 transaction) some address lookup tables. */
 struct fd_txn {
   /* transaction_version: The version number of this transaction. Currently
-     must be one of { FD_TXN_VLEGACY, FD_TXN_V0, FD_TXN_V1 }. */
+     must be one of { FD_TXN_VLEGACY, FD_TXN_V0, FD_TXN_V1, FD_TXN_V2 }. */
   uchar       transaction_version;
 
   /* signature_cnt: The number of signatures in this transaction. signature_cnt
@@ -255,7 +273,10 @@ struct fd_txn {
      Specifically, if uchar const * payload is a pointer to the first byte of
      the transaction data in the packet, then signature i starts at
      (payload+signature_off)[ FD_TXN_SIGNATURE_SZ*i ] for i in
-     [0, signature_cnt). */
+     [0, signature_cnt).
+
+     For V2 transactions the typed signatures start at this offset and
+     are not fixed size.  Use fd_txn_sig_next to walk them. */
 
   ushort      signature_off;
 
@@ -269,8 +290,8 @@ struct fd_txn {
      packet and the message is at the end, so the message spans from
      message_off to the end of the packet.
 
-     For V1 transactions, the message is at the front of the packet and
-     the signatures are at the end, so the message spans from
+     For V1/V2 transactions, the message is at the front of the packet
+     and the signatures are at the end, so the message spans from
      message_off to signature_off.
 
      Use fd_txn_msg_sz( txn, payload_sz ) to determine the length of
@@ -345,15 +366,15 @@ struct fd_txn {
   uchar      _padding_reserved_1; /* explicit padding the compiler would have
                                      inserted anyways */
 
-  /* v1_txn_config_values_off: The offset relative to the start of the
+  /* config_values_off: The offset relative to the start of the
      transaction of the config values region.  The config values region
-     contains the fields which the V1 config mask indicates are
+     contains the fields which the config mask indicates are
      present, packed together.  Fields which are not present are not
      included, not set to zero.
 
      Legacy/V0 transactions have no config mask, so this field is 0
      for legacy/v0 transactions. */
-  ushort     v1_txn_config_values_off;
+  ushort     config_values_off;
 
   /* From the address table lookups, we can add the following to the above table
                                                 Index Range                                         |   Signer?    |  Writeable?
@@ -488,11 +509,69 @@ typedef union fd_acct_addr fd_acct_addr_t;
    Expect the returned pointer to point to memory with no particular
    alignment.  U.B. If `payload` and `txn` were not arguments to a valid
    `fd_txn_parse` call or if either was modified after the parse call.
+
+   Not valid for V2 transactions, use fd_txn_sig_next instead.
    */
 FD_FN_PURE static inline fd_ed25519_sig_t const *
 fd_txn_get_signatures( fd_txn_t const * txn,
                        void     const * payload ) {
    return (fd_ed25519_sig_t const *)((ulong)payload + (ulong)txn->signature_off);
+}
+
+/* fd_txn_is_legacy_or_v0 returns 1 if the transaction is a legacy or
+   V0 transaction and 0 otherwise (V1 or V2). */
+FD_FN_PURE static inline int
+fd_txn_is_legacy_or_v0( fd_txn_t const * txn ) {
+  return (txn->transaction_version==FD_TXN_VLEGACY) | (txn->transaction_version==FD_TXN_V0);
+}
+
+/* fd_txn_sig_t describes one signature of a transaction.  For
+   legacy/V0/V1 transactions and Ed25519 typed signatures the signer's
+   public key is its account address, so public_key is NULL and bump is
+   0. */
+struct fd_txn_sig {
+  uchar         scheme;     /* FD_TXN_SIG_SCHEME_* */
+  uchar         bump;
+  uchar const * public_key; /* FD_MLDSA44_PUBKEY_SZ bytes or NULL */
+  uchar const * sig;        /* sig_sz bytes */
+  ulong         sig_sz;     /* FD_ED25519_SIG_SZ or FD_MLDSA44_SIG_SZ */
+};
+typedef struct fd_txn_sig fd_txn_sig_t;
+
+/* fd_txn_sig_next decodes the signature that starts at cur into out
+   and returns a pointer to the start of the next signature.  The
+   first signature starts at payload+txn->signature_off and there are
+   txn->signature_cnt of them.  The i-th signature is that of the
+   account address at index i.  Same lifetime and U.B. rules as
+   fd_txn_get_signatures. */
+static inline uchar const *
+fd_txn_sig_next( fd_txn_t const * txn,
+                 uchar const *    cur,
+                 fd_txn_sig_t *   out ) {
+  if( FD_LIKELY( txn->transaction_version!=FD_TXN_V2 ) ) {
+    *out = (fd_txn_sig_t){ .scheme = FD_TXN_SIG_SCHEME_ED25519, .sig = cur, .sig_sz = FD_ED25519_SIG_SZ };
+    return cur+FD_TXN_SIGNATURE_SZ;
+  }
+  if( FD_LIKELY( cur[ 0 ]==FD_TXN_SIG_SCHEME_ED25519 ) ) {
+    *out = (fd_txn_sig_t){ .scheme = FD_TXN_SIG_SCHEME_ED25519, .sig = cur+1UL, .sig_sz = FD_ED25519_SIG_SZ };
+    return cur+FD_TXN_TYPED_SIG_SZ_ED25519;
+  }
+  *out = (fd_txn_sig_t){ .scheme     = FD_TXN_SIG_SCHEME_MLDSA44,
+                         .bump       = cur[ 1 ],
+                         .public_key = cur+2UL,
+                         .sig        = cur+2UL+FD_MLDSA44_PUBKEY_SZ,
+                         .sig_sz     = FD_MLDSA44_SIG_SZ };
+  return cur+FD_TXN_TYPED_SIG_SZ_MLDSA44;
+}
+
+/* fd_txn_sig0 returns a pointer to the first FD_TXN_SIGNATURE_SZ bytes
+   of the fee payer's signature, which identify the transaction. */
+static inline uchar const *
+fd_txn_sig0( fd_txn_t const * txn,
+             uchar const *    payload ) {
+  fd_txn_sig_t sig[1];
+  fd_txn_sig_next( txn, payload+txn->signature_off, sig );
+  return sig->sig;
 }
 
 FD_FN_PURE static inline fd_acct_addr_t const *
@@ -772,15 +851,14 @@ fd_txn_parse( uchar const * payload, ulong payload_sz, void * out_buf, fd_txn_pa
 
    Where these bytes are located in the transaction payload is
    dependent on the transaction format: legacy/V0 transactions have
-   signatures at the front and then the message, whereas V1
+   signatures at the front and then the message, whereas V1/V2
    transactions have the message at the front and then the signatures.
 
    fd_txn_msg_sz and message_off should always be used together. */
 FD_FN_PURE static inline ulong
 fd_txn_msg_sz( fd_txn_t const * txn,
                ulong            payload_sz ) {
-  ulong msg_end = ( txn->transaction_version==FD_TXN_V1 ) ? (ulong)txn->signature_off
-                                                          : payload_sz;
+  ulong msg_end = fd_txn_is_legacy_or_v0( txn ) ? payload_sz : (ulong)txn->signature_off;
   return msg_end - (ulong)txn->message_off;
 }
 

@@ -14,7 +14,7 @@ struct fd_compute_budget_details {
   uchar  has_compute_units_price_update;
   uchar  has_requested_heap_size;
   uchar  has_loaded_accounts_data_size_limit_update;
-  uchar  is_v1;                          /* 1 if the transaction is a V1 transaction, 0 otherwise */
+  uchar  is_legacy_or_v0;                /* 1 if the transaction is a legacy or V0 transaction, 0 otherwise */
   ushort requested_heap_size_instr_index; /* Index of the instruction that requested a heap size. */
 
   ulong compute_unit_limit;              /* Compute unit limit for this transaction. */

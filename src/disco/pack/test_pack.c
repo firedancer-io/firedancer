@@ -68,8 +68,8 @@ init_all( ulong pack_depth,
     .max_txn_per_microblock       = max_txn_per_microblock,
     .max_microblocks_per_block    = MAX_TEST_TXNS,
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-    .max_v1_txn_sz                = FD_TXN_MTU,
+    .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+    .max_txn_sz                = FD_TXN_MTU,
   } };
   ulong footprint = fd_pack_footprint( pack_depth, 1UL, bank_tile_cnt, limits );
 
@@ -699,8 +699,8 @@ performance_test2( void ) {
       .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
       .max_microblocks_per_block    = 10000000UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-      .max_v1_txn_sz                = FD_TXN_MTU,
+      .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+      .max_txn_sz                = FD_TXN_MTU,
   } };
   /* Make 1024 transaction with different fee payers, no instructions,
      no other accounts. */
@@ -808,8 +808,8 @@ void performance_test( int extra_bench ) {
         .max_txn_per_microblock       = 3UL,
         .max_microblocks_per_block    = heap_sz,
         .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-        .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-        .max_v1_txn_sz                = FD_TXN_MTU,
+        .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+        .max_txn_sz                = FD_TXN_MTU,
     } };
 
     ulong footprint = fd_pack_footprint( heap_sz, 0UL, 1UL, limits );
@@ -976,8 +976,8 @@ void performance_end_block( void ) {
       .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
       .max_microblocks_per_block    = 16384UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-      .max_v1_txn_sz                = FD_TXN_MTU,
+      .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+      .max_txn_sz                = FD_TXN_MTU,
   } };
   ulong footprint = fd_pack_footprint( 4096UL, 0UL, 8UL, limits );
   void * _mem = fd_wksp_alloc_laddr( wksp, fd_pack_align(), footprint, 4UL );
@@ -1042,8 +1042,8 @@ void performance_expire( void ) {
       .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
       .max_microblocks_per_block    = 16384UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-      .max_v1_txn_sz                = FD_TXN_MTU,
+      .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+      .max_txn_sz                = FD_TXN_MTU,
   } };
   ulong const depth = 65524UL;
   ulong footprint = fd_pack_footprint( depth, 0UL, 2UL, limits );
@@ -1542,7 +1542,7 @@ test_reject( void ) {
   fd_pack_get_block_limits( pack, NULL, v1_limits );
   v1_limits->max_cost_per_block      = fd_ulong_max( v1_limits->max_cost_per_block,      FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      );
   v1_limits->max_write_cost_per_acct = fd_ulong_max( v1_limits->max_write_cost_per_acct, FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND );
-  v1_limits->max_v1_account_locks    = MAX_TX_ACCOUNT_LOCKS;
+  v1_limits->max_account_locks    = MAX_TX_ACCOUNT_LOCKS;
   fd_pack_set_block_limits( pack, v1_limits );
 
   i++;
@@ -1561,7 +1561,7 @@ test_reject( void ) {
   for( ulong c=0UL; c<94UL; c++ ) ninety_four[ c ] = (char)('!'+c);
   ninety_four[ 94 ] = '\0';
 
-  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS_V1_96;
+  v1_limits->max_account_locks = MAX_TX_ACCOUNT_LOCKS_96;
   fd_pack_set_block_limits( pack, v1_limits );
 
   i++;
@@ -1576,7 +1576,7 @@ test_reject( void ) {
   txn->transaction_version = FD_TXN_V1;
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
 
-  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS;
+  v1_limits->max_account_locks = MAX_TX_ACCOUNT_LOCKS;
   fd_pack_set_block_limits( pack, v1_limits );
 
   i++;
@@ -1585,26 +1585,26 @@ test_reject( void ) {
   txn->transaction_version = FD_TXN_V1;
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
 
-  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS_V0;
+  v1_limits->max_account_locks = MAX_TX_ACCOUNT_LOCKS_V0;
   fd_pack_set_block_limits( pack, v1_limits );
 
   /* V1 size limit before and after tx_v1_8k_size_limit_enabled */
-  v1_limits->max_v1_txn_sz = FD_TXN_MTU_V1_4K;
+  v1_limits->max_txn_sz = FD_TXN_MTU_4K;
   fd_pack_set_block_limits( pack, v1_limits );
 
   i++;
   make_transaction( i, 1000001U, 500U, 11.0, "C", "D", NULL, NULL );
   TXN( &txnp_scratch[ i ] )->transaction_version = FD_TXN_V1;
-  txnp_scratch[ i ].payload_sz = (ushort)FD_TXN_MTU_V1_4K;
+  txnp_scratch[ i ].payload_sz = (ushort)FD_TXN_MTU_4K;
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
 
   i++;
   make_transaction( i, 1000001U, 500U, 11.0, "E", "F", NULL, NULL );
   TXN( &txnp_scratch[ i ] )->transaction_version = FD_TXN_V1;
-  txnp_scratch[ i ].payload_sz = (ushort)(FD_TXN_MTU_V1_4K+1UL);
+  txnp_scratch[ i ].payload_sz = (ushort)(FD_TXN_MTU_4K+1UL);
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_TXN_SZ );
 
-  v1_limits->max_v1_txn_sz = FD_TXN_MTU;
+  v1_limits->max_txn_sz = FD_TXN_MTU;
   fd_pack_set_block_limits( pack, v1_limits );
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
 
@@ -1646,8 +1646,8 @@ test_reject_blocklist( void ) {
     .max_txn_per_microblock       = 128UL,
     .max_microblocks_per_block    = MAX_TEST_TXNS,
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
-    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
-    .max_v1_txn_sz                = FD_TXN_MTU,
+    .max_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+    .max_txn_sz                = FD_TXN_MTU,
   } };
   fd_acct_addr_t blocklist[ FD_PACK_ACCT_BLOCKLIST_MAX+1UL ];
 
@@ -2565,6 +2565,25 @@ test_max_txn_cost( void ) {
   /* A 17th precompile signature is rejected. */
   txnp->payload[ TXN( txnp )->instr[ 0 ].data_off ] = (uchar)17;
   FD_TEST( !fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, NULL, NULL, NULL ) );
+  txnp->payload[ TXN( txnp )->instr[ 0 ].data_off ] = (uchar)16;
+
+  /* The same transaction as V2 is priced identically, but each typed
+     signature takes one more byte, which leaves 12 fewer bytes of
+     instruction data: the V1 transaction stays the most expensive. */
+  ulong msg_sz = TXN( txnp )->signature_off - FD_TXN_SIG_MAX;
+  FD_STORE( ushort, txnp->payload + TXN( txnp )->instr[ 0 ].data_off - 2UL, (ushort)(data_sz-FD_TXN_SIG_MAX) );
+  txnp->payload[ 0 ] = (uchar)0x82;
+  p = txnp->payload + msg_sz;
+  for( ulong i=0UL; i<FD_TXN_SIG_MAX; i++ ) {
+    *p++ = FD_TXN_SIG_SCHEME_ED25519;
+    fd_memset( p, 0x40, FD_TXN_SIGNATURE_SZ ); p += FD_TXN_SIGNATURE_SZ;
+  }
+  FD_TEST( (ulong)(p-txnp->payload)==FD_TXN_MTU );
+  FD_TEST( fd_txn_parse( txnp->payload, FD_TXN_MTU, TXN( txnp ), NULL ) );
+  FD_TEST( TXN( txnp )->transaction_version==FD_TXN_V2 );
+  cost = fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, &precompile_sig_cnt, NULL, NULL );
+  FD_TEST( precompile_sig_cnt==16UL );
+  FD_TEST( cost==FD_PACK_MAX_TXN_COST-3UL );
 }
 
 int

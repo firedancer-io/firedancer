@@ -328,23 +328,25 @@ typedef struct fd_txn_out fd_txn_out_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_runtime_v1_account_lock_limit returns the number of accounts a V1
+/* fd_runtime_account_lock_limit returns the number of accounts a
    transaction may lock in this bank's block, given the bank's
-   feature set. */
+   feature set.  Legacy and V0 transactions are always limited to
+   MAX_TX_ACCOUNT_LOCKS_V0. */
 
 static inline ulong
-fd_runtime_v1_account_lock_limit( fd_bank_t const * bank ) {
+fd_runtime_account_lock_limit( fd_bank_t const * bank ) {
   if( !FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_96  ) ) return MAX_TX_ACCOUNT_LOCKS_V0;
-  if( !FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_128 ) ) return MAX_TX_ACCOUNT_LOCKS_V1_96;
+  if( !FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_128 ) ) return MAX_TX_ACCOUNT_LOCKS_96;
   return MAX_TX_ACCOUNT_LOCKS;
 }
 
-/* fd_runtime_v1_txn_sz_limit returns the maximum serialized size of a
-   V1 transaction in this bank's block, given the bank's feature set. */
+/* fd_runtime_txn_sz_limit returns the maximum serialized size of a
+   transaction in this bank's block, given the bank's feature set.
+   Legacy and V0 transactions are always limited to FD_TXN_MTU_V0. */
 
 static inline ulong
-fd_runtime_v1_txn_sz_limit( fd_bank_t const * bank ) {
-  return fd_ulong_if( FD_FEATURE_ACTIVE_BANK( bank, tx_v1_8k_size_limit_enabled ), FD_TXN_MTU, FD_TXN_MTU_V1_4K );
+fd_runtime_txn_sz_limit( fd_bank_t const * bank ) {
+  return fd_ulong_if( FD_FEATURE_ACTIVE_BANK( bank, tx_v1_8k_size_limit_enabled ), FD_TXN_MTU, FD_TXN_MTU_4K );
 }
 
 /* fd_runtime_block_execute_prepare kicks off the execution of a block.
