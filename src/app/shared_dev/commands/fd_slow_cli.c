@@ -296,6 +296,8 @@ fd_slow_cli_tx_next( fd_slow_cli_t * cli,
 
   if( FD_UNLIKELY( conn->state == FD_SLOW_CONN_STATE_INVALID ) ) return 0UL;
 
+  if( FD_UNLIKELY( fd_slow_conn_tx_exhausted( conn ) ) ) fd_slow_cli_close( cli, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0UL );
+
   if( FD_UNLIKELY( cli->close_pending ) ) {
     ulong sz = fd_slow_tx_conn_close( conn, hs, dst, dst_max, cli->close_err,
                                       cli->close_frame_type, 0, NULL );

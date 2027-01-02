@@ -5550,6 +5550,54 @@ test_votor_pkt_retransmitted_metric( void ) {
   FD_LOG_NOTICE(( "pass, test_votor_pkt_retransmitted_metric" ));
 }
 
+static void
+test_votor_key_limit( void ) {
+  test_metrics_reset();
+  struct e2e_pair * p = &g_e2e;
+  e2e_pair_init( p, 1U, 16U, 0 /* retry=0 */ );
+  long now = p->now;
+
+  contact_info_t ci = { .id_key = p->srv_ctx.id_key, .ip4 = p->srv_ip, .port = p->srv_port };
+  p->cli_ctx.stem = p->cli_stem;
+  quic_client_connect( &p->cli_ctx, p->cli_peer, &ci, now );
+  test_votor_tx_flush( &p->cli_ctx, p->cli_stem );
+  votor_quic_ep_t * srv = p->srv_ctx.quic_server;
+  votor_quic_ep_t * cli = p->cli_ctx.quic_client;
+  for( ulong i=0UL; i<8UL; i++ ) {
+    e2e_pump_round( p, now );
+    now += 30000000L;
+    test_votor_service_and_flush( &p->srv_ctx, srv, p->srv_stem, 1, 1, now );
+    test_votor_service_and_flush( &p->cli_ctx, cli, p->cli_stem, 1, 1, now );
+  }
+  fd_slow_conn_t * cc = p->cli_peer->tx_conn;
+  fd_slow_conn_t * sc = p->srv_peers[ 0 ]->rx_conn[ 0 ];
+  FD_TEST( cc && cc->state == FD_SLOW_CONN_STATE_ACTIVE && cc->hs_confirmed );
+  FD_TEST( sc && sc->state == FD_SLOW_CONN_STATE_ACTIVE && sc->hs_confirmed );
+
+  /* Datagram send */
+  uchar dgram[ 32 ] = {0};
+  cc->key_update_in_flight = 1U;
+  cc->tx_key.aead_cnt      = FD_SLOW_AEAD_CONF_LIMIT - 1UL;
+  FD_TEST( votor_quic_ep_send_dgram( &p->cli_ctx, cli, cc, dgram, sizeof(dgram), now ) == FD_SLOW_PN_NONE );
+  FD_TEST( cc->state          == FD_SLOW_CONN_STATE_CLOSING );
+  FD_TEST( cc->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+
+  /* ACK timer */
+  fd_slow_ack_recv( &sc->ack_rx, sc->ack_rx.largest_rx_pn + 1UL, now, 1, 25000000L );
+  FD_TEST( sc->ack_rx.ack_needed == FD_SLOW_ACK_DELAYED );
+  sc->key_update_in_flight = 1U;
+  sc->tx_key.aead_cnt      = FD_SLOW_AEAD_CONF_LIMIT - 1UL;
+  fd_slow_timer_sync( &srv->wheel, sc, NULL, srv->inflight_pool );
+  now += 30000000L;
+  test_votor_service_and_flush( &p->srv_ctx, srv, p->srv_stem, 0, 1, now );
+  FD_TEST( sc->state          == FD_SLOW_CONN_STATE_CLOSING );
+  FD_TEST( sc->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+  FD_TEST( fd_wheel_next_deadline( &srv->wheel ) > now );
+
+  e2e_pair_fini( p );
+  FD_LOG_NOTICE(( "pass, test_votor_key_limit" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -5615,6 +5663,7 @@ main( int     argc,
   test_votor_keepalive_liveness_and_mtls_protection();
   test_votor_wave3_hardening();
   test_votor_pkt_retransmitted_metric();
+  test_votor_key_limit();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

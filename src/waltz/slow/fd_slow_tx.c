@@ -101,9 +101,11 @@ fd_slow_tx_1rtt_begin( fd_slow_tx_pkt_t * pkt,
                        uchar *            buf,
                        ulong              buf_max,
                        fd_slow_conn_t *   conn ) {
-  /* RFC 9001 Section 6.6: rotate keys before hitting the AEAD confidentiality limit. */
-  if( FD_UNLIKELY( conn->tx_key.aead_cnt >= FD_SLOW_AEAD_CONF_LIMIT - 1UL ) ) {
-    fd_slow_conn_initiate_key_update( conn );
+  /* RFC 9001 Section 6.6: rotate keys before hitting the AEAD confidentiality limit.
+     Reserves the last packet for CONNECTION_CLOSE. */
+  if( FD_UNLIKELY( conn->tx_key.aead_cnt >= FD_SLOW_AEAD_CONF_LIMIT - 1UL &&
+                   fd_slow_conn_initiate_key_update( conn ) < 0 ) ) {
+    return 0;
   }
   return fd_slow_tx_pkt_begin( pkt, buf, buf_max, conn, NULL, FD_SLOW_ENC_APP );
 }
@@ -534,6 +536,8 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
                       int *                     opt_is_retx ) {
   if( opt_is_retx ) *opt_is_retx = 0;
   if( FD_UNLIKELY( conn->state != FD_SLOW_CONN_STATE_ACTIVE ) ) return 0UL;
+  /* Elicit an ACK to complete the key update before the next one is due */
+  if( FD_UNLIKELY( conn->tx_key.aead_cnt == FD_SLOW_AEAD_CONF_LIMIT/2UL && conn->key_update_in_flight ) ) conn->send_ping = 1U;
   uint want = ctrl_want( conn, inflight_pool, max_inflight_pages, now );
   if( !want ) return 0UL;
 

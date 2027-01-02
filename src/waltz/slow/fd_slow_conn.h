@@ -609,6 +609,15 @@ fd_slow_conn_set_app_keys( fd_slow_conn_t * conn,
 int
 fd_slow_conn_initiate_key_update( fd_slow_conn_t * conn );
 
+/* fd_slow_conn_tx_exhausted returns 1 if the 1-RTT TX key is used up and
+   can't be updated.  The caller must then close conn. */
+
+FD_FN_PURE static inline int
+fd_slow_conn_tx_exhausted( fd_slow_conn_t const * conn ) {
+  if( FD_LIKELY( conn->tx_key.aead_cnt < FD_SLOW_AEAD_CONF_LIMIT - 1UL ) ) return 0;
+  return conn->state == FD_SLOW_CONN_STATE_ACTIVE && ( conn->key_update_in_flight || !conn->hs_confirmed );
+}
+
 /* fd_slow_conn_discard_prev_rx_key zeroizes and clears the retained
    previous 1-RTT RX key after the key-update grace period expires. */
 

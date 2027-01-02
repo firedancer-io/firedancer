@@ -3119,6 +3119,136 @@ FD_UNIT_TEST( rfc9000_reset_stream_limits ) {
   fd_slow_conn_fini( &conn, NULL );
 }
 
+/* Test: 1-RTT TX key exhaustion with a pending key update ************/
+
+/* keylim_setup returns a server conn with a pending key update and ACK */
+
+static fd_slow_conn_t *
+keylim_setup( slow_test_owned_ep_t * cli,
+              slow_test_owned_ep_t * srv,
+              fd_slow_conn_t **      out_cconn,
+              uint                   seed,
+              long *                 now ) {
+  slow_test_cfg_t srv_cfg = { .is_server = 1, .conn_cnt = 8U, .handshake_cnt = 4U, .max_dgram_frame_sz = 1200UL };
+  slow_test_cfg_t cli_cfg = { .is_server = 0, .conn_cnt = 8U, .handshake_cnt = 4U, .max_dgram_frame_sz = 1200UL };
+  slow_test_owned_ep_create( srv, &srv_cfg, seed,    *now );
+  slow_test_owned_ep_create( cli, &cli_cfg, seed+1U, *now );
+
+  uint srv_ip = slow_test_ip4( 10, 30, 0, 1 );
+  uint cli_ip = slow_test_ip4( 10, 30, 0, 2 );
+  fd_slow_conn_t * cconn = slow_test_ep_connect( &cli->ep, srv_ip, 8000U, cli_ip, 43000U, NULL, *now );
+  slow_test_pump_pair( cli, srv, now, 20UL );
+  fd_slow_conn_t * sconn = srv->ep.rec.last_conn;
+  FD_TEST( cconn->state == FD_SLOW_CONN_STATE_ACTIVE && sconn->state == FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Flush delayed ACKs */
+  for( ulong i=0UL; i<2UL; i++ ) {
+    *now += 40000000L;
+    slow_test_ep_service( &srv->ep, *now );
+    slow_test_ep_service( &cli->ep, *now );
+    slow_test_pump_pair( cli, srv, now, 6UL );
+  }
+  FD_TEST( sconn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  uchar msg[ 16 ] = {0};
+  FD_TEST( slow_test_ep_key_update( &cli->ep, cconn ) == 0 );
+  FD_TEST( slow_test_ep_send_dgram( &cli->ep, cconn, msg, sizeof(msg), NULL, *now ) == SLOW_TEST_SEND_OK );
+  slow_test_pkt_t p;
+  FD_TEST( slow_test_tx_q_pop( &cli->tx_q, &p ) );
+  slow_test_ep_rx_pkt( &srv->ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, *now );
+  FD_TEST( sconn->key_phase == cconn->key_phase );
+  FD_TEST( sconn->key_update_in_flight == 1U );
+  FD_TEST( sconn->ack_rx.ack_needed == FD_SLOW_ACK_DELAYED );
+  FD_TEST( !cli->tx_q.cnt && !srv->tx_q.cnt );
+  *out_cconn = cconn;
+  return sconn;
+}
+
+FD_UNIT_TEST( key_limit_with_pending_update_retires_conn ) {
+  long now = 31000000000L;
+  slow_test_owned_ep_t srv;
+  slow_test_owned_ep_t cli;
+  fd_slow_conn_t *     cconn;
+  fd_slow_conn_t *     sconn = keylim_setup( &cli, &srv, &cconn, 3101U, &now );
+
+  sconn->tx_key.aead_cnt = FD_SLOW_AEAD_CONF_LIMIT - 1UL;
+  FD_TEST( fd_slow_conn_tx_exhausted( sconn ) );
+  uchar            buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  fd_slow_tx_pkt_t pkt;
+  FD_TEST( !fd_slow_tx_1rtt_begin( &pkt, buf, sizeof(buf), sconn ) );
+
+  now += 30000000L;
+  FD_TEST( slow_test_ep_service_timers( &srv.ep, now ) >= 1U );
+  FD_TEST( sconn->state          == FD_SLOW_CONN_STATE_CLOSING );
+  FD_TEST( sconn->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+  FD_TEST( sconn->tx_key.aead_cnt == FD_SLOW_AEAD_CONF_LIMIT );
+  FD_TEST( !fd_slow_conn_tx_exhausted( sconn ) );
+
+  slow_test_pkt_t p;
+  FD_TEST( srv.tx_q.cnt == 1UL );
+  FD_TEST( slow_test_tx_q_pop( &srv.tx_q, &p ) );
+  slow_test_ep_rx_pkt( &cli.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  FD_TEST( cconn->state          == FD_SLOW_CONN_STATE_DRAINING );
+  FD_TEST( cconn->close_err_code == FD_SLOW_ERR_AEAD_LIMIT_REACHED );
+
+  /* No timer spin while closing */
+  ulong fired = 0UL;
+  for( ulong i=0UL; i<4000UL; i++ ) {
+    now   += 1000000L;
+    fired += slow_test_ep_service_timers( &srv.ep, now );
+  }
+  FD_TEST( fired == 1UL );
+  FD_TEST( sconn->state == FD_SLOW_CONN_STATE_INVALID );
+  FD_TEST( fd_wheel_cnt( &srv.ep.wheel ) == 0UL );
+  FD_TEST( srv.tx_q.cnt == 0UL );
+
+  slow_test_owned_ep_destroy( &cli );
+  slow_test_owned_ep_destroy( &srv );
+}
+
+FD_UNIT_TEST( key_limit_ping_completes_update ) {
+  long now = 32000000000L;
+  slow_test_owned_ep_t srv;
+  slow_test_owned_ep_t cli;
+  fd_slow_conn_t *     cconn;
+  fd_slow_conn_t *     sconn = keylim_setup( &cli, &srv, &cconn, 3201U, &now );
+  uchar                msg[ 16 ] = {0};
+
+  /* The PING goes out with the ACK, without waiting for other traffic */
+  ulong ping_before = cli.ep.metrics.ping_rx_cnt;
+  sconn->tx_key.aead_cnt = FD_SLOW_AEAD_CONF_LIMIT/2UL;
+  now += 30000000L;
+  slow_test_ep_service_timers( &srv.ep, now );
+  FD_TEST( srv.tx_q.cnt == 1UL );
+  FD_TEST( sconn->send_ping == 0U );
+  FD_TEST( sconn->key_update_in_flight == 1U );
+  slow_test_pump_pair( &cli, &srv, &now, 6UL );
+  FD_TEST( cli.ep.metrics.ping_rx_cnt == ping_before + 1UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    now += 30000000L;
+    slow_test_ep_service( &cli.ep, now );
+    slow_test_ep_service( &srv.ep, now );
+    slow_test_pump_pair( &cli, &srv, &now, 6UL );
+  }
+  FD_TEST( sconn->key_update_in_flight == 0U );
+
+  /* Can update keys at the limit */
+  uint key_phase = sconn->key_phase;
+  sconn->tx_key.aead_cnt = FD_SLOW_AEAD_CONF_LIMIT - 1UL;
+  FD_TEST( !fd_slow_conn_tx_exhausted( sconn ) );
+  FD_TEST( slow_test_ep_send_dgram( &cli.ep, cconn, msg, sizeof(msg), NULL, now ) == SLOW_TEST_SEND_OK );
+  slow_test_pump_pair( &cli, &srv, &now, 6UL );
+  now += 30000000L;
+  slow_test_ep_service_timers( &srv.ep, now );
+  FD_TEST( sconn->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( sconn->key_phase != key_phase );
+  FD_TEST( sconn->tx_key.aead_cnt < 8UL );
+  FD_TEST( sconn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  slow_test_owned_ep_destroy( &cli );
+  slow_test_owned_ep_destroy( &srv );
+}
+
 int
 main( int     argc,
       char ** argv ) {

@@ -237,6 +237,7 @@ tx_1rtt_ctrl( fd_slow_udp_t *  ep,
   uchar buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
   ulong sz = fd_slow_tx_1rtt_ctrl( c, buf, sizeof(buf), ep->inf_pool, ep->max_inf, now, NULL );
   if( sz ) emit_tx( ep, c->self_ip4, c->self_port, c->peer_ip4, c->peer_port, buf, sz, now );
+  if( fd_slow_conn_tx_exhausted( c ) ) close_conn( ep, c, FD_SLOW_ERR_AEAD_LIMIT_REACHED, 0, now );
 }
 
 static void
