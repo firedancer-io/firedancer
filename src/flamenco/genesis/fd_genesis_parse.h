@@ -155,7 +155,8 @@ fd_genesis_new( void * mem,
    and returns the fd_genesis_t object.  On failure, returns NULL
    (may log a warning).  Reasons for failure include:
    - Deserialize failed (invalid bincode?)
-   - Hardcoded limit exceeded (builtin count, slots per epoch)
+   - Hardcoded limit exceeded (builtin count, slots per epoch,
+     leader schedule slot offset)
    - Account count exceeds the capacity genesis was created with (only
      possible for a malformed blob when the capacity was derived from
      the blob size bound with fd_genesis_account_max)

@@ -1,5 +1,6 @@
 #include "fd_genesis_create.h"
 #include "fd_genesis_parse.h"
+#include "../runtime/fd_runtime_const.h"
 #include "../runtime/fd_system_ids.h"
 #include "../runtime/fd_pubkey_utils.h"
 #include "../runtime/program/fd_bpf_loader_program.h"
@@ -161,6 +162,42 @@ main( int     argc,
 
   FD_TEST( genesis->epoch_schedule.slots_per_epoch == 8192UL );
   FD_TEST( genesis->epoch_schedule.leader_schedule_slot_offset == 8192UL );
+
+  /* Agave refuses genesis when
+     ceil(leader_schedule_slot_offset/slots_per_epoch) exceeds
+     MAX_LEADER_SCHEDULE_EPOCH_OFFSET (3).  Mutate the field in the
+     otherwise valid blob: epoch_schedule sits immediately before the
+     trailing cluster_type. */
+
+  ulong const slots_per_epoch = genesis->epoch_schedule.slots_per_epoch;
+  ulong const leader_off = result_sz - sizeof(uint)
+                         - 8UL /* first_normal_slot */
+                         - 8UL /* first_normal_epoch */
+                         - 1UL /* warmup */
+                         - 8UL /* leader_schedule_slot_offset */;
+  FD_TEST( FD_LOAD( ulong, result_mem+leader_off     )==8192UL );
+  FD_TEST( FD_LOAD( ulong, result_mem+leader_off-8UL )==slots_per_epoch );
+
+  FD_TEST( FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET==3UL );
+  ulong const max_leader_offset = FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET*slots_per_epoch;
+  ulong accept_offsets[] = { 0UL, 8192UL, max_leader_offset-1UL, max_leader_offset };
+  ulong reject_offsets[] = { max_leader_offset+1UL, ULONG_MAX };
+
+  for( ulong i=0UL; i<sizeof(accept_offsets)/sizeof(accept_offsets[0]); i++ ) {
+    FD_STORE( ulong, result_mem+leader_off, accept_offsets[i] );
+    FD_TEST( fd_genesis_parse( genesis, result_mem, result_sz ) );
+    FD_TEST( genesis->epoch_schedule.leader_schedule_slot_offset==accept_offsets[i] );
+  }
+
+  fd_log_level_logfile_set( fd_int_max( log_level, 4 ) );
+  for( ulong i=0UL; i<sizeof(reject_offsets)/sizeof(reject_offsets[0]); i++ ) {
+    FD_STORE( ulong, result_mem+leader_off, reject_offsets[i] );
+    FD_TEST( !fd_genesis_parse( genesis, result_mem, result_sz ) );
+  }
+  fd_log_level_logfile_set( log_level );
+
+  FD_STORE( ulong, result_mem+leader_off, 8192UL );
+  FD_TEST( fd_genesis_parse( genesis, result_mem, result_sz ) );
 
   /* Verify rent defaults match Agave's Rent::default() */
 

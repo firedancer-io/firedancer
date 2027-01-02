@@ -49,6 +49,15 @@ FD_PROTOTYPES_BEGIN
 
 #define FD_RUNTIME_SLOTS_PER_EPOCH (432000UL)
 
+/* FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET is Agave's
+   MAX_LEADER_SCHEDULE_EPOCH_OFFSET.  Genesis load refuses a
+   leader_schedule_slot_offset that spans more than this many epochs,
+   because VoteAccount state otherwise grows too large.
+
+   https://github.com/anza-xyz/agave/blob/master/core/src/validator.rs */
+
+#define FD_MAX_LEADER_SCHEDULE_EPOCH_OFFSET (3UL)
+
 /* FD_RUNTIME_ACC_SZ_MAX is the protocol level hardcoded size limit of a
    Solana account. */
 
