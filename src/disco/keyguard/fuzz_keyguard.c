@@ -27,7 +27,9 @@ LLVMFuzzerTestOneInput( uchar const * data,
   for( ulong i=0UL; i<FD_KEYGUARD_SIGN_TYPE_CNT; i++ ) {
     if( !res[ i ] ) continue;
     for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
-      (void)fd_keyguard_payload_authorize( &authority, data, size, role, (int)i );
+      int allowed = fd_keyguard_payload_authorize( &authority, data, size, role, (int)i );
+      if( i==FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY || i==FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF || i==FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS )
+        FD_TEST( !allowed || role==FD_KEYGUARD_ROLE_FAILOV );
     }
   }
 
@@ -35,13 +37,20 @@ LLVMFuzzerTestOneInput( uchar const * data,
      signs only the admission proof or a CertificateVerify. */
   for( ulong i=0UL; i<FD_KEYGUARD_SIGN_TYPE_CNT; i++ ) {
     if( !fd_keyguard_payload_authorize( &authority, data, size, FD_KEYGUARD_ROLE_FAILOV, (int)i ) ) continue;
-    int proof = size==FD_KEYGUARD_FAILOVER_PROOF_SZ &&
-                ( fd_memeq( data, FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) ||
-                  fd_memeq( data, FD_KEYGUARD_FAILOVER_SERVER_DOMAIN, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) );
-    int cv    = size==FD_TLS_CV_SIGN_SZ &&
-                ( fd_memeq( data, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) ) ||
-                  fd_memeq( data, fd_tls13_srv_sign_prefix, sizeof(fd_tls13_srv_sign_prefix) ) );
-    FD_TEST( i==FD_KEYGUARD_SIGN_TYPE_ED25519 && ( proof || cv ) );
+    int v1 = size==FD_KEYGUARD_FAILOVER_PROOF_SZ &&
+             ( fd_memeq( data, FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) ||
+               fd_memeq( data, FD_KEYGUARD_FAILOVER_SERVER_DOMAIN, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) );
+    int v2 = size==FD_KEYGUARD_FAILOVER_PROOF_SZ &&
+             ( fd_memeq( data, FD_KEYGUARD_FAILOVER_CLIENT_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) ||
+               fd_memeq( data, FD_KEYGUARD_FAILOVER_SERVER_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) );
+    int cv = size==FD_TLS_CV_SIGN_SZ &&
+             ( fd_memeq( data, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) ) ||
+               fd_memeq( data, fd_tls13_srv_sign_prefix, sizeof(fd_tls13_srv_sign_prefix) ) );
+    int query = size==1UL && ( data[0]==FD_KEYGUARD_FAILOVER_KEY_ADMISSION || data[0]==FD_KEYGUARD_FAILOVER_KEY_TLS );
+    FD_TEST( ( i==FD_KEYGUARD_SIGN_TYPE_ED25519       && ( v1 || cv ) ) ||
+             ( i==FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF  && v2           ) ||
+             ( i==FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS    && cv           ) ||
+             ( i==FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY && query        ) );
   }
   return 0;
 }

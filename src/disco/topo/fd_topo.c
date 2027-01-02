@@ -226,6 +226,10 @@ fd_topo_tile_extra_normal_pages( fd_topo_tile_t const * tile ) {
     /* The junk key and the failover identity, each with its guard
        pages, next to the identity key. */
     key_pages += 10UL;
+
+    /* Only sign tile 0 handles failover signing.  Two pages for
+       the ML-DSA-44 keypairs, plus two guard pages on each side. */
+    if( tile->kind_id==0UL ) key_pages += 6UL;
   }
   if( FD_UNLIKELY( tile->id_keyswitch_obj_id!=ULONG_MAX ) ) {
     /* Certain tiles using fd_keyload_load need normal pages to hold

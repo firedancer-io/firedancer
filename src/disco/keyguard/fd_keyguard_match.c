@@ -3,6 +3,7 @@
 #include "../../ballet/txn/fd_compact_u16.h"
 #include "../../flamenco/gossip/fd_gossip_value.h"
 #include "../../disco/repair/fd_repair_serde.h"
+#include "../../waltz/tls/fd_tls.h"
 
 /* fd_keyguard_match fingerprints signing requests and checks them for
    ambiguity.
@@ -410,6 +411,16 @@ FD_FN_PURE static int
 fd_keyguard_payload_matches_failov( uchar const * data,
                                     ulong         sz,
                                     int           sign_type ) {
+  if( sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY )
+    return sz==1UL && data[0]<FD_KEYGUARD_FAILOVER_KEY_CNT;
+  if( sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF )
+    return sz==FD_KEYGUARD_FAILOVER_PROOF_SZ &&
+           ( fd_memeq( data, FD_KEYGUARD_FAILOVER_CLIENT_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) ||
+             fd_memeq( data, FD_KEYGUARD_FAILOVER_SERVER_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) );
+  if( sign_type==FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS )
+    return sz==FD_TLS_CV_SIGN_SZ &&
+           ( fd_memeq( data, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) ) ||
+             fd_memeq( data, fd_tls13_srv_sign_prefix, sizeof(fd_tls13_srv_sign_prefix) ) );
   return sign_type==FD_KEYGUARD_SIGN_TYPE_ED25519 &&
          sz==FD_KEYGUARD_FAILOVER_PROOF_SZ &&
          ( fd_memeq( data, FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN, FD_KEYGUARD_FAILOVER_DOMAIN_SZ ) ||

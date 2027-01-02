@@ -38,7 +38,7 @@ test_failov_message( void ) {
   cv[0] ^= 1;
   FD_TEST( !fd_keyguard_payload_authorize( &authority, cv, sizeof(cv), FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
 
-  /* No other role signs an admission proof, and the failov role signs
+  /* No other role signs a v1 admission proof, and the failov role signs
      it only as Ed25519. */
   msg[0] ^= 1;
   for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
@@ -46,6 +46,7 @@ test_failov_message( void ) {
     FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sizeof(msg), role, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
   }
   FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sizeof(msg), FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sizeof(msg), FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
 
   /* The failov role signs nothing else, not a ping, a pong, a shred
      root, a transaction or a CertificateVerify of another size. */
@@ -63,6 +64,51 @@ test_failov_message( void ) {
   fd_memcpy( other, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) );
   FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 146UL, FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
   FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 162UL, FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
+static void
+test_failov_mldsa44( void ) {
+  fd_keyguard_authority_t authority = {0};
+  uchar proof[ FD_KEYGUARD_FAILOVER_PROOF_SZ+1UL ] = {0};
+  uchar cv[ 162 ] = {0};
+  uchar query[ 2 ] = { FD_KEYGUARD_FAILOVER_KEY_ADMISSION, 0U };
+  ulong proof_sz = FD_KEYGUARD_FAILOVER_PROOF_SZ;
+  fd_memcpy( proof, FD_KEYGUARD_FAILOVER_CLIENT_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ );
+  fd_memcpy( cv, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) );
+  FD_TEST( fd_keyguard_payload_match( cv, FD_TLS_CV_SIGN_SZ, FD_KEYGUARD_SIGN_TYPE_ED25519    )==FD_KEYGUARD_PAYLOAD_TLS_CV );
+  FD_TEST( fd_keyguard_payload_match( cv, FD_TLS_CV_SIGN_SZ, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS )==FD_KEYGUARD_PAYLOAD_FAILOV );
+  for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
+    int allowed = role==FD_KEYGUARD_ROLE_FAILOV;
+    FD_TEST( fd_keyguard_payload_authorize( &authority, proof, proof_sz,          role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF  )==allowed );
+    FD_TEST( fd_keyguard_payload_authorize( &authority, cv,    FD_TLS_CV_SIGN_SZ, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS    )==allowed );
+    FD_TEST( fd_keyguard_payload_authorize( &authority, query, 1UL,               role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY )==allowed );
+  }
+
+  int role = FD_KEYGUARD_ROLE_FAILOV;
+  fd_memcpy( proof, FD_KEYGUARD_FAILOVER_SERVER_V2, FD_KEYGUARD_FAILOVER_DOMAIN_SZ );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, proof, proof_sz,     role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, proof_sz-1UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, proof_sz+1UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, proof_sz,     role, FD_KEYGUARD_SIGN_TYPE_ED25519      ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, proof_sz,     role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS   ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, 40UL,         role, FD_KEYGUARD_SIGN_TYPE_MLDSA44      ) );
+  proof[0] ^= 1U;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, proof, proof_sz,     role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
+
+  fd_memcpy( cv, fd_tls13_srv_sign_prefix, sizeof(fd_tls13_srv_sign_prefix) );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, cv, FD_TLS_CV_SIGN_SZ, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS   ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, cv, FD_TLS_CV_SIGN_SZ, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, cv, 146UL,             role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS   ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, cv, 162UL,             role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS   ) );
+  cv[0] ^= 1U;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, cv, FD_TLS_CV_SIGN_SZ, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS   ) );
+
+  query[0] = FD_KEYGUARD_FAILOVER_KEY_TLS;
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, query, 1UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, 0UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, 2UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ) );
+  query[0] = FD_KEYGUARD_FAILOVER_KEY_CNT;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, 1UL, role, FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY ) );
 }
 
 static ulong
@@ -313,6 +359,7 @@ main( int     argc,
   test_bls_pubkey_authorize();
   test_vote_history_authorize();
   test_failov_message();
+  test_failov_mldsa44();
   test_snapshot_hashes_authorize();
   FD_LOG_NOTICE(( "pass" ));
   return 0;

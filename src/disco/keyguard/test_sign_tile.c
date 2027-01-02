@@ -10,8 +10,8 @@
 
 static uchar request_mcache_mem [ FD_MCACHE_FOOTPRINT( TEST_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
 static uchar response_mcache_mem[ FD_MCACHE_FOOTPRINT( TEST_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
-static uchar request_data [ FD_KEYGUARD_SIGN_REQ_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
-static uchar response_data[ FD_MLDSA44_SIG_SZ        ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static uchar request_data [ FD_KEYGUARD_SIGN_REQ_MTU       ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static uchar response_data[ FD_KEYGUARD_FAILOVER_HYBRID_SZ ] __attribute__((aligned(FD_CHUNK_ALIGN)));
 
 static fd_sign_ctx_t         ctx;
 static fd_keyguard_client_t  client;
@@ -181,8 +181,9 @@ test_vote_txn_sign_request( ulong authority_idx ) {
 
   /* Prepublish the signer's response so the blocking call returns.
      Inspect the request it publishes below. */
-  for( ulong i=0UL; i<2UL*FD_ED25519_SIG_SZ; i++ ) response_data[i] = (uchar)i;
-  fd_mcache_publish( client.response, TEST_DEPTH, 0UL, 0UL, 0UL, 2UL*FD_ED25519_SIG_SZ, 0UL, 0UL, 0UL );
+  ulong signatures_sz = authority_idx==ULONG_MAX ? FD_ED25519_SIG_SZ : 2UL*FD_ED25519_SIG_SZ;
+  for( ulong i=0UL; i<signatures_sz; i++ ) response_data[i] = (uchar)i;
+  fd_mcache_publish( client.response, TEST_DEPTH, 0UL, 0UL, 0UL, signatures_sz, 0UL, 0UL, 0UL );
 
   uchar signatures[ 2UL*FD_ED25519_SIG_SZ+16UL ];
   memset( signatures, 0xA5, sizeof(signatures) );
@@ -193,7 +194,6 @@ test_vote_txn_sign_request( ulong authority_idx ) {
   FD_TEST( request->sz==sizeof(payload) );
   FD_TEST( !memcmp( request_data, payload, sizeof(payload) ) );
 
-  ulong signatures_sz = authority_idx==ULONG_MAX ? FD_ED25519_SIG_SZ : 2UL*FD_ED25519_SIG_SZ;
   for( ulong i=0UL;           i<signatures_sz;      i++ ) FD_TEST( signatures[i]==(uchar)i );
   for( ulong i=signatures_sz; i<sizeof(signatures); i++ ) FD_TEST( signatures[i]==0xA5     );
 }
@@ -319,6 +319,7 @@ test_mldsa44_request_signing( void ) {
 static uchar junk_key    [ 64 ];
 static uchar staked_key  [ 64 ];
 static uchar failover_key[ 64 ]; /* the sign tile's page for the failover identity */
+static fd_failover_mldsa44_key_t failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_CNT ];
 
 static void
 failover_setup( void ) {
@@ -330,10 +331,14 @@ failover_setup( void ) {
   fd_memcpy( identity_key, junk_key,   64UL ); /* a standby boots under the junk key */
   fd_memcpy( failover_key, staked_key, 64UL ); /* and hands off the staked key */
   derive_fields( &ctx );
-  ctx.failover_junk_key = junk_key;
-  ctx.failover_key      = failover_key;
-  ctx.in[0].role        = FD_KEYGUARD_ROLE_FAILOV;
-  client.response_mtu   = FD_ED25519_SIG_SZ;
+  ctx.failover_junk_key     = junk_key;
+  ctx.failover_key          = failover_key;
+  ctx.failover_mldsa44_keys = failover_mldsa44_keys;
+  derive_failover_keys( &ctx );
+  ctx.in[0].role      = FD_KEYGUARD_ROLE_FAILOV;
+  ctx.in[0].mtu       = FD_TLS_CV_SIGN_SZ;
+  client.request_mtu  = FD_TLS_CV_SIGN_SZ;
+  client.response_mtu = FD_KEYGUARD_FAILOVER_HYBRID_SZ;
 }
 
 static void *
@@ -347,19 +352,33 @@ sign_one( void * arg ) {
   return NULL;
 }
 
+static void
+failover_request( int           sign_type,
+                  uchar const * payload,
+                  ulong         payload_sz,
+                  ulong         response_sz ) {
+  uchar     response[ FD_KEYGUARD_FAILOVER_HYBRID_SZ+16UL ];
+  ulong     seq = client.request_seq;
+  pthread_t signer;
+  fd_memset( response,      0xA5, sizeof(response)      );
+  fd_memset( response_data, 0x5A, sizeof(response_data) );
+  FD_TEST( !pthread_create( &signer, NULL, sign_one, &seq ) );
+  fd_keyguard_client_sign( &client, response, payload, payload_sz, sign_type );
+  FD_TEST( !pthread_join( signer, NULL ) );
+  FD_TEST( client.response[ fd_mcache_line_idx( seq, TEST_DEPTH ) ].sz==response_sz );
+  FD_TEST( fd_memeq( response, response_data, response_sz ) );
+  for( ulong offset=response_sz; offset<sizeof(response); offset++ ) FD_TEST( response[offset]==0xA5 );
+  for( ulong offset=response_sz; offset<sizeof(response_data); offset++ ) FD_TEST( response_data[offset]==0x5A );
+}
+
 /* Whether the sign tile signs payload with the key of public_key. */
 
 static int
 failover_signed_by( uchar const * payload,
                     ulong         payload_sz,
                     uchar const * public_key ) {
-  uchar     signature[ FD_ED25519_SIG_SZ ];
-  ulong     seq = client.request_seq;
-  pthread_t signer;
-  FD_TEST( !pthread_create( &signer, NULL, sign_one, &seq ) );
-  fd_keyguard_client_sign( &client, signature, payload, payload_sz, FD_KEYGUARD_SIGN_TYPE_ED25519 );
-  FD_TEST( !pthread_join( signer, NULL ) );
-  return FD_ED25519_SUCCESS==fd_ed25519_verify( payload, payload_sz, signature, public_key, ctx.sha512 );
+  failover_request( FD_KEYGUARD_SIGN_TYPE_ED25519, payload, payload_sz, FD_ED25519_SIG_SZ );
+  return FD_ED25519_SUCCESS==fd_ed25519_verify( payload, payload_sz, response_data, public_key, ctx.sha512 );
 }
 
 static void
@@ -422,6 +441,17 @@ test_failover_keys( void ) {
   fd_keyguard_bls_key_derive( junk_bls,   junk_key  +32UL, junk_key,   ctx.sha512 );
   fd_keyguard_bls_key_derive( staked_bls, staked_key+32UL, staked_key, ctx.sha512 );
 
+  uchar hybrid[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] = FD_KEYGUARD_FAILOVER_CLIENT_V2;
+  uchar const rnd[ FD_MLDSA44_RND_SZ ] = {0};
+  uchar const context[] = FD_KEYGUARD_FAILOVER_CONTEXT;
+  uchar admission_sig[ FD_MLDSA44_SIG_SZ ];
+  uchar tls_sig      [ FD_MLDSA44_SIG_SZ ];
+  fd_mldsa44_sign( admission_sig, hybrid, sizeof(hybrid), failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_ADMISSION ].private_key,
+                   context, sizeof(context)-1UL, rnd );
+  fd_mldsa44_sign( tls_sig, cv, sizeof(cv), failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS ].private_key, NULL, 0UL, rnd );
+  fd_memset( failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_ADMISSION ].public_key, 0x11, FD_MLDSA44_PUBKEY_SZ );
+  fd_memset( failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS       ].public_key, 0x22, FD_MLDSA44_PUBKEY_SZ );
+
   /* Junk, staked, then junk again.  The staked key always signs the
      proof and the handshake,. */
   for( ulong i=0UL; i<3UL; i++ ) {
@@ -433,6 +463,16 @@ test_failover_keys( void ) {
     FD_TEST( fd_memeq( keys[0].public_key, bls->public_key, FD_BLS_PUB_COMPRESSED_SZ  ) );
     FD_TEST( failover_signed_by( proof, sizeof(proof), staked_key+32UL ) );
     FD_TEST( failover_signed_by( cv,    sizeof(cv),    staked_key+32UL ) );
+    failover_request( FD_KEYGUARD_SIGN_TYPE_FAILOV_PROOF, hybrid, sizeof(hybrid), FD_KEYGUARD_FAILOVER_HYBRID_SZ );
+    FD_TEST( fd_ed25519_verify( hybrid, sizeof(hybrid), response_data, staked_key+32UL, ctx.sha512 )==FD_ED25519_SUCCESS );
+    FD_TEST( fd_memeq( response_data+FD_ED25519_SIG_SZ, admission_sig, FD_MLDSA44_SIG_SZ ) );
+    failover_request( FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS, cv, sizeof(cv), FD_MLDSA44_SIG_SZ );
+    FD_TEST( fd_memeq( response_data, tls_sig, FD_MLDSA44_SIG_SZ ) );
+    for( uchar key=0U; key<FD_KEYGUARD_FAILOVER_KEY_CNT; key++ ) {
+      failover_request( FD_KEYGUARD_SIGN_TYPE_FAILOV_PUBKEY, &key, sizeof(key), FD_MLDSA44_PUBKEY_SZ );
+      FD_TEST( response_data[0]==( key==FD_KEYGUARD_FAILOVER_KEY_ADMISSION ? 0x11 : 0x22 ) );
+      FD_TEST( fd_memeq( response_data, failover_mldsa44_keys[ key ].public_key, FD_MLDSA44_PUBKEY_SZ ) );
+    }
   }
 
   /* The failover identity can become an authorized voter as on main,
@@ -465,6 +505,8 @@ operator_switch( fd_keyswitch_t * ks,
 static void
 test_failover_target_key( void ) {
   failover_setup();
+  fd_failover_mldsa44_key_t staked_keys[ FD_KEYGUARD_FAILOVER_KEY_CNT ];
+  fd_memcpy( staked_keys, failover_mldsa44_keys, sizeof(staked_keys) );
   fd_keyswitch_t identity_switch[1];
   ctx.keyswitch = fd_keyswitch_join( fd_keyswitch_new( identity_switch, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx.keyswitch );
@@ -486,12 +528,14 @@ test_failover_target_key( void ) {
   FD_TEST( fd_memeq( ctx.public_key, third+32UL, 32UL ) );
 
   /* A prepare replaces the failover identity without installing it. */
+  fd_memset( failover_mldsa44_keys, 0xA5, sizeof(failover_mldsa44_keys) );
   fd_memcpy( identity_switch->bytes, staked_key, 64UL );
   identity_switch->param = FD_KEYSWITCH_PARAM_IDENTITY_PREPARE;
   fd_keyswitch_state( identity_switch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   during_housekeeping( &ctx );
   FD_TEST( fd_keyswitch_state_query( identity_switch )==FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( fd_memeq( ctx.public_key, third+32UL, 32UL ) && fd_memeq( failover_key, staked_key, 64UL ) );
+  FD_TEST( fd_memeq( failover_mldsa44_keys, staked_keys, sizeof(staked_keys) ) );
   FD_TEST( failover_signed_by( proof, sizeof(proof), staked_key+32UL ) );
   failover_switch( identity_switch, staked_key+32UL );
   FD_TEST( fd_memeq( ctx.public_key, staked_key+32UL, 32UL ) );
@@ -512,13 +556,24 @@ test_failover_target_key( void ) {
   during_housekeeping( &ctx );
   FD_TEST( fd_keyswitch_state_query( voter_switch )==FD_KEYSWITCH_STATE_COMPLETED && ctx.authorized_voters_cnt==2UL );
 
+  failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS ].public_key[0] = 0xAB;
+  fd_memcpy( identity_switch->bytes, staked_key, 64UL );
+  identity_switch->param = FD_KEYSWITCH_PARAM_IDENTITY_PREPARE;
+  fd_keyswitch_state( identity_switch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  during_housekeeping( &ctx );
+  FD_TEST( fd_keyswitch_state_query( identity_switch )==FD_KEYSWITCH_STATE_FAILED );
+  FD_TEST( fd_memeq( failover_key, third, 64UL ) );
+  FD_TEST( failover_mldsa44_keys[ FD_KEYGUARD_FAILOVER_KEY_TLS ].public_key[0]==0xAB );
+
   /* set-identity back to the staked key makes it the failover identity
      again. */
   voter_switch->param = FD_KEYSWITCH_PARAM_AV_CLEAR;
   fd_keyswitch_state( voter_switch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   during_housekeeping( &ctx );
   FD_TEST( !ctx.authorized_voters_cnt );
+  fd_memset( failover_mldsa44_keys, 0xA5, sizeof(failover_mldsa44_keys) );
   operator_switch( identity_switch, staked_key );
+  FD_TEST( fd_memeq( failover_mldsa44_keys, staked_keys, sizeof(staked_keys) ) );
   FD_TEST( fd_memeq( failover_key, staked_key, 64UL ) );
   FD_TEST( failover_signed_by( proof, sizeof(proof), staked_key+32UL ) );
   failover_switch( identity_switch, junk_key+32UL );
@@ -546,6 +601,14 @@ sign_foreign_payload( void ) {
   after_frag( &ctx, 0UL, 0UL, FD_KEYGUARD_SIGN_TYPE_ED25519, 32UL, 0UL, 0UL, &stem );
 }
 
+static void
+request_tls_signature( void ) {
+  uchar cv[ FD_TLS_CV_SIGN_SZ ] = {0};
+  uchar signature[ FD_MLDSA44_SIG_SZ ];
+  fd_memcpy( cv, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) );
+  fd_keyguard_client_sign( &client, signature, cv, sizeof(cv), FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS );
+}
+
 static int
 child_exit_status( void (*fn)( void ) ) {
   pid_t pid = fork();
@@ -571,6 +634,10 @@ test_failover_refusals( void ) {
   FD_TEST( ctx.keyswitch );
   FD_TEST( child_exit_status( switch_to_unknown_key )==1 );
   FD_TEST( child_exit_status( sign_foreign_payload  )==1 );
+  fd_mcache_publish( client.response, TEST_DEPTH, 0UL, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS, 0UL, FD_ED25519_SIG_SZ, 0UL, 0UL, 0UL );
+  FD_TEST( child_exit_status( request_tls_signature )==1 );
+  fd_mcache_publish( client.response, TEST_DEPTH, 0UL, FD_KEYGUARD_SIGN_TYPE_FAILOV_TLS, 0UL, FD_KEYGUARD_FAILOVER_HYBRID_SZ, 0UL, 0UL, 0UL );
+  FD_TEST( child_exit_status( request_tls_signature )==1 );
   FD_LOG_NOTICE(( "pass: failover refusals" ));
 }
 
