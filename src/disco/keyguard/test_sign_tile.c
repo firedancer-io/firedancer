@@ -311,6 +311,15 @@ test_mldsa44_request_signing( void ) {
   FD_TEST( client.response[ fd_mcache_line_idx( 0UL, TEST_DEPTH ) ].sz==FD_MLDSA44_SIG_SZ );
   FD_TEST( !memcmp( signature, response_data, FD_MLDSA44_SIG_SZ ) );
   for( ulong i=FD_MLDSA44_SIG_SZ; i<sizeof(signature); i++ ) FD_TEST( signature[i]==0xA5 );
+
+  uchar ikm [ FD_ED25519_SIG_SZ     ];
+  uchar seed[ FD_MLDSA44_SEED_SZ    ];
+  uchar pub [ FD_MLDSA44_PUBKEY_SZ  ];
+  uchar priv[ FD_MLDSA44_PRIVKEY_SZ ];
+  fd_ed25519_sign( ikm, (uchar const *)"mldsa44-key-derive-alpenglow", 28UL, ctx.public_key, ctx.private_key, ctx.sha512 );
+  fd_sha256_hash( ikm, sizeof(ikm), seed );
+  fd_mldsa44_keygen( pub, priv, seed );
+  FD_TEST( fd_mldsa44_verify( vote, sizeof(vote), signature, pub, (uchar const *)"ALPENGLOW_PQF", 13UL )==FD_MLDSA44_SUCCESS );
 }
 
 /* With failover, the sign tile switches by public key between the junk
