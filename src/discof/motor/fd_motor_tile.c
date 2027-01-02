@@ -276,7 +276,8 @@ done_packing( fd_motor_tile_t *         ctx,
   dst->pack_block_cost  = msg->limits_usage->block_cost;
   dst->pack_data_bytes  = msg->limits_usage->block_data_bytes;
   dst->bundle_txn_count = msg->bundle_txn_count;
-  dst->pack_end_reason  = msg->end_slot_reason;
+  dst->pack_end_reason     = msg->end_slot_reason;
+  dst->block_engine_result = msg->block_engine_result;
   dst->pack_start_ns    = msg->pack_start_ns;
   dst->pack_end_ns      = msg->pack_end_ns;
 

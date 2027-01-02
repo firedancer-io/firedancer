@@ -261,6 +261,14 @@ fd_bundle_crank_gen_init( void                 * mem,
 }
 
 
+void
+fd_bundle_crank_gen_set_memo( fd_bundle_crank_gen_t * gen,
+                              char const            * memo ) {
+  memcpy( gen->crank3->memo.memo, memo, 3UL );
+  memcpy( gen->crank2->memo.memo, memo, 3UL );
+}
+
+
 static inline void
 fd_bundle_crank_update_epoch( fd_bundle_crank_gen_t * g,
                               ulong                   epoch ) {

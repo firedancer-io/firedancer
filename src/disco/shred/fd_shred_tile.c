@@ -101,6 +101,7 @@
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
 #define IN_KIND_ADMIN   (12UL)
+#define IN_KIND_BUNDLE  (13UL)
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
@@ -188,6 +189,8 @@ typedef struct {
   fd_shred_dest_weighted_t adtl_dests_leader    [ FD_TOPO_ADTL_DESTS_MAX ];
   ulong                    adtl_dests_retransmit_cnt;
   fd_shred_dest_weighted_t adtl_dests_retransmit[ FD_TOPO_ADTL_DESTS_MAX ];
+  ulong                    adtl_dests_bundle_cnt;
+  fd_shred_dest_weighted_t adtl_dests_bundle    [ FD_TOPO_ADTL_DESTS_MAX ];
 
   fd_ip4_udp_hdrs_t data_shred_net_hdr  [1];
   fd_ip4_udp_hdrs_t parity_shred_net_hdr[1];
@@ -261,6 +264,7 @@ typedef struct {
   int             disk_fd;
 
   fd_gossip_update_message_t gossip_upd_buf[1];
+  fd_bundle_shred_dests_t    bundle_upd_buf[1];
 
   struct {
     fd_histf_t batch_sz[ 1 ];
@@ -424,7 +428,9 @@ before_frag( fd_shred_ctx_t * ctx,
     return 1;
   }
 
-  if( FD_UNLIKELY( !ctx->shredder->shred_version && ctx->in_kind[ in_idx ]!=IN_KIND_ADMIN ) ) return -1;
+  if( FD_UNLIKELY( !ctx->shredder->shred_version &&
+                   ctx->in_kind[ in_idx ]!=IN_KIND_ADMIN &&
+                   ctx->in_kind[ in_idx ]!=IN_KIND_BUNDLE ) ) return -1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
     if( FD_UNLIKELY( (fd_disco_poh_sig_pkt_type( sig )==POH_PKT_TYPE_MICROBLOCK) &
@@ -473,6 +479,14 @@ during_frag( fd_shred_ctx_t * ctx,
   }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN ) ) return;
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz!=sizeof(fd_bundle_shred_dests_t) ) )
+      FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz,
+                   ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+    fd_memcpy( ctx->bundle_upd_buf, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ), sz );
+    return;
+  }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>sizeof(fd_gossip_update_message_t) ) )
@@ -887,6 +901,7 @@ fan_out( fd_shred_ctx_t *     ctx,
   } else {
     for( ulong i=0UL; i<k; i++ ) {
       for( ulong j=0UL; j<ctx->adtl_dests_leader_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_leader+j, tsorig );
+      for( ulong j=0UL; j<ctx->adtl_dests_bundle_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_bundle+j, tsorig );
     }
     out_stride = k;
     *max_dest_cnt = 2UL; /* Root of turbine tree and next leader */
@@ -1089,6 +1104,13 @@ after_frag( fd_shred_ctx_t *    ctx,
       if( add_retransmit ) ctx->adtl_dests_retransmit[ ctx->adtl_dests_retransmit_cnt++ ] = dest;
     }
     fd_stem_publish( stem, ctx->admin_out_idx, result, 0UL, 0UL, 0UL, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    fd_bundle_shred_dests_t const * upd = ctx->bundle_upd_buf;
+    ctx->adtl_dests_bundle_cnt = fd_ulong_min( upd->cnt, FD_TOPO_ADTL_DESTS_MAX );
+    for( ulong i=0UL; i<ctx->adtl_dests_bundle_cnt; i++ ) ctx->adtl_dests_bundle[ i ] = (fd_shred_dest_weighted_t){ .ip4=upd->ip4[ i ], .port=upd->port[ i ] };
     return;
   }
 
@@ -1324,6 +1346,7 @@ privileged_init( fd_topo_t const *      topo,
                                             tile->shred.adtl_dests_leader_cnt,
                                             "tiles.shred.additional_shred_destinations_leader",
                                             ctx->adtl_dests_leader );
+  ctx->adtl_dests_bundle_cnt = 0UL;
 
   if( FD_UNLIKELY( !fd_rng_secure( &(ctx->resolver_seed), sizeof(ulong) ) ) ) {
     FD_LOG_CRIT(( "fd_rng_secure failed" ));
@@ -1511,6 +1534,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "ipecho_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"   ) ) ) ctx->in_kind[ i ] = IN_KIND_ROOTEDR;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP;
+    else if( FD_LIKELY( !strcmp( link->name, "bundle_shred"  ) ) ) ctx->in_kind[ i ] = IN_KIND_BUNDLE;
     else if( FD_LIKELY( !strcmp( link->name, "admin_shred"   ) ) ) {
       FD_TEST( ctx->admin_out_idx!=ULONG_MAX );
       ctx->in_kind[ i ] = IN_KIND_ADMIN;

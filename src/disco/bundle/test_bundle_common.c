@@ -105,6 +105,7 @@ test_bundle_env_create( test_bundle_env_t * env,
 
   fd_bundle_client_t * jito = env->jito;
   state->jito                = jito;
+  state->leader_state->slot  = ULONG_MAX;
   jito->grpc.ctx             = state;
   jito->grpc.sock.fd         = -1;
   jito->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max, state->grpc_buf_max ), 1UL );
@@ -179,7 +180,7 @@ test_bundle_env_mock_builder_info_req( fd_bundle_tile_t * ctx ) {
 FD_FN_UNUSED static void
 test_bundle_env_mock_bundle_stream( fd_bundle_tile_t * ctx ) {
   fd_bundle_client_t * jito = ctx->jito;
-  jito->bundle_subscription_live = 1;
+  jito->bundles = FD_BUNDLE_SUB_LIVE;
 
   fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( jito->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
   FD_TEST( stream );
@@ -190,7 +191,7 @@ test_bundle_env_mock_bundle_stream( fd_bundle_tile_t * ctx ) {
 FD_FN_UNUSED static void
 test_bundle_env_mock_packet_stream( fd_bundle_tile_t * ctx ) {
   fd_bundle_client_t * jito = ctx->jito;
-  jito->packet_subscription_live = 1;
+  jito->packets = FD_BUNDLE_SUB_LIVE;
 
   fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( jito->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
   FD_TEST( stream );

@@ -588,6 +588,7 @@ struct fd_replay_tile {
     ulong pack_data_bytes;
     ulong bundle_txn_count;
     int   pack_end_reason;
+    int   block_engine_result;
     long  pack_start_nanos;
     long  pack_end_nanos;
     ulong timing_table_idx;

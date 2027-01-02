@@ -455,6 +455,9 @@ after_frag( fd_event_tile_t *   ctx,
         case FD_TXN_M_TPU_SOURCE_UDP:
         case FD_TXN_M_TPU_SOURCE_GOSSIP:
         case FD_TXN_M_TPU_SOURCE_BUNDLE:
+        case FD_TXN_M_TPU_SOURCE_HARMONIC:
+        case FD_TXN_M_TPU_SOURCE_HARMONIC_TPU:
+        case FD_TXN_M_TPU_SOURCE_BAM:
           break;
         default:
           FD_LOG_ERR(( "unexpected source_tpu %u", txnm->source_tpu ));

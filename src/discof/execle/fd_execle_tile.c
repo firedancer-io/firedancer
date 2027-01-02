@@ -47,6 +47,7 @@ struct fd_execle_tile {
   ulong _bank_seq;
   ulong _pack_idx;
   ulong _txn_idx;
+  ulong _bundle_id;
   int _is_bundle;
   fd_acct_addr_t _alt_accts[MAX_TXN_PER_MICROBLOCK][FD_TXN_ALT_ADDR_MAX];
 
@@ -252,6 +253,7 @@ during_frag( fd_execle_tile_t * ctx,
   ctx->_bank_seq  = trailer->bank_seq;
   ctx->_pack_idx  = trailer->pack_idx;
   ctx->_txn_idx   = trailer->pack_txn_idx;
+  ctx->_bundle_id = trailer->bundle_id;
   ctx->_is_bundle = trailer->is_bundle;
 }
 
@@ -300,6 +302,8 @@ handle_microblock( fd_execle_tile_t *  ctx,
   FD_TEST( bank_slot==slot );
 
   fd_microblock_trailer_t * trailer = (fd_microblock_trailer_t *)( dst + txn_cnt*sizeof(fd_txn_p_t) );
+  trailer->bundle_id        = ctx->_bundle_id;
+  trailer->bundle_txn_idx   = 0U;
   trailer->txn_ns_dt        = (fd_txn_ns_dt_t){0};
   trailer->bank_seq         = bank->bank_seq;
   trailer->exec_end_ticks   = LONG_MAX;
@@ -689,6 +693,8 @@ handle_bundle( fd_execle_tile_t *  ctx,
     fd_microblock_trailer_t * trailer = (fd_microblock_trailer_t *)( dst+sizeof(fd_txn_p_t) );
     hash_transactions( ctx->bmtree, (fd_txn_p_t*)dst, 1UL, trailer->hash );
     trailer->pack_txn_idx     = ctx->_txn_idx + i;
+    trailer->bundle_id        = ctx->_bundle_id;
+    trailer->bundle_txn_idx   = (uint)i;
     trailer->tips             = tips[ i ];
     trailer->bank_seq         = bank->bank_seq;
     trailer->exec_start_ticks = bundle_start_ticks;
