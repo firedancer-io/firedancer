@@ -284,6 +284,7 @@ typedef struct {
     ulong slot_max_allocated_data_per_block;
     ulong slot_max_data_shreds;
     ulong slot_max_v1_account_locks;
+    ulong slot_max_v1_txn_sz;
   } limits;
   ulong max_cost_per_block;         /* config->limits.max_cost_per_block, caps leader's slot_max_cost */
   ulong max_shreds_per_block;       /* caps leader's slot_max_data_shreds, including the local block size limit */
@@ -482,6 +483,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
     .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS,
+    .max_v1_txn_sz                = FD_TXN_MTU,
   }};
 
   ulong l = FD_LAYOUT_INIT;
@@ -1300,7 +1302,7 @@ begin_slot( fd_pack_ctx_t * ctx,
      closing alpentick, which the end of block reserve covers. */
   ulong leader_max_shreds = fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block );
   ulong shreds            = fd_ulong_min( leader_max_shreds, ctx->max_shreds_per_block );
-  ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
+  ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*ctx->_became_leader->limits.slot_max_v1_txn_sz;
   ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
   FD_TEST( base_max_data );
   ctx->slot_max_data        = base_max_data;
@@ -1322,6 +1324,7 @@ begin_slot( fd_pack_ctx_t * ctx,
   ctx->limits.slot_max_allocated_data_per_block = ctx->_became_leader->limits.slot_max_allocated_data_per_block;
   ctx->limits.slot_max_data_shreds              = leader_max_shreds;
   ctx->limits.slot_max_v1_account_locks         = ctx->_became_leader->limits.slot_max_v1_account_locks;
+  ctx->limits.slot_max_v1_txn_sz                = ctx->_became_leader->limits.slot_max_v1_txn_sz;
 
   double tick_per_ns = ctx->clock->epoch->w;
   long end_ticks = now_ticks + (long)((double)fd_long_max( ctx->_became_leader->slot_end_ns - now_ns, 1L )*tick_per_ns);
@@ -1360,6 +1363,7 @@ begin_slot( fd_pack_ctx_t * ctx,
   limits->max_txn_per_microblock = ULONG_MAX; /* unused */
   limits->max_allocated_data_per_block = ctx->limits.slot_max_allocated_data_per_block;
   limits->max_v1_account_locks = ctx->limits.slot_max_v1_account_locks;
+  limits->max_v1_txn_sz = ctx->limits.slot_max_v1_txn_sz;
   fd_pack_set_block_limits( ctx->pack, limits );
   fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now_ticks );
 }
@@ -1528,6 +1532,7 @@ unprivileged_init( fd_topo_t const *      topo,
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
     .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS,
+    .max_v1_txn_sz                = FD_TXN_MTU,
   }};
 
   ulong pack_footprint = fd_pack_footprint( tile->pack.max_pending_transactions, bundle_meta_sz( tile ), tile->pack.execle_tile_count, limits_upper );
@@ -1545,6 +1550,7 @@ unprivileged_init( fd_topo_t const *      topo,
     .max_microblocks_per_block    = (ulong)UINT_MAX, /* Limit not known yet */
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
     .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
+    .max_v1_txn_sz                = FD_TXN_MTU_V1_4K,
   }};
 
   ctx->pack = fd_pack_join( fd_pack_new( FD_SCRATCH_ALLOC_APPEND( l, fd_pack_align(), pack_footprint ),
@@ -1673,6 +1679,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->limits.slot_max_allocated_data_per_block = limits_lower->max_allocated_data_per_block;
   ctx->limits.slot_max_data_shreds              = tile->pack.max_shreds_per_block;
   ctx->limits.slot_max_v1_account_locks         = limits_lower->max_v1_account_locks;
+  ctx->limits.slot_max_v1_txn_sz                = limits_lower->max_v1_txn_sz;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
   ctx->poll_cursor      = 0;

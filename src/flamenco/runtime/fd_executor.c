@@ -443,6 +443,11 @@ fd_executor_verify_transaction( fd_bank_t const *   bank,
     return FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION;
   }
 
+  if( FD_UNLIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 &&
+                   txn_in->txn->payload_sz>fd_runtime_v1_txn_sz_limit( bank ) ) ) {
+    return FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE;
+  }
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime-transaction/src/runtime_transaction/transaction_view.rs#L108-L111 */
   if( TXN( txn_in->txn )->transaction_version==FD_TXN_V1 ) {
     fd_compute_budget_count_instrs( bank, txn_in, &txn_out->details.compute_budget ); /* telemetry only, v1 sets the CU limit */

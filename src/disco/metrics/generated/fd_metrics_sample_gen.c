@@ -775,7 +775,7 @@ static fd_metrics_sample_field_t const fields_resolv[ 100 ] = {
   { FD_METRICS_COUNTER_RESOLV_ACCDB_COPIED_BYTES_OFF, 34U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_pack[ 316 ] = {
+static fd_metrics_sample_field_t const fields_pack[ 317 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -911,6 +911,7 @@ static fd_metrics_sample_field_t const fields_pack[ 316 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_PACK_TXN_RX_OFF, 31U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_PACK_TXN_INSERT_ATTEMPTED_OFF, 32U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
+  { FD_METRICS_COUNTER_PACK_TXN_INSERT_ATTEMPTED_TOO_MANY_BYTES_OFF, 24U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_PACK_TXN_INSERT_ATTEMPTED_INSTR_TOO_MANY_ACCOUNTS_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_PACK_TXN_INSERT_ATTEMPTED_NONCE_CONFLICT_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_PACK_TXN_INSERT_ATTEMPTED_ACCOUNT_BLOCKLISTED_OFF, 3U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4969,7 +4970,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "verify", 27U, fields_verify, 45UL, 574UL },
   { "dedup", 28U, fields_dedup, 43UL, 552UL },
   { "resolv", 29U, fields_resolv, 100UL, 1111UL },
-  { "pack", 30U, fields_pack, 316UL, 3355UL },
+  { "pack", 30U, fields_pack, 317UL, 3367UL },
   { "execle", 31U, fields_execle, 285UL, 2991UL },
   { "shred", 32U, fields_shred, 176UL, 1950UL },
   { "accdb", 33U, fields_accdb, 172UL, 1777UL },

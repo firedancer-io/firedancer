@@ -231,26 +231,26 @@ function tango.dissector (tvb, pinfo, tree)
   elseif link_name == "pack_execle" or link_name == "execle_poh" then
     local dissector = Dissector.get("solana.tpu.udp")
     local dissector2 = Dissector.get("fd_txn_t")
-    local stride = link_name == "pack_execle" and 7040 or 4992
+    local stride = link_name == "pack_execle" and 11136 or 9088
     local trailer_sz = link_name == "pack_execle" and 48 or 96
 
     for offset=0,dcache_contents:len()-trailer_sz-stride,stride do
       local txn = dcache_contents(offset, stride):tvb()
       local txn_tree = dcache_tree:add(tpu_txn, txn())
-      local payload_sz = txn(4096, 2):le_uint()
-      if payload_sz > 4096 then return end
+      local payload_sz = txn(8192, 2):le_uint()
+      if payload_sz > 8192 then return end
       dissector:call(txn(0, payload_sz):tvb(), pinfo, txn_tree)
-      txn_tree:add_le(tpu_payload_sz, txn(4096, 2))
+      txn_tree:add_le(tpu_payload_sz, txn(8192, 2))
       if link_name == "pack_execle" then
-        txn_tree:add_le(tpu_non_execution_cus, txn(4104, 4))
-        txn_tree:add_le(tpu_requested_cus, txn(4108, 4))
+        txn_tree:add_le(tpu_non_execution_cus, txn(8200, 4))
+        txn_tree:add_le(tpu_requested_cus, txn(8204, 4))
       else
-        txn_tree:add_le(tpu_rebated_cus, txn(4104, 4))
-        txn_tree:add_le(tpu_executed_cus, txn(4108, 4))
+        txn_tree:add_le(tpu_rebated_cus, txn(8200, 4))
+        txn_tree:add_le(tpu_executed_cus, txn(8204, 4))
       end
-      txn_tree:add_le(sched_arrival_ns, txn(4112, 8))
-      txn_tree:add_le(tpu_first_seen_nanos, txn(4120, 8))
-      local flag_tvb = txn(4132,4)
+      txn_tree:add_le(sched_arrival_ns, txn(8208, 8))
+      txn_tree:add_le(tpu_first_seen_nanos, txn(8216, 8))
+      local flag_tvb = txn(8228,4)
       local flag_node = txn_tree:add_le(tpu_flags, flag_tvb)
       flag_node:add_le(tpu_bundle,flag_tvb)
       flag_node:add_le(tpu_initializer,flag_tvb)
@@ -260,7 +260,7 @@ function tango.dissector (tvb, pinfo, tree)
       flag_node:add_le(tpu_nonce, flag_tvb)
       flag_node:add_le(tpu_status, flag_tvb)
 
-      local txn_t_tvb = txn(4136, 854):tvb()
+      local txn_t_tvb = txn(8232, 854):tvb()
       dissector2:call(txn_t_tvb, pinfo, txn_tree)
     end
   elseif link_name == "replay_out" and sig == UInt64(4) then

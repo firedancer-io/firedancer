@@ -166,9 +166,16 @@ mock_sched_task_done_fn( fd_sched_t * s FD_PARAM_UNUSED,
   return 0;
 }
 
+static fd_txn_p_t * mock_sched_txn_tbl;     /* if set, transactions are looked up here by index */
+static ulong        mock_sched_txn_tbl_cnt;
+
 fd_txn_p_t *
 mock_sched_get_txn_fn( fd_sched_t * s FD_PARAM_UNUSED,
                        ulong        txn_idx ) {
+  if( mock_sched_txn_tbl ) {
+    FD_TEST( txn_idx<mock_sched_txn_tbl_cnt );
+    return mock_sched_txn_tbl+txn_idx;
+  }
   FD_TEST( txn_idx==mock_sched_txn_idx );
   return &mock_sched_txn;
 }
@@ -944,6 +951,87 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
    records nothing for a bank without a capture lease.  The event
    carries tasks, references and the per transaction tile indices.  A
    leader block names the execle tile there, and no sigverify tile. */
+/* A sigverify task carries whole transaction records, so a full batch
+   of maximum size transactions is larger than a frag size can express.
+   The frag is then published with size 0, the records still arrive
+   intact, and the next message starts past the whole batch. */
+
+static void
+test_sigverify_dispatch( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+
+  setup_execrp_input( ctx, wksp );
+
+  fd_bank_t * bank = fd_banks_root( ctx->banks );
+  FD_TEST( bank );
+  bank->refcnt = 0UL;
+
+  static fd_txn_p_t txns[ FD_EXECRP_SIGVERIFY_SIG_PARA ];
+  memset( txns, 0, sizeof(txns) );
+  for( ulong i=0UL; i<FD_EXECRP_SIGVERIFY_SIG_PARA; i++ ) {
+    txns[ i ].payload_sz = (ushort)FD_TPU_MTU;
+    for( ulong j=0UL; j<FD_TPU_MTU; j++ ) txns[ i ].payload[ j ] = (uchar)( (j*7UL)+(i*31UL)+1UL );
+  }
+  mock_sched_txn_tbl     = txns;
+  mock_sched_txn_tbl_cnt = FD_EXECRP_SIGVERIFY_SIG_PARA;
+
+  ulong exec_out_idx = ctx->exec_out[ 0 ].idx;
+  ulong seq          = 0UL;
+  ulong cnts[ 2 ]    = { FD_EXECRP_SIGVERIFY_SIG_PARA, fd_ulong_max( FD_EXECRP_SIGVERIFY_SIG_PARA-1UL, 1UL ) };
+  for( ulong c=0UL; c<2UL; c++ ) {
+    ulong cnt = cnts[ c ];
+    ulong msg_sz = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+( cnt*sizeof(fd_txn_p_t) );
+
+    fd_sched_task_t task[ 1 ];
+    memset( task, 0, sizeof(task) );
+    task->task_type               = FD_SCHED_TT_TXN_SIGVERIFY;
+    task->txn_sigverify->bank_idx = bank->idx;
+    task->txn_sigverify->exec_idx = 0UL;
+    task->txn_sigverify->cnt      = cnt;
+    /* Dispatch in reverse so the indices are not the identity */
+    for( ulong i=0UL; i<cnt; i++ ) task->txn_sigverify->txn_idx[ i ] = (uint)( cnt-1UL-i );
+
+    ulong chunk = ctx->exec_out[ 0 ].chunk;
+    dispatch_task( ctx, test_stem, task );
+    FD_TEST( bank->refcnt==c+1UL );
+
+    fd_frag_meta_t const * meta = test_stem_mcaches[ exec_out_idx ] + fd_mcache_line_idx( seq, test_stem_depths[ exec_out_idx ] );
+    FD_TEST( meta->seq==seq );
+    FD_TEST( meta->sig==((FD_EXECRP_TT_TXN_SIGVERIFY<<32)|0UL) );
+    FD_TEST( meta->chunk==chunk );
+    FD_TEST( meta->sz==( msg_sz<=(ulong)USHORT_MAX ? msg_sz : 0UL ) );
+
+    fd_execrp_txn_sigverify_msg_t const * msg = fd_chunk_to_laddr_const( wksp, meta->chunk );
+    FD_TEST( msg->bank_idx==bank->idx );
+    FD_TEST( msg->cnt==cnt );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      ulong idx = cnt-1UL-i;
+      FD_TEST( msg->txn_idx[ i ]==idx );
+      FD_TEST( msg->txn[ i ].payload_sz==FD_TPU_MTU );
+      FD_TEST( !memcmp( msg->txn[ i ].payload, txns[ idx ].payload, FD_TPU_MTU ) );
+    }
+
+    /* The next message starts after the whole batch, whatever size
+       was published. */
+    FD_TEST( ctx->exec_out[ 0 ].chunk==fd_dcache_compact_next( chunk, msg_sz, ctx->exec_out[ 0 ].chunk0, ctx->exec_out[ 0 ].wmark ) );
+    FD_TEST( ctx->exec_out[ 0 ].chunk!=chunk );
+    seq++;
+  }
+
+  /* A full AVX-512 group of maximum size transactions does not fit a
+     frag size, a group one transaction short of it does. */
+  if( FD_EXECRP_SIGVERIFY_SIG_PARA==8UL ) {
+    FD_TEST( offsetof( fd_execrp_txn_sigverify_msg_t, txn )+( 8UL*sizeof(fd_txn_p_t) )> (ulong)USHORT_MAX );
+    FD_TEST( offsetof( fd_execrp_txn_sigverify_msg_t, txn )+( 7UL*sizeof(fd_txn_p_t) )<=(ulong)USHORT_MAX );
+    FD_TEST( test_stem_mcaches[ exec_out_idx ][ fd_mcache_line_idx( 0UL, test_stem_depths[ exec_out_idx ] ) ].sz==0 );
+    FD_TEST( test_stem_mcaches[ exec_out_idx ][ fd_mcache_line_idx( 1UL, test_stem_depths[ exec_out_idx ] ) ].sz );
+  }
+
+  mock_sched_txn_tbl     = NULL;
+  mock_sched_txn_tbl_cnt = 0UL;
+}
+
 static void
 test_task_timing( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
@@ -5966,6 +6054,7 @@ main( int     argc,
 
   test_txn_completion_publish( wksp );              fd_wksp_reset( wksp, 42U );
   test_lthash_oob_routing( wksp );                  fd_wksp_reset( wksp, 42U );
+  test_sigverify_dispatch( wksp );                  fd_wksp_reset( wksp, 42U );
   test_task_timing( wksp );                         fd_wksp_reset( wksp, 42U );
   test_task_timing_dispatch_order( wksp );          fd_wksp_reset( wksp, 42U );
   test_task_timing_demotion( wksp );                fd_wksp_reset( wksp, 42U );

@@ -1804,6 +1804,7 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   msg->limits.slot_max_allocated_data_per_block = cost_tracker->data_size_limit;
   msg->limits.slot_max_data_shreds              = bank->f.slot_params.max_shred_idx;
   msg->limits.slot_max_v1_account_locks         = fd_runtime_v1_account_lock_limit( bank );
+  msg->limits.slot_max_v1_txn_sz                = fd_runtime_v1_txn_sz_limit( bank );
 
   return bank;
 }
@@ -3209,7 +3210,10 @@ dispatch_task( fd_replay_tile_t *  ctx,
         fd_txn_p_copy( exec_msg->txn+i, fd_sched_get_txn( ctx->sched, txn_idx ) );
       }
       ulong exec_msg_sz = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+task->txn_sigverify->cnt*sizeof(fd_txn_p_t);
-      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | task->txn_sigverify->exec_idx, exec_out->chunk, exec_msg_sz, 0UL, 0UL, 0UL );
+      /* exec_msg_sz can exceed USHORT_MAX, consumers derive it from the
+         message */
+      ulong frag_sz = fd_ulong_if( exec_msg_sz<=(ulong)USHORT_MAX, exec_msg_sz, 0UL );
+      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | task->txn_sigverify->exec_idx, exec_out->chunk, frag_sz, 0UL, 0UL, 0UL );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, exec_msg_sz, exec_out->chunk0, exec_out->wmark );
       break;
     };
