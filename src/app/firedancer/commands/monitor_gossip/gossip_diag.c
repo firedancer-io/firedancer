@@ -309,10 +309,10 @@ fd_gossip_diag_init( fd_gossip_diag_ctx_t * ctx,
   memset( ctx, 0, sizeof(*ctx) );
   ctx->topo   = topo;
   ctx->config = config;
-  if(      !strcmp( config->net.provider, "xdp"  ) ) ctx->net_provider = FD_GOSSIP_DIAG_NET_XDP;
-  else if( !strcmp( config->net.provider, "mlx5" ) ) ctx->net_provider = FD_GOSSIP_DIAG_NET_MLX5;
-  else if( !strcmp( config->net.provider, "iavf" ) ) ctx->net_provider = FD_GOSSIP_DIAG_NET_IAVF;
-  else                                               ctx->net_provider = FD_GOSSIP_DIAG_NET_SOCKET;
+  if(      !strcmp( config->net.provider, "xdp"  )        ) ctx->net_provider = FD_GOSSIP_DIAG_NET_XDP;
+  else if( fd_net_provider_is_mlx( config->net.provider ) ) ctx->net_provider = FD_GOSSIP_DIAG_NET_MLX5;
+  else if( !strcmp( config->net.provider, "iavf" )        ) ctx->net_provider = FD_GOSSIP_DIAG_NET_IAVF;
+  else                                                      ctx->net_provider = FD_GOSSIP_DIAG_NET_SOCKET;
 
   /* Find gossip tile */
   ulong gossip_tile_idx = fd_topo_find_tile( topo, "gossip", 0UL );

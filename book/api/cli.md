@@ -70,9 +70,10 @@ following stages to each configure command:
 
  - `iavf` Configures VFs, clears and installs PF ntuple rules and loads the
     `vfio-pci` kernel module required by the iavf network provider.
- - `mlx5` Loads the `ib_uverbs` kernel module required by the mlx5
-    network provider. Clears leftover XDP ntuple rules, resets the
-    RSS indirection table and channel count to defaults.
+ - `mlx5` Loads the `ib_uverbs` kernel module required by the mlx5 and
+    mlx4 network providers. For `mlx5`, also clears leftover XDP ntuple
+    rules and resets the RSS indirection table and channel count to
+    defaults; for `mlx4`, host NIC ethtool settings are not changed.
  - `hugetlbfs` Reserves huge and gigantic pages for use by Firedancer
     and mounts huge page filesystems for then under a path in the
     configuration TOML file.
@@ -142,7 +143,9 @@ Remove any Firedancer specific operating system configuration still
 lingering. The `hugetlbfs` stage unmounts its filesystems and returns the
 reserved huge and gigantic pages to the kernel pool. The `mlx5` stage
 clears leftover XDP ntuple rules and resets the RSS indirection table and
-channel count to defaults. The `iavf` stage clears PF ntuple rules and
+channel count to defaults for `mlx5` (for `mlx4`, it is a no-op; run
+`configure fini ethtool-channels` while `[net.provider]` is still `xdp`
+before switching to `mlx4`). The `iavf` stage clears PF ntuple rules and
 removes VF 0 if its PF has exactly one VF. PFs with multiple VFs retain
 all of them. The `fini` mode does not reduce sysctls that were earlier
 increased or restore previous network settings.

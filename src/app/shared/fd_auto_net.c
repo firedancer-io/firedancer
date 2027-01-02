@@ -630,7 +630,7 @@ fd_auto_net( fd_config_t * config ) {
       config->net.xdp.poll_mode,
       config->net.xdp.xdp_zero_copy,
       config->net.xdp.native_bond,
-      config->net.xdp.listen_gre,
+      0==strcmp( config->net.provider, "mlx4" ) ? config->net.mlx4.listen_gre : config->net.xdp.listen_gre,
       config->net.xdp.rss_queue_mode,
       info.driver[0] ? info.driver : "unknown",
       info.linux_major, info.linux_minor,

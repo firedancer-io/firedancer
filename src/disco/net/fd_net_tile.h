@@ -10,6 +10,7 @@
 #include "iavf/fd_iavf.h"
 
 #include <stddef.h>
+#include <string.h>
 
 struct fd_topo;
 typedef struct fd_topo fd_topo_t;
@@ -37,7 +38,9 @@ typedef struct fd_net_rx_bounds fd_net_rx_bounds_t;
 
 #define FD_IAVF_BATCH_SIZE 64U
 
-#define FD_MLX5_QUEUE_DEPTH_MAX 65536U
+#define FD_MLX5_QUEUE_DEPTH_MAX    65536U
+#define FD_MLX4_QUEUE_DEPTH_MAX    8192U
+#define FD_MLX4_TX_QUEUE_DEPTH_MIN 128U /* must exceed 33 spare prefetch WQEs + batch size */
 
 FD_PROTOTYPES_BEGIN
 
@@ -128,6 +131,14 @@ fd_net_rx_protos_list( fd_net_rx_proto_t              out[ FD_NET_RX_PROTO_CNT ]
 
 char const *
 fd_net_tile_name( char const * provider );
+
+/* fd_net_provider_is_mlx returns 1 if provider uses the unified mlx5
+   network tile ("mlx5" or "mlx4"), 0 otherwise. */
+
+FD_FN_PURE static inline int
+fd_net_provider_is_mlx( char const * provider ) {
+  return !strcmp( provider, "mlx5" ) || !strcmp( provider, "mlx4" );
+}
 
 /* fd_net_get_driver writes the device driver name for if_name, or the
    common member driver for a bond.  Writes "n/a" if no single driver

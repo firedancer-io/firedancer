@@ -249,7 +249,7 @@ check_file( const char * path,
 static char const *
 configure_stage_help( char const * name ) {
   if( !strcmp( name, "iavf"             ) ) return "configure VFs, PF drop rules, and load the vfio-pci kernel module";
-  if( !strcmp( name, "mlx5"             ) ) return "configure mlx5 network devices and load the ib_uverbs kernel module";
+  if( !strcmp( name, "mlx5"             ) ) return "configure mlx5 network devices and load the ib_uverbs kernel module (mlx5/mlx4)";
   if( !strcmp( name, "hugetlbfs"        ) ) return "mount the huge page filesystems";
   if( !strcmp( name, "sysctl"           ) ) return "apply required kernel sysctl tunables";
   if( !strcmp( name, "hyperthreads"     ) ) return "check sibling hyperthreads are not in use";

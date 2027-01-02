@@ -10798,6 +10798,8 @@ message MetricsMlx5 {
   MetricsMlx5PktTxSlowPathRouted pkt_tx_slow_path_routed = 39;
   // Packets submitted to a kernel socket on the slow path
   uint64 pkt_tx_slow_path_submitted = 40;
+  // Mirrored packets skipped by the mlx4 GRE filter (non-IPv4, non-GRE including direct UDP copies, non-tunnel, non-UDP inner, or unmatched bind address/port); 0 when mlx4 listen_gre is disabled
+  uint64 gre_mirror_pkt_skipped = 41;
 }
 
 // Metrics of one sock tile instance, one row per sweep
