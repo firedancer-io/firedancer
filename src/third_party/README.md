@@ -75,3 +75,4 @@ containing:
 | `zstd/` | https://github.com/meta/zstd | BSD-3-Clause (of dual BSD/GPL-2) |
 | `zlib/` | https://github.com/madler/zlib (deflate side only) | zlib |
 | `mlkem-native/` | https://github.com/pq-code-package/mlkem-native | Apache-2.0/ISC/MIT |
+| `mldsa-native/` | https://github.com/pq-code-package/mldsa-native | Apache-2.0/ISC/MIT |

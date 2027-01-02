@@ -578,3 +578,16 @@ SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
 Copyright (c) The mlkem-native project authors
 
 See src/third_party/mlkem-native/LICENSE for the full license text.
+
+=======================================================================
+
+'src/third_party/mldsa-native' contains a subset of the mldsa-native
+library (tag v2.1.0), taken under its Apache-2.0 license option.
+
+https://github.com/pq-code-package/mldsa-native
+
+SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+
+Copyright (c) The mldsa-native project authors
+
+See src/third_party/mldsa-native/LICENSE for the full license text.
