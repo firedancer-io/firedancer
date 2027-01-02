@@ -2,10 +2,7 @@
 #define HEADER_fd_src_ballet_mldsa44_fd_mldsa44_h
 
 /* fd_mldsa44 provides APIs for ML-DSA-44 (FIPS 204) signatures.  Only
-   the pure variant is supported (not HashML-DSA).
-
-   FIXME: THIS IS A STUB.  Keys and signatures are all zero, and no
-   signature verifies. */
+   the pure variant is supported (not HashML-DSA). */
 
 #include "../fd_ballet_base.h"
 
