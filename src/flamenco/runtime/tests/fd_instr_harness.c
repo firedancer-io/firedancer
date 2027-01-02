@@ -34,17 +34,12 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   ctx->txn_out = txn_out;
   ctx->txn_in  = txn_in;
 
-  fd_memset( txn_out->accounts.keys,       0, sizeof(fd_pubkey_t)*MAX_TX_ACCOUNT_LOCKS );
-  fd_memset( runtime->accounts.account,    0, sizeof(fd_acc_t)*MAX_TX_ACCOUNT_LOCKS );
-  fd_memset( runtime->accounts.executable, 0, sizeof(fd_acc_t)*MAX_TX_ACCOUNT_LOCKS );
+  fd_memset( txn_out->accounts.keys,    0, sizeof(fd_pubkey_t)*MAX_TX_ACCOUNT_LOCKS );
+  fd_memset( runtime->accounts.account, 0, sizeof(fd_acc_t)*MAX_TX_ACCOUNT_LOCKS );
   for( ulong j=0UL; j<MAX_TX_ACCOUNT_LOCKS; j++ ) {
-    txn_out->accounts.account[ j ]    = &runtime->accounts.account[ j ];
-    txn_out->accounts.executable[ j ] = &runtime->accounts.executable[ j ];
+    txn_out->accounts.account[ j ] = &runtime->accounts.account[ j ];
   }
-  txn_out->accounts.executable_cnt = 0UL;
-  fd_memset( txn_out->accounts.executable_from_parent, 0, sizeof(txn_out->accounts.executable_from_parent) );
-  fd_memset( txn_out->accounts.executable_pd_write,    0, sizeof(txn_out->accounts.executable_pd_write) );
-  txn_out->accounts.executable_skipped_cnt = 0;
+  txn_out->accounts.pd_cnt = 0;
 
   /* Bank manager */
   fd_banks_clear_bank( runner->banks, runner->bank );
@@ -91,8 +86,8 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
 
   fd_compute_budget_details_new( &txn_out->details.compute_budget );
   runtime->instr.stack_sz            = 0;
-  txn_out->accounts.cnt     = 0UL;
-  txn_out->accounts.executable_cnt   = 0UL;
+  txn_out->accounts.cnt    = 0UL;
+  txn_out->accounts.pd_cnt = 0;
 
   txn_out->details.loaded_accounts_data_size = 0UL;
   txn_out->details.accounts_resize_delta     = 0L;
@@ -218,9 +213,13 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
     fd_pubkey_t const * programdata_acc = &program_loader_state->inner.program.programdata_address;
 
     fd_exec_test_acct_state_t const * pd = NULL;
+    ulong pd_input_idx = ULONG_MAX;
     for( ulong j=0UL; j<test_ctx->accounts_count; j++ ) {
       if( !memcmp( test_ctx->accounts[j].address, programdata_acc, sizeof(fd_pubkey_t) ) ) {
-        if( !account_in_message[j] ) pd = &test_ctx->accounts[j];
+        if( !account_in_message[j] ) {
+          pd           = &test_ctx->accounts[j];
+          pd_input_idx = j;
+        }
         break;
       }
     }
@@ -229,8 +228,12 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
       continue;
     }
 
-    FD_TEST( txn_out->accounts.executable_cnt < MAX_TX_ACCOUNT_LOCKS );
-    fd_acc_t * exe = txn_out->accounts.executable[ txn_out->accounts.executable_cnt ];
+    int dup = 0;
+    for( ushort k=0; k<txn_out->accounts.pd_cnt; k++ ) dup |= fd_pubkey_eq( &txn_out->accounts.pd[ k ].key, programdata_acc );
+    if( FD_UNLIKELY( dup ) ) continue;
+
+    FD_TEST( txn_out->accounts.pd_cnt < MAX_TX_ACCOUNT_LOCKS );
+    fd_acc_t * exe = &runtime->accounts.account[ input_txn_idx[ pd_input_idx ] ];
     memcpy( exe->pubkey, programdata_acc->key, 32 );
     memcpy( exe->owner,  pd->owner, sizeof(fd_pubkey_t) );
     /* Agave loads a program into its ProgramCache from the
@@ -248,7 +251,14 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
     exe->executable = pd->executable;
     exe->data_len   = pd_data->size;
     exe->data       = (uchar *)pd_data->bytes;
-    txn_out->accounts.executable_cnt++;
+    fd_txn_pd_t * pd_ent = &txn_out->accounts.pd[ txn_out->accounts.pd_cnt++ ];
+    *pd_ent = (fd_txn_pd_t) {
+      .key      = *programdata_acc,
+      .cur_len  = pd_data->size,
+      .cur_live = (uchar)!!exe->lamports,
+      .source   = FD_TXN_PD_SRC_FIXTURE,
+      .fixture  = exe,
+    };
   }
 
   /* Load instruction accounts */

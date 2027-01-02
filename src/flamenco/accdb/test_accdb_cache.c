@@ -12,7 +12,7 @@ main( int     argc,
 
   /* Test a range of cache sizes. */
 
-  static const ulong test_gb[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 };
+  static const ulong test_gb[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048 };
 
   for( ulong t=0UL; t<sizeof(test_gb)/sizeof(test_gb[0]); t++ ) {
     ulong footprint = test_gb[t] * (1UL<<30);
@@ -92,8 +92,8 @@ main( int     argc,
 
   {
     ulong acct_max = fd_accdb_cache_acquire_acct_max();
-    ulong small    = 256UL;
-    ulong large    = 384UL;
+    ulong small    = 128UL;
+    ulong large    = 256UL;
 
     ulong minimum = 0UL;
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

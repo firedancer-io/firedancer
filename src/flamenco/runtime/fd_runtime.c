@@ -1172,13 +1172,10 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
 
 static void
 fd_runtime_release_accounts_uncommitted( fd_runtime_t * runtime ) {
-  if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
+  if( runtime->accounts.account_cnt ) {
     for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
-    fd_accdb_release_ab( runtime->accdb,
-                         runtime->accounts.account_cnt, runtime->accounts.account,
-                         runtime->accounts.executable_cnt, runtime->accounts.executable );
-    runtime->accounts.account_cnt    = 0UL;
-    runtime->accounts.executable_cnt = 0UL;
+    fd_accdb_release( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
+    runtime->accounts.account_cnt = 0UL;
   }
 }
 
@@ -1333,8 +1330,7 @@ fd_runtime_bundle_capture_and_release( fd_runtime_t * runtime ) {
     }
   }
   if( FD_LIKELY( last ) ) {
-    for( ushort i=0; i<last->accounts.cnt; i++ )            last->accounts.account[ i ]    = NULL;
-    for( ushort i=0; i<last->accounts.executable_cnt; i++ ) last->accounts.executable[ i ] = NULL;
+    for( ushort i=0; i<last->accounts.cnt; i++ ) last->accounts.account[ i ] = NULL;
   }
 
   fd_runtime_release_accounts_uncommitted( runtime );
@@ -1499,11 +1495,8 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
       fd_runtime_bundle_flush_overlay( runtime, bank );
     }
   } else {
-    fd_accdb_release_ab( runtime->accdb,
-                         runtime->accounts.account_cnt, runtime->accounts.account,
-                         runtime->accounts.executable_cnt, runtime->accounts.executable );
-    runtime->accounts.account_cnt    = 0UL;
-    runtime->accounts.executable_cnt = 0UL;
+    fd_accdb_release( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
+    runtime->accounts.account_cnt = 0UL;
   }
 }
 
@@ -1525,11 +1518,8 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
 
   if( FD_UNLIKELY( !txn_out->accounts.is_setup ) ) return;
 
-  fd_accdb_release_ab( runtime->accdb,
-                       runtime->accounts.account_cnt, runtime->accounts.account,
-                       runtime->accounts.executable_cnt, runtime->accounts.executable );
-  runtime->accounts.account_cnt    = 0UL;
-  runtime->accounts.executable_cnt = 0UL;
+  fd_accdb_release( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
+  runtime->accounts.account_cnt = 0UL;
 }
 
 void
@@ -1590,8 +1580,7 @@ fd_runtime_new_txn_out( fd_txn_in_t const * txn_in,
   memset( txn_out->accounts.stake_update, 0, 5UL*MAX_TX_ACCOUNT_LOCKS );
   txn_out->accounts.nonce_idx_in_txn            = ULONG_MAX;
 
-  txn_out->accounts.executable_cnt         = 0UL;
-  txn_out->accounts.executable_skipped_cnt = 0;
+  txn_out->accounts.pd_cnt                      = 0;
   txn_out->accounts.nonce_rollback_data_len     = 0UL;
   txn_out->accounts.fee_payer_rollback_lamports = 0UL;
 
@@ -2113,38 +2102,6 @@ fd_runtime_get_account_at_index( fd_txn_in_t const *             txn_in,
   return txn_out->accounts.account[ idx ];
 }
 
-fd_acc_t *
-fd_runtime_get_executable_account( fd_txn_out_t *      txn_out,
-                                   fd_pubkey_t const * pubkey,
-                                   int *               from_parent_copy,
-                                   int *               pd_write_this_slot ) {
-  /* First try to fetch the executable account from the existing
-     borrowed accounts.  If the pubkey is in the account keys, then we
-     want to re-use that borrowed account since it reflects changes from
-     prior instructions.  Referencing the read-only executable accounts
-     list is incorrect behavior when the program data account is written
-     to in a prior instruction (e.g. program upgrade + invoke within the
-     same txn) */
-
-  if( FD_UNLIKELY( from_parent_copy   ) ) *from_parent_copy   = 0;
-  if( FD_UNLIKELY( pd_write_this_slot ) ) *pd_write_this_slot = 0;
-
-  ulong account_idx = fd_runtime_find_index_of_account( txn_out, pubkey );
-  if( FD_LIKELY( account_idx!=ULONG_MAX && txn_out->accounts.account[ account_idx ]->lamports ) ) return txn_out->accounts.account[ account_idx ];
-
-  for( ushort i=0; i<txn_out->accounts.executable_cnt; i++ ) {
-    fd_acc_t * ro = txn_out->accounts.executable[ i ];
-    if( FD_UNLIKELY( !memcmp( pubkey->uc, ro->pubkey, 32UL ) ) ) {
-      if( FD_UNLIKELY( !ro->lamports ) ) return NULL;
-      if( FD_UNLIKELY( from_parent_copy   ) ) *from_parent_copy   = txn_out->accounts.executable_from_parent[ i ];
-      if( FD_UNLIKELY( pd_write_this_slot ) ) *pd_write_this_slot = txn_out->accounts.executable_pd_write[ i ];
-      return ro;
-    }
-  }
-
-  return NULL;
-}
-
 int
 fd_runtime_get_key_of_account_at_index( fd_txn_out_t *        txn_out,
                                         ushort                idx,
@@ -2268,8 +2225,7 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
   fd_bundle_overlay_t * bundle = runtime->bundle;
   FD_TEST( bundle );
 
-  runtime->accounts.account_cnt    = 0UL;
-  runtime->accounts.executable_cnt = 0UL;
+  runtime->accounts.account_cnt = 0UL;
 
   fd_memset( bundle, 0, offsetof(fd_bundle_overlay_t, map) );
   bundle->prepared_cnt = txn_cnt;

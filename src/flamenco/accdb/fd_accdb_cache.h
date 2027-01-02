@@ -56,20 +56,15 @@
    reserved per class so a worst-case transaction can always execute
    fully in-memory.
 
-   The floor is driven by the per-class peak that fd_accdb_acquire_a can
-   atomically increment for one transaction.  Per pubkey, per class, the
-   acquire reservation can add up to:
+   Per pubkey, an acquire reservation can add at most:
      +1 for the existing account's own size class (cache read line)
      +1 for the writable staging buffer (added to the largest class)
-     +1 for the unknown-programdata placeholder (added to EVERY class,
-        unconditionally per pubkey under MAYBE_PROGRAMDATA, regardless
-        of writable/existence, refunded later by acquire_b)
-   = 3 slots in the largest class for a writable account that already
-   exists there, and 2 slots in any other class.
+   = 2 slots in the largest class for a writable account that already
+   exists there, and 1 slot in any other class.
 
    So worst case (all 128 writable + existing in the same class) gives
-   128 * (1+1+1) = 384 slots in the largest class and 128 * (1+1) = 256
-   slots in any other class (~4.04 GiB minimum cache budget). */
+   128 * 2 = 256 slots in the largest class and 128 slots in any other
+   class (~2.65 GiB minimum cache budget). */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_acquire_acct_max( void ) {
@@ -89,14 +84,14 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
 
 /* fd_accdb_cache_class_min_reserved returns the minimum number of
    slots reserved for class c, given acquire_acct_max.  Every class
-   needs at least 2 slots per account (read + programdata placeholder),
-   and the largest class also needs 1 staging slot per account. */
+   needs at least 1 read slot per account, and the largest class also
+   needs 1 staging slot per account. */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_class_min_reserved( ulong acquire_acct_max,
                                    ulong c ) {
   ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, acquire_acct_max, 0UL );
-  return 2UL*acquire_acct_max + staging_slots;
+  return acquire_acct_max + staging_slots;
 }
 
 /* fd_accdb_cache_class_cnt computes the number of slots to allocate for
