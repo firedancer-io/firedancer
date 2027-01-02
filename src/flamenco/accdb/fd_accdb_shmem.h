@@ -114,7 +114,6 @@ fd_accdb_shmem_new( void * shmem,
                     ulong  partition_sz,
                     ulong  cache_footprint,
                     ulong  acquire_acct_max,
-                    int    bundle_enabled,
                     ulong  seed,
                     ulong  joiner_cnt,
                     ulong  max_incremental_accounts );

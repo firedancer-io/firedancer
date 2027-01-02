@@ -118,6 +118,9 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, fd_txncache_align(),         fd_txncache_footprint( tile->execle.max_live_slots ) );
   l = FD_LAYOUT_APPEND( l, fd_accdb_align(),            fd_accdb_footprint( tile->execle.max_live_slots, 0 ) );
   l = FD_LAYOUT_APPEND( l, FD_PROGCACHE_SCRATCH_ALIGN,  FD_PROGCACHE_SCRATCH_FOOTPRINT );
+  if( tile->execle.bundle_enabled ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t) );
+  }
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -792,6 +795,9 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _txncache       = FD_SCRATCH_ALLOC_APPEND( l, fd_txncache_align(),        fd_txncache_footprint( tile->execle.max_live_slots ) );
   void * _accdb          = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),           fd_accdb_footprint( tile->execle.max_live_slots, 0 ) );
   void * pc_scratch      = FD_SCRATCH_ALLOC_APPEND( l, FD_PROGCACHE_SCRATCH_ALIGN, FD_PROGCACHE_SCRATCH_FOOTPRINT );
+  fd_bundle_overlay_t * bundle_overlay = tile->execle.bundle_enabled
+      ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t) )
+      : NULL;
 
 #define NONNULL( x ) (__extension__({                                        \
       __typeof__((x)) __x = (x);                                             \
@@ -843,6 +849,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->runtime->fuzz.reclaim_accounts    = 0;
   ctx->runtime->accounts.executable_cnt  = 0UL;
   ctx->runtime->accounts.account_cnt     = 0UL;
+  fd_runtime_set_bundle_overlay( ctx->runtime, bundle_overlay );
 
   ulong banks_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "banks" );
   FD_TEST( banks_obj_id!=ULONG_MAX );

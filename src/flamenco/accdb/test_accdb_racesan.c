@@ -80,7 +80,7 @@ test_shmem_new_cfg2( ulong cache_fp,
   g_shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
-                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, 0UL ) );
+                          partition_sz, cache_fp, acquire_acct_max, 42UL, T_JOINER_CNT, 0UL ) );
   FD_TEST( g_shmem );
   return g_shmem;
 }

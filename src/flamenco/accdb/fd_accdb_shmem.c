@@ -131,7 +131,6 @@ fd_accdb_shmem_new( void * shmem,
                     ulong  partition_sz,
                     ulong  cache_footprint,
                     ulong  acquire_acct_max,
-                    int    bundle_enabled,
                     ulong  seed,
                     ulong  joiner_cnt,
                     ulong  max_incremental_accounts ) {
@@ -347,7 +346,6 @@ fd_accdb_shmem_new( void * shmem,
   fd_spinlock_new( &accdb->partition_lock );
   fd_spinlock_new( &accdb->grow_lock      );
   accdb->snapshot_loading = 0;
-  accdb->bundle_enabled   = bundle_enabled;
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     ulong max_c       = cache_class_max[ c ];

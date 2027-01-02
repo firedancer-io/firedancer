@@ -159,6 +159,7 @@ fd_svm_mini_wksp_data_max( fd_svm_mini_limits_t const * limits ) {
   sz += WKSP_ALLOC( fd_txncache_align(),        txncache_sz                      );
   sz += WKSP_ALLOC( fd_banks_align(),           banks_sz                         );
   sz += WKSP_ALLOC( alignof(fd_runtime_t),      sizeof(fd_runtime_t)             );
+  sz += WKSP_ALLOC( alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t)      );
   sz += WKSP_ALLOC( fd_runtime_stack_align(),   runtime_stack_sz                 );
   sz += WKSP_ALLOC( fd_vm_align(),              fd_vm_footprint()                );
   sz += WKSP_ALLOC( 16UL,                       limits->wksp_addl_sz             );
@@ -199,6 +200,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   void *          txncache_mem;   FD_TEST( (txncache_mem   = fd_wksp_alloc_laddr( wksp, fd_txncache_align(),       txncache_sz,                    wksp_tag )) );
   void *          banks_mem;     FD_TEST( (banks_mem      = fd_wksp_alloc_laddr( wksp, fd_banks_align(),           banks_sz,                       wksp_tag )) );
   fd_runtime_t *  runtime;       FD_TEST( (runtime        = fd_wksp_alloc_laddr( wksp, alignof(fd_runtime_t),      sizeof(fd_runtime_t),           wksp_tag )) );
+  fd_bundle_overlay_t * bundle_overlay; FD_TEST( (bundle_overlay = fd_wksp_alloc_laddr( wksp, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t), wksp_tag )) );
   void *          rstack_mem;    FD_TEST( (rstack_mem     = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(),   runtime_stack_sz,               wksp_tag )) );
   void *          vm_mem;        FD_TEST( (vm_mem         = fd_wksp_alloc_laddr( wksp, fd_vm_align(),              fd_vm_footprint(),              wksp_tag )) );
 
@@ -217,7 +219,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, limits->max_accounts, limits->max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 0, 42UL, joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 1 ) );
   FD_TEST( accdb );
@@ -244,7 +246,8 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
                                limits->max_vote_accounts, 0, 8888UL ) );
   FD_TEST( mini->banks );
 
-  mini->runtime = runtime;
+  mini->runtime        = runtime;
+  mini->bundle_overlay = bundle_overlay;
 
   runtime->accdb        = accdb;
   runtime->status_cache = mini->txncache;
@@ -256,6 +259,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   runtime->instr.current_idx       = 0;
   runtime->accounts.executable_cnt = 0;
   runtime->accounts.account_cnt    = 0;
+  fd_runtime_set_bundle_overlay( runtime, bundle_overlay );
   fd_memset( &runtime->log,     0, sizeof(runtime->log)     );
   fd_memset( &runtime->metrics, 0, sizeof(runtime->metrics) );
   fd_memset( &runtime->fuzz,    0, sizeof(runtime->fuzz)    );
@@ -286,6 +290,7 @@ fd_svm_mini_destroy( fd_svm_mini_t * mini ) {
 
   if( mini->vm ) fd_wksp_free_laddr( fd_vm_delete( fd_vm_leave( mini->vm ) ) );
   if( mini->runtime_stack ) fd_wksp_free_laddr( mini->runtime_stack );
+  if( mini->bundle_overlay ) fd_wksp_free_laddr( mini->bundle_overlay );
   if( mini->runtime ) fd_wksp_free_laddr( mini->runtime );
   if( mini->banks ) fd_wksp_free_laddr( mini->banks );
 
@@ -492,7 +497,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( mini->accdb_shmem_mem, mini->accdb_max_accounts, mini->accdb_max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 0, 42UL, mini->accdb_joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 42UL, mini->accdb_joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 
   /* Re-truncate memfd */

@@ -11,7 +11,9 @@
 #include "context/fd_exec_instr_ctx.h"
 #include "../fd_flamenco_base.h"
 #include "../accdb/fd_accdb.h"
+#include "../../util/fd_hash32.h"
 #include "../alpenglow/fd_alpenglow.h"
+#include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/pack/fd_microblock.h"
 
 /* The general structure for executing transactions in Firedancer can
@@ -70,6 +72,66 @@
    txn_out (not committable) --> fd_runtime_cancel_txn()
 */
 
+/* Leader-only bundle execution overlay: holds uncommitted mutated
+   account state across up to FD_PACK_MAX_TXN_PER_BUNDLE sequential
+   bundle members on execle so accdb stays strictly single-transaction
+   (<=MAX_TX_ACCOUNT_LOCKS).  Allocated only on bundle-capable execle
+   tiles (NULL on execrp and non-bundle execle tiles). */
+
+#define FD_BUNDLE_OVERLAY_ACCT_MAX  (FD_PACK_MAX_TXN_PER_BUNDLE * MAX_TX_ACCOUNT_LOCKS)
+#define FD_BUNDLE_OVERLAY_MAP_CNT   (1024UL)
+#define FD_BUNDLE_OVERLAY_MAP_EMPTY ((ushort)0xFFFFU)
+#define FD_BUNDLE_OVERLAY_DATA_SZ   (422UL<<20)
+
+FD_STATIC_ASSERT( FD_BUNDLE_OVERLAY_MAP_CNT>FD_BUNDLE_OVERLAY_ACCT_MAX &&
+                  !(FD_BUNDLE_OVERLAY_MAP_CNT & (FD_BUNDLE_OVERLAY_MAP_CNT-1UL)),
+                  bundle_overlay_map_pow2 );
+FD_STATIC_ASSERT( FD_BUNDLE_OVERLAY_DATA_SZ>=FD_PACK_MAX_TXN_PER_BUNDLE *
+                  ( FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT +
+                    FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN +
+                    MAX_TX_ACCOUNT_LOCKS * 64UL ),
+                  bundle_overlay_data_sz );
+
+struct fd_bundle_overlay_entry {
+  fd_pubkey_t pubkey;
+  ulong       lamports;
+  uchar       owner[ 32UL ];
+  int         executable;
+  int         pd_write;
+  ulong       data_len;
+  ulong       data_off;
+  ulong       data_cap;
+  uchar       stake_update;
+  uchar       vote_update;
+  uchar       last_writer_idx;
+};
+typedef struct fd_bundle_overlay_entry fd_bundle_overlay_entry_t;
+
+struct __attribute__((aligned(64))) fd_bundle_overlay {
+  /* Small per-bundle header reset via memset(..., offsetof(..., map)). */
+  int                 failed;
+  ulong               prepared_cnt;
+  ulong               ok_cnt;
+  ulong               commit_cnt;
+  ulong               cnt;          /* entries[0..cnt) in use */
+  ulong               buf_used;     /* bump cursor into buf[] */
+  fd_bank_t *         bank;
+  fd_txn_out_t *      txn_outs;     /* contiguous txn_outs[0..prepared_cnt) */
+  fd_txn_in_t const * commit_txn_ins[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  fd_txn_out_t *      last_txn_out; /* last executed member awaiting capture & release */
+  ulong               map_seed;     /* set lazily when cnt==0 */
+  ulong               diff_cnt      [ FD_PACK_MAX_TXN_PER_BUNDLE ];
+
+  /* Large tables/arena below are never bulk-zeroed on reset. */
+  ushort                               map    [ FD_BUNDLE_OVERLAY_MAP_CNT ];
+  fd_bundle_overlay_entry_t            entries[ FD_BUNDLE_OVERLAY_ACCT_MAX ];
+  fd_event_runtime_txn_account_diffs_t diffs  [ FD_PACK_MAX_TXN_PER_BUNDLE ][ MAX_TX_ACCOUNT_LOCKS ];
+  uchar                                buf    [ FD_BUNDLE_OVERLAY_DATA_SZ ] __attribute__((aligned(64)));
+};
+typedef struct fd_bundle_overlay fd_bundle_overlay_t;
+
+FD_STATIC_ASSERT( sizeof(fd_bundle_overlay_t)<=(424UL<<20), bundle_overlay_footprint );
+
 struct fd_runtime {
   fd_accdb_t *      accdb;
   fd_txncache_t *   status_cache;
@@ -98,20 +160,21 @@ struct fd_runtime {
 
   struct {
     /* fd_txn_out_t only stores pointers into this runtime-owned memory.
-       Bundle txns execute before any txn_out is committed/canceled, so
-       the whole bundle's accounts are kept opened (deduplicated) in
-       these flat arrays until commit/cancel. */
+       Every transaction (including individual bundle members) acquires
+       at most MAX_TX_ACCOUNT_LOCKS accounts from accdb at a time. */
 
     /* The executable accounts are derived from the accounts in the
        transaction and are used by the bpf loader program to validate
        the program data account. */
     ulong    executable_cnt;
-    fd_acc_t executable[ FD_PACK_MAX_TXN_PER_BUNDLE * MAX_TX_ACCOUNT_LOCKS ];
+    fd_acc_t executable[ MAX_TX_ACCOUNT_LOCKS ];
 
     ulong    account_cnt;
-    ulong    refcnt[ FD_PACK_MAX_TXN_PER_BUNDLE * MAX_TX_ACCOUNT_LOCKS ];
-    fd_acc_t account[ FD_PACK_MAX_TXN_PER_BUNDLE * MAX_TX_ACCOUNT_LOCKS ];
+    ulong    refcnt[ MAX_TX_ACCOUNT_LOCKS ];
+    fd_acc_t account[ MAX_TX_ACCOUNT_LOCKS ];
   } accounts;
+
+  fd_bundle_overlay_t * bundle; /* NULL on non-bundle tiles */
 
   struct {
     int                   enable_log_collector;
@@ -273,12 +336,7 @@ struct fd_txn_out {
        acquired for the transaction and 0 if they have not.  If the flag
        has been set, memory resources must be released. */
     int         is_setup;
-    /* is_bundle is set to 1 if this txn is part of a bundle.  For bundle
-       txns the accounts are acquired once for the whole bundle (see
-       fd_runtime_prepare_bundle_accounts) and released once via
-       fd_runtime_fini_bundle, so commit/cancel must NOT release
-       per-txn. */
-    int         is_bundle;
+    int         is_bundle; /* Part of a bundle (state carried via runtime->bundle). */
     ulong       cnt;
     fd_pubkey_t keys[ MAX_TX_ACCOUNT_LOCKS ];
     fd_acc_t *  account[ MAX_TX_ACCOUNT_LOCKS ];
@@ -474,13 +532,38 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
                        fd_txn_in_t const * txn_in,
                        fd_txn_out_t *      txn_out );
 
-/* fd_runtime_prepare_bundle_accounts is called before executing a
-   bundle.  It is responsible for acquiring the union of all accounts
-   referenced by all transactions in the bundle.  This is required
-   to make sure account acquisition does not get torn across tiles and
-   cause a resource acquisition deadlock.  On preparation failure, stores
-   the returned error in the failing member's err.txn_err; other members'
-   err.txn_err fields are unchanged. */
+/* Attach bundle overlay (or NULL).  Resets only the header before map[]
+   so demand-paged test workspaces do not fault buf[] until used. */
+
+static inline void
+fd_runtime_set_bundle_overlay( fd_runtime_t *        runtime,
+                               fd_bundle_overlay_t * overlay ) {
+  if( overlay ) fd_memset( overlay, 0, offsetof(fd_bundle_overlay_t, map) );
+  runtime->bundle = overlay;
+}
+
+static inline fd_bundle_overlay_entry_t *
+fd_runtime_bundle_overlay_find( fd_runtime_t *      runtime,
+                                fd_pubkey_t const * pubkey ) {
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  if( FD_LIKELY( !bundle || !bundle->cnt ) ) return NULL;
+  ulong mask = FD_BUNDLE_OVERLAY_MAP_CNT - 1UL;
+  ulong slot = fd_hash32( pubkey->uc, bundle->map_seed ) & mask;
+  for( ulong probe=0UL; probe<FD_BUNDLE_OVERLAY_MAP_CNT; probe++ ) {
+    ushort idx = bundle->map[ slot ];
+    if( idx==FD_BUNDLE_OVERLAY_MAP_EMPTY ) return NULL;
+    fd_bundle_overlay_entry_t * ent = &bundle->entries[ idx ];
+    if( FD_LIKELY( fd_pubkey_eq( &ent->pubkey, pubkey ) ) ) return ent;
+    slot = (slot + 1UL) & mask;
+  }
+  return NULL;
+}
+
+/* Reset the bundle overlay and validate each member's keys (incl. ALUTs)
+   and lock counts without acquiring from accdb.  Execute members in
+   order into txn_outs[0..txn_cnt-1] (account[] pointers stay valid only
+   until the next member runs or commit starts), then commit all in order
+   on full success or cancel and close with fd_runtime_fini_bundle. */
 
 int
 fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
@@ -489,41 +572,9 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
                                     fd_txn_out_t *      txn_outs,
                                     ulong               txn_cnt );
 
-/* Sets up txn_out's implicit loader v3 programdata list for conformant
-   loader semantics and loaded account data size accounting.  An
-   implicit loader v3 PD may either be bound against the shared bundle
-   account pool acquired by fd_runtime_prepare_bundle_accounts(), or be
-   probed against the current accdb fork, depending on its liveness and
-   declaration.
-
-   This must be called for every bundle transaction, at that
-   transaction's setup, and not once up front for the whole bundle.
-   Whether a pool account parses as UpgradeableLoaderState::Program, and
-   hence which programdata account the transaction implicitly loads, can
-   change during the bundle, because an earlier bundle transaction can
-   deploy a program.  Deriving the list up front would cause a bundle
-   transaction following an in-bundle deploy to charge nothing for the
-   implied programdata, where a replay of the same transactions would
-   charge 64+programdata length.  This must be called after
-   fd_executor_setup_accounts_for_txn_bundle() because it must observe
-   the zero-lamport reset, which causes an account to be zero length,
-   non-executable, and system-owned.
-
-   This only ever binds to accounts the once-per-bundle prepare()
-   already acquired, so it acquires nothing and cannot deadlock.
-   Returns FD_RUNTIME_EXECUTE_SUCCESS on success, or a txn error if the
-   binding could not be maintained, in which case the caller must not
-   commit the bundle. */
-
-int
-fd_runtime_setup_bundle_executables( fd_runtime_t * runtime,
-                                     fd_bank_t *    bank,
-                                     fd_txn_out_t * txn_out );
-
 /* fd_runtime_fini_bundle must be called unconditionally after
    attempting to execute a bundle regardless of success or failure.
-   Under the hood it is responsible for freeing any account references
-   that were acquired for the bundle. */
+   Releases any remaining accdb references and clears the overlay. */
 
 void
 fd_runtime_fini_bundle( fd_runtime_t * runtime );

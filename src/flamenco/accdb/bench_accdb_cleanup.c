@@ -68,7 +68,6 @@ bench_setup( ulong writes_per_slot ) {
                           BENCH_PARTITION_SZ,
                           BENCH_CACHE_FOOTPRINT,
                           BENCH_ACQUIRE_ACCT_MAX,
-                          0,
                           42UL,
                           2UL,
                           0UL ) );

@@ -95,7 +95,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong const writes_per_slot      = 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
-  ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max( 1 );
+  ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max();
   ulong cache_footprint = 0UL;
   for( ulong class_idx=0UL; class_idx<FD_ACCDB_CACHE_CLASS_CNT; class_idx++ ) {
     cache_footprint += fd_accdb_cache_class_min_reserved( acquire_acct_max, class_idx ) * fd_accdb_cache_slot_sz[ class_idx ];
@@ -137,7 +137,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, max_accounts, max_live_slots,
                           writes_per_slot, partition_cnt,
-                          partition_sz, cache_footprint, acquire_acct_max, 1, 42UL, 1UL, 0UL ) );
+                          partition_sz, cache_footprint, acquire_acct_max, 42UL, 1UL, 0UL ) );
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 0 ) );
   if( FD_UNLIKELY( !accdb ) ) goto bail1;
@@ -153,9 +153,12 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   runner->runtime = fd_wksp_alloc_laddr( wksp, alignof(fd_runtime_t), sizeof(fd_runtime_t), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime ) ) goto bail2;
+  runner->bundle_overlay = fd_wksp_alloc_laddr( wksp, alignof(fd_bundle_overlay_t), sizeof(fd_bundle_overlay_t), wksp_tag );
+  if( FD_UNLIKELY( !runner->bundle_overlay ) ) goto bail2;
   runner->runtime->accounts.executable_cnt = 0UL;
   runner->runtime->accounts.account_cnt    = 0UL;
   runner->runtime->sysvar_bank_seq         = 0UL;
+  fd_runtime_set_bundle_overlay( runner->runtime, runner->bundle_overlay );
   runner->runtime_stack = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(), fd_runtime_stack_footprint( 2048UL, 2048UL, 2048UL ), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime_stack ) ) goto bail2;
   if( FD_UNLIKELY( !fd_runtime_stack_join( fd_runtime_stack_new( runner->runtime_stack, 2048UL, 2048UL, 2048UL, 999UL ) ) ) ) goto bail2;
@@ -190,6 +193,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
 bail2:
   fd_wksp_free_laddr( runner->runtime_stack );
+  fd_wksp_free_laddr( runner->bundle_overlay );
   fd_wksp_free_laddr( runner->runtime );
   if( runner->spad ) fd_spad_delete( fd_spad_leave( runner->spad ) );
   if( shpcache     ) fd_progcache_shmem_delete( shpcache );
@@ -219,6 +223,7 @@ fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
   fd_wksp_free_laddr( scratch );
   fd_wksp_free_laddr( fd_progcache_shmem_delete( shpcache ) );
   fd_wksp_free_laddr( runner->runtime_stack );
+  fd_wksp_free_laddr( runner->bundle_overlay );
   fd_wksp_free_laddr( runner->runtime );
   fd_wksp_free_laddr( runner->accdb );
   fd_wksp_free_laddr( runner->accdb_shmem );

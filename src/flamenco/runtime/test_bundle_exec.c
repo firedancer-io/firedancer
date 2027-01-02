@@ -253,19 +253,12 @@ create_nonce_account_initialized( test_env_t *          env,
                        FD_SYSTEM_PROGRAM_NONCE_DLEN, nonce_data, &fd_solana_system_program_id );
 }
 
-/* bundle_acquire mirrors the production execle path: it acquires a whole
-   bundle's accounts in a single acquire_a/acquire_b pair before any txn
-   executes.  Bundle txns never acquire per-txn; each one binds to this
-   pre-acquired pool, so every account a bundle txn references must be in
-   the set prepared here.
-
-   The number of txn_outs prepared here must cover the number of bundle
-   txns that can execute against this pool.  These tests use a
-   representative txn whose accounts cover the bundle union, but still
-   prepare one txn_out per possible bundle txn so prepare-time per-txn
-   state (notably executable accounts) exists for each executed txn.
-   Must be paired with fd_runtime_fini_bundle after the
-   bundle's txns are committed or cancelled. */
+/* bundle_acquire mirrors the production execle path: it validates keys
+   and initializes the leader bundle overlay for txn_cnt members before
+   any member executes.  Each member then acquires per-txn against accdb
+   and carries writes through the overlay.  Must be paired with
+   fd_runtime_fini_bundle after the bundle's txns are committed or
+   cancelled. */
 
 static void
 bundle_acquire( test_env_t * env, fd_txn_p_t * representative_txn, ulong txn_cnt ) {
@@ -343,7 +336,7 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     bundle_acquire( env, &_repr, (txn_cnt) );                                                     \
   } while(0)
 
-  /* Shared reads remain read-only; a later writer upgrades the union.
+  /* Shared reads remain read-only; a later writer acquires writable.
      A requested-writable sysvar is still read-only after demotion. */
   {
     fd_txn_p_t perms_txn[2] = {0};
@@ -357,12 +350,21 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
       FD_TEST( fd_txn_parse( perms_txn[i].payload, sz, TXN( &perms_txn[i] ), NULL ) );
       perms_in[i].txn              = &perms_txn[i];
       perms_in[i].bundle.is_bundle = 1;
+      perms_in[i].bundle.prev_txn_cnt = i;
+      if( i ) perms_in[i].bundle.prev_txn_outs[0] = &env->txn_out[0];
     }
     FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, perms_in, env->txn_out, 2UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+    fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &perms_in[0], &env->txn_out[0] );
     FD_TEST( env->txn_out[0].accounts.account[2] && !env->txn_out[0].accounts.account[2]->_writable );
-    FD_TEST( env->txn_out[1].accounts.account[3] == env->txn_out[0].accounts.account[2] );
+    FD_TEST( env->txn_out[0].accounts.account[1] && !env->txn_out[0].accounts.account[1]->_writable );
+    fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &perms_in[1], &env->txn_out[1] );
     FD_TEST( env->txn_out[1].accounts.account[1] &&  env->txn_out[1].accounts.account[1]->_writable );
     FD_TEST( env->txn_out[1].accounts.account[2] && !env->txn_out[1].accounts.account[2]->_writable );
+    FD_TEST( env->txn_out[1].accounts.account[3] && !env->txn_out[1].accounts.account[3]->_writable );
+    for( ulong i=0UL; i<2UL; i++ ) {
+      env->txn_out[i].err.is_committable = 0;
+      fd_runtime_cancel_txn( env->runtime, NULL, NULL, &env->txn_out[i] );
+    }
     fd_runtime_fini_bundle( env->runtime );
   }
 
@@ -399,7 +401,6 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
   fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, &env->txn_out[1] );
   FD_TEST( env->txn_out[1].err.is_committable );
   FD_TEST( env->txn_out[1].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
-  FD_TEST( env->txn_out[1].accounts.account[1] == env->txn_out[0].accounts.account[1] );
   FD_TEST( env->txn_out[1].accounts.account[1]->lamports == 2000000UL );
 
   fd_runtime_commit_txn( env->runtime, env->bank, NULL, &env->txn_out[0] );
@@ -596,7 +597,7 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     FD_TEST( env->txn_out[0].accounts.account_acquired[1] == 1 ); /* owner of the ref */
     FD_TEST( env->txn_out[0].accounts.account[1]->lamports == 3000000UL );
 
-    /* tx1: target becomes writable, reuses the owner's account, writes it. */
+    /* tx1: target becomes writable, writes it. */
     serialize_bundle_txn( &txn_p, ro_keys, 2UL, 0UL );
     env->txn_in.txn                     = &txn_p;
     env->txn_in.bundle.prev_txn_cnt     = 1;
@@ -604,16 +605,11 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, &env->txn_out[1] );
     FD_TEST( env->txn_out[1].err.is_committable );
     FD_TEST( env->txn_out[1].accounts.is_writable[1] == 1 );
-    FD_TEST( env->txn_out[1].accounts.account[1] == env->txn_out[0].accounts.account[1] ); /* reused */
+    FD_TEST( env->txn_out[1].accounts.account[1]->lamports == 3000000UL );
     env->txn_out[1].accounts.account[1]->lamports = 4000000UL;
     env->txn_out[1].accounts.touched[ 1 ] = 1;
 
-    /* Ownership of the accdb ref must transfer to the writable reuser:
-       the writer now owns+commits the final state, while is_writable on
-       the read-only owner is left untouched (so per-account cost stays
-       correct). */
-    FD_TEST( env->txn_out[1].accounts.account_acquired[1] == 1 ); /* writer is now the owner */
-    FD_TEST( env->txn_out[0].accounts.account_acquired[1] == 0 ); /* prior owner released ownership */
+    FD_TEST( env->txn_out[1].accounts.account_acquired[1] == 1 );
     FD_TEST( env->txn_out[0].accounts.is_writable[1] == 0 );      /* still read-only for tx0 */
 
     fd_runtime_commit_txn( env->runtime, env->bank, NULL, &env->txn_out[0] );
@@ -670,10 +666,8 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     env->txn_in.bundle.prev_txn_outs[0] = &env->txn_out[0];
     fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, &env->txn_out[1] );
     FD_TEST( env->txn_out[1].err.is_committable );
-    FD_TEST( env->txn_out[1].accounts.account[1] == env->txn_out[0].accounts.account[1] ); /* reused */
+    FD_TEST( env->txn_out[1].accounts.account[1]->lamports == 5000000UL );
     FD_TEST( env->txn_out[1].accounts.account_acquired[1] == 1 );
-    FD_TEST( env->txn_out[0].accounts.account_acquired[1] == 0 );
-    FD_TEST( env->txn_out[1].accounts.touched[ 1 ]==1 ); /* inherited */
     FD_TEST( env->txn_out[0].accounts.touched[ 1 ]==1 ); /* kept */
 
     fd_runtime_commit_txn( env->runtime, env->bank, NULL, &env->txn_out[0] );
@@ -1247,14 +1241,10 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
       FD_TEST( env->txn_out[i].accounts.is_writable[1] );
     }
 
-    /* tx0 saw the stake account and queued stake_update; ownership and
-       the stake_update flag both moved to tx1 (cleared on tx0), so the
-       delegation update fires exactly once on the new owner.  tx1 then
-       drains the account to zero (closed). */
-    FD_TEST( env->txn_out[0].accounts.account_acquired[1] == 0 );
-    FD_TEST( env->txn_out[0].accounts.stake_update[1] == 0 ); /* moved away */
+    /* tx1 drains the stake account to zero (closed); flushing the
+       overlay must remove it from stake delegations once. */
     FD_TEST( env->txn_out[1].accounts.account_acquired[1] == 1 );
-    FD_TEST( env->txn_out[1].accounts.stake_update[1] );      /* carried onto new owner */
+    FD_TEST( env->txn_out[1].accounts.stake_update[1] );
     env->txn_out[1].accounts.account[1]->lamports   = 0UL;
     env->txn_out[1].accounts.account[1]->data_len   = 0UL;
     env->txn_out[1].accounts.touched[ 1 ] = 1;
@@ -1476,16 +1466,20 @@ test_cancel_bundle( fd_svm_mini_t * mini ) {
      Cancel every executed member, release once, and acquire it again. */
   for( ulong round=0UL; round<2UL; round++ ) {
     FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, ins, env->txn_out, 2UL )==FD_RUNTIME_EXECUTE_SUCCESS );
-    FD_TEST( env->runtime->accounts.account_cnt==3UL );
+    FD_TEST( !env->runtime->accounts.account_cnt );
     for( ulong i=0UL; i<2UL; i++ ) {
       fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &ins[i], &env->txn_out[i] );
       FD_TEST( env->txn_out[i].accounts.is_setup );
       FD_TEST( env->txn_out[i].accounts.is_bundle );
       FD_TEST( env->txn_out[i].err.is_committable );
       FD_TEST( env->txn_out[i].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+      if( i==0UL ) {
+        env->txn_out[0].accounts.account[0]->lamports = 900000UL;
+        env->txn_out[0].accounts.touched[ 0 ] = 1;
+      } else {
+        FD_TEST( env->txn_out[1].accounts.account[0]->lamports==900000UL - env->txn_out[1].details.execution_fee );
+      }
     }
-    FD_TEST( env->txn_out[0].accounts.account[0]==env->txn_out[1].accounts.account[0] );
-    env->txn_out[0].accounts.account[0]->lamports = 900000UL;
     for( ulong i=0UL; i<2UL; i++ ) {
       env->txn_out[i].err.is_committable = 0;
       fd_runtime_cancel_txn( env->runtime, NULL, NULL, &env->txn_out[i] );
@@ -1756,108 +1750,157 @@ test_invoked_program_writable( fd_svm_mini_t * mini,
   if( is_bundle ) fd_runtime_fini_bundle( env->runtime );
 }
 
-/* The accdb cache reserves for a limited number of accounts of the
-   largest class per acquire.  Prepare rejects a bundle that needs more
-   and leaves nothing acquired.  Declared accounts are counted before
-   acquiring, and undeclared programdata after. */
+static ulong
+txn_serialize_v1( uchar *             buf,
+                  fd_pubkey_t const * keys,
+                  ulong               key_cnt,
+                  ulong               dst_off,
+                  ulong               transfer_cnt,
+                  uint                cu_limit,
+                  fd_hash_t const *   blockhash,
+                  ulong               lamports,
+                  ulong               sig );
 
-#define TEST_LARGE_MAX (16UL)
-
-static void
-test_bundle_largest_class_limit( fd_svm_mini_t * mini ) {
-  setup_env( env, mini );
-  fd_accdb_t *       accdb  = env->runtime->accdb;
-  fd_accdb_fork_id_t parent = env->bank->parent_accdb_fork_id;
-  FD_TEST( fd_accdb_largest_class_acct_max( accdb )==TEST_LARGE_MAX );
-
-  static uchar big[ (1UL<<20)+1UL ];
-  fd_pubkey_t  payer   = { .ul[0]=1UL };
-  fd_pubkey_t  program = { .ul[0]=2UL };
-  fd_pubkey_t  pd      = { .ul[0]=3UL };
-  fd_pubkey_t  large[ TEST_LARGE_MAX+1UL ];
-  create_test_account( accdb, env->fork_id, &payer, 1000000UL, 0U, NULL, &fd_solana_system_program_id );
-  for( ulong i=0UL; i<=TEST_LARGE_MAX; i++ ) {
-    large[ i ] = (fd_pubkey_t){ .ul = { 0xb16UL, i+1UL } };
-    create_test_account( accdb, env->fork_id, &large[ i ], 1000000UL, (uint)sizeof(big), big, &fd_solana_system_program_id );
-  }
-
-  /* Program{ programdata_address = pd }, with a large pd on the parent */
-  fd_bpf_state_t state = { .discriminant = FD_BPF_STATE_PROGRAM, .inner.program.programdata_address = pd };
-  uchar program_data[ SIZE_OF_PROGRAM ];
-  ulong out_sz = 0UL;
-  FD_TEST( !fd_bpf_state_encode( &state, program_data, sizeof(program_data), &out_sz ) );
-  create_test_account( accdb, env->fork_id, &program, 1000000UL, (uint)sizeof(program_data), program_data, &fd_solana_bpf_loader_upgradeable_program_id );
-  create_test_account( accdb, parent,       &pd,      1000000UL, (uint)sizeof(big),          big,          &fd_solana_bpf_loader_upgradeable_program_id );
-
-  fd_signature_t signature = {0};
-  fd_hash_t      blockhash;
-  fd_memset( blockhash.uc, 0xAB, sizeof(blockhash) );
-
-  /* Each case is a two transaction bundle.  The transactions declare
-     large[ lo0, hi0 ) and large[ lo1, hi1 ), and the second one may
-     also declare the program (but not its pd). */
-  struct {
-    ulong lo0, hi0;
-    ulong lo1, hi1;
-    int   has_program;
-    ulong large_cnt;   /* distinct large accounts declared */
-    int   err;
-    ulong err_idx;     /* the member that takes the bundle over the limit */
-  } const cases[] = {
-    { 0UL,  8UL,  8UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS,                                0UL },
-    { 0UL,  8UL,  8UL, 17UL, 0, 17UL, FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED, 1UL },
-    { 0UL, 17UL,  0UL,  1UL, 0, 17UL, FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED, 0UL },
-    { 0UL, 12UL,  4UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS,                                0UL }, /* shared accounts count once */
-    { 0UL,  8UL,  8UL, 15UL, 1, 15UL, FD_RUNTIME_EXECUTE_SUCCESS,                                0UL }, /* 15 + pd */
-    { 0UL,  8UL,  8UL, 16UL, 1, 16UL, FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED, 1UL }, /* 16 + pd */
-    { 0UL,  8UL,  8UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS,                                0UL }, /* everything was given back */
-  };
-
-  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
-    fd_pubkey_t keys[2][ TEST_LARGE_MAX+3UL ];
-    ulong       key_cnt[2] = { 0UL, 0UL };
-    keys[0][ key_cnt[0]++ ] = payer;
-    keys[1][ key_cnt[1]++ ] = payer;
-    for( ulong i=cases[c].lo0; i<cases[c].hi0; i++ ) keys[0][ key_cnt[0]++ ] = large[ i ];
-    for( ulong i=cases[c].lo1; i<cases[c].hi1; i++ ) keys[1][ key_cnt[1]++ ] = large[ i ];
-    if( cases[c].has_program ) keys[1][ key_cnt[1]++ ] = program;
-
-    fd_txn_p_t  txn[2] = {0};
-    fd_txn_in_t in [2] = {0};
-    for( ulong i=0UL; i<2UL; i++ ) {
-      ulong sz = txn_serialize( txn[i].payload, 1UL, &signature, 1UL, 0UL, key_cnt[i]-1UL, key_cnt[i], keys[i], &blockhash );
-      txn[i].payload_sz = (ushort)sz;
-      FD_TEST( fd_txn_parse( txn[i].payload, sz, TXN( &txn[i] ), NULL ) );
-      in[i].txn              = &txn[i];
-      in[i].bundle.is_bundle = 1;
-      env->txn_out[i].err.txn_err = FD_RUNTIME_EXECUTE_SUCCESS;
-    }
-
-    int err = fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, in, env->txn_out, 2UL );
-    FD_TEST( err==cases[c].err );
-    for( ulong i=0UL; i<2UL; i++ ) {
-      FD_TEST( env->txn_out[i].err.txn_err==( i==cases[c].err_idx ? cases[c].err : FD_RUNTIME_EXECUTE_SUCCESS ) );
-    }
-    if( err==FD_RUNTIME_EXECUTE_SUCCESS ) {
-      FD_TEST( env->runtime->accounts.account_cnt==1UL+cases[c].large_cnt+(ulong)cases[c].has_program );
-      FD_TEST( env->runtime->accounts.executable_cnt==(ulong)cases[c].has_program );
-      fd_runtime_fini_bundle( env->runtime );
-    }
-    FD_TEST( !env->runtime->accounts.account_cnt );
-    FD_TEST( !env->runtime->accounts.executable_cnt );
-  }
-
-  FD_LOG_NOTICE(( "test bundle largest class limit... ok" ));
+static ulong
+read_lamports( test_env_t * env, fd_pubkey_t const * pk ) {
+  fd_acc_t acc = fd_accdb_read_one( env->runtime->accdb, env->fork_id, pk->uc );
+  ulong    lam = acc.lamports;
+  fd_accdb_unread_one( env->runtime->accdb, &acc );
+  return lam;
 }
 
-/* txn_serialize_v1 writes a V1 transaction with one signer and key_cnt
-   writable accounts.  keys[1] is the system program.  Its only
-   instruction transfers lamports from keys[0] to the last key. */
+/* test_bundle_overlay_wide_and_rollback verifies that a 5-transaction
+   bundle touching >MAX_TX_ACCOUNT_LOCKS distinct writable accounts
+   executes against single-transaction accdb via the leader overlay:
+   1. Cross-member carry + chunked overlay flush commit cleanly and
+      produce the exact same bank LtHash as sequential execution.
+   2. A late failure rolls back all overlay mutations with zero changes
+      to accdb or bank LtHash. */
+
+static void
+test_bundle_overlay_wide_and_rollback( fd_svm_mini_t * mini ) {
+  ulong const per_txn_dsts = 40UL; /* 5 * 40 = 200 > MAX_TX_ACCOUNT_LOCKS (128) */
+  ulong const total_dsts   = FD_PACK_MAX_TXN_PER_BUNDLE * per_txn_dsts;
+  ulong const xfer_amt     = 1000000UL;
+  ulong const start_bal    = 1000000000UL;
+
+  fd_pubkey_t system = {0};
+  fd_pubkey_t payer  = { .ul = { 0xB100UL, 1UL } };
+  fd_pubkey_t relay  = { .ul = { 0xB100UL, 2UL } };
+  static fd_pubkey_t dsts[ FD_PACK_MAX_TXN_PER_BUNDLE * 40UL ];
+  for( ulong i=0UL; i<total_dsts; i++ ) {
+    dsts[ i ] = (fd_pubkey_t){ .ul = { 0xB200UL, i+1UL } };
+  }
+
+  fd_hash_t blockhash;
+  fd_memset( blockhash.uc, 0xAB, FD_HASH_FOOTPRINT );
+
+  static fd_txn_p_t txns[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  fd_txn_in_t       bundle_in[ FD_PACK_MAX_TXN_PER_BUNDLE ] = {0};
+  for( ulong t=0UL; t<FD_PACK_MAX_TXN_PER_BUNDLE; t++ ) {
+    fd_pubkey_t keys[ 3UL + 40UL ];
+    keys[ 0 ] = payer;
+    keys[ 1 ] = system;
+    keys[ 2 ] = relay; /* touched by every member to test repeated overlay carry */
+    for( ulong j=0UL; j<per_txn_dsts; j++ ) keys[ 3UL+j ] = dsts[ t*per_txn_dsts + j ];
+
+    fd_memset( &txns[ t ], 0, sizeof(txns[ t ]) );
+    ulong sz = txn_serialize_v1( txns[ t ].payload, keys, 3UL+per_txn_dsts, 2UL,
+                                 1UL+per_txn_dsts, 200000U, &blockhash, xfer_amt, 0x100UL+t );
+    FD_TEST( sz<=FD_TXN_MTU );
+    txns[ t ].payload_sz = (ushort)sz;
+    FD_TEST( fd_txn_parse( txns[ t ].payload, sz, TXN( &txns[ t ] ), NULL ) );
+
+    bundle_in[ t ].txn                 = &txns[ t ];
+    bundle_in[ t ].bundle.is_bundle    = 1;
+    bundle_in[ t ].bundle.prev_txn_cnt = t;
+    for( ulong j=0UL; j<t; j++ ) bundle_in[ t ].bundle.prev_txn_outs[ j ] = &env->txn_out[ j ];
+  }
+
+  /* Run 1: sequential non-bundle baseline to capture reference LtHash. */
+  fd_lthash_value_t seq_lthash;
+  {
+    setup_env( env, mini );
+    env->bank->f.features.enable_tx_v1 = 0UL;
+    create_test_account( env->runtime->accdb, env->fork_id, &payer, start_bal, 0U, NULL, &system );
+
+    for( ulong t=0UL; t<FD_PACK_MAX_TXN_PER_BUNDLE; t++ ) {
+      fd_txn_in_t    in[1] = { { .txn = &txns[ t ] } };
+      fd_txn_out_t * out   = &env->txn_out[ 0 ];
+      fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, in, out );
+      FD_TEST( out->err.is_committable && out->err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+      fd_runtime_commit_txn( env->runtime, env->bank, in, out );
+    }
+    seq_lthash = env->bank->f.lthash;
+  }
+
+  /* Run 2: bundle execution (>128 distinct touched accounts in overlay). */
+  {
+    setup_env( env, mini );
+    env->bank->f.features.enable_tx_v1 = 0UL;
+    create_test_account( env->runtime->accdb, env->fork_id, &payer, start_bal, 0U, NULL, &system );
+
+    FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, bundle_in, env->txn_out, FD_PACK_MAX_TXN_PER_BUNDLE )==FD_RUNTIME_EXECUTE_SUCCESS );
+    for( ulong t=0UL; t<FD_PACK_MAX_TXN_PER_BUNDLE; t++ ) {
+      fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &bundle_in[ t ], &env->txn_out[ t ] );
+      FD_TEST( env->txn_out[ t ].err.is_committable && env->txn_out[ t ].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+    }
+    for( ulong t=0UL; t<FD_PACK_MAX_TXN_PER_BUNDLE; t++ ) {
+      fd_runtime_commit_txn( env->runtime, env->bank, &bundle_in[ t ], &env->txn_out[ t ] );
+    }
+    fd_runtime_fini_bundle( env->runtime );
+
+    FD_TEST( !memcmp( &env->bank->f.lthash, &seq_lthash, sizeof(fd_lthash_value_t) ) );
+    FD_TEST( read_lamports( env, &relay )==FD_PACK_MAX_TXN_PER_BUNDLE*xfer_amt );
+    for( ulong i=0UL; i<total_dsts; i++ ) FD_TEST( read_lamports( env, &dsts[ i ] )==xfer_amt );
+  }
+
+  /* Run 3: rollback when member 4 runs out of funds after 162 accounts
+     were mutated in the overlay by members 0..3. */
+  {
+    setup_env( env, mini );
+    env->bank->f.features.enable_tx_v1 = 0UL;
+    /* Enough for members 0..3 (4 * 41 * 1M = 164M + fees), not member 4. */
+    ulong tight_bal = 170000000UL;
+    create_test_account( env->runtime->accdb, env->fork_id, &payer, tight_bal, 0U, NULL, &system );
+    fd_lthash_value_t pre_lthash = env->bank->f.lthash;
+
+    FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, bundle_in, env->txn_out, FD_PACK_MAX_TXN_PER_BUNDLE )==FD_RUNTIME_EXECUTE_SUCCESS );
+    ulong executed = 0UL;
+    for( ulong t=0UL; t<FD_PACK_MAX_TXN_PER_BUNDLE; t++ ) {
+      fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &bundle_in[ t ], &env->txn_out[ t ] );
+      executed++;
+      if( !env->txn_out[ t ].err.is_committable || env->txn_out[ t ].err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS ) break;
+    }
+    FD_TEST( executed==FD_PACK_MAX_TXN_PER_BUNDLE );
+    FD_TEST( env->txn_out[ FD_PACK_MAX_TXN_PER_BUNDLE-1UL ].err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS );
+
+    for( ulong t=0UL; t<executed; t++ ) {
+      env->txn_out[ t ].err.is_committable = 0;
+      fd_runtime_cancel_txn( env->runtime, env->bank, &bundle_in[ t ], &env->txn_out[ t ] );
+    }
+    fd_runtime_fini_bundle( env->runtime );
+
+    FD_TEST( !memcmp( &env->bank->f.lthash, &pre_lthash, sizeof(fd_lthash_value_t) ) );
+    FD_TEST( read_lamports( env, &payer )==tight_bal );
+    FD_TEST( read_lamports( env, &relay )==0UL );
+    for( ulong i=0UL; i<total_dsts; i++ ) FD_TEST( read_lamports( env, &dsts[ i ] )==0UL );
+  }
+
+  FD_LOG_NOTICE(( "test bundle overlay wide and rollback... ok" ));
+}
+
+/* txn_serialize_v1 writes a V1 transaction with one signer (keys[0] =
+   payer), system program at keys[1], and transfer_cnt System::Transfer
+   instructions from keys[0] to keys[dst_off + i]. */
 
 static ulong
 txn_serialize_v1( uchar *             buf,
                   fd_pubkey_t const * keys,
                   ulong               key_cnt,
+                  ulong               dst_off,
+                  ulong               transfer_cnt,
+                  uint                cu_limit,
                   fd_hash_t const *   blockhash,
                   ulong               lamports,
                   ulong               sig ) {
@@ -1868,18 +1911,22 @@ txn_serialize_v1( uchar *             buf,
   *p++ = (uchar)0;                                        /* readonly unsigned */
   FD_STORE( uint, p, 0xCU );              p += 4UL;       /* config mask: CU limit, loaded data limit */
   fd_memcpy( p, blockhash, 32UL );        p += 32UL;
-  *p++ = (uchar)1;                                        /* instructions */
+  *p++ = (uchar)transfer_cnt;                             /* instructions */
   *p++ = (uchar)key_cnt;
   fd_memcpy( p, keys, 32UL*key_cnt );     p += 32UL*key_cnt;
-  FD_STORE( uint, p, 1000U );             p += 4UL;       /* CU limit */
+  FD_STORE( uint, p, cu_limit );          p += 4UL;       /* CU limit */
   FD_STORE( uint, p, 32768U );            p += 4UL;       /* loaded data limit */
-  *p++ = (uchar)1;                                        /* program id index */
-  *p++ = (uchar)2;                                        /* instruction accounts */
-  FD_STORE( ushort, p, (ushort)12 );      p += 2UL;       /* instruction data size */
-  *p++ = (uchar)0;
-  *p++ = (uchar)(key_cnt-1UL);
-  FD_STORE( uint,  p, (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER ); p += 4UL;
-  FD_STORE( ulong, p, lamports );         p += 8UL;
+  for( ulong i=0UL; i<transfer_cnt; i++ ) {
+    *p++ = (uchar)1;                                      /* program id index */
+    *p++ = (uchar)2;                                      /* instruction accounts */
+    FD_STORE( ushort, p, (ushort)12 );    p += 2UL;       /* instruction data size */
+  }
+  for( ulong i=0UL; i<transfer_cnt; i++ ) {
+    *p++ = (uchar)0;
+    *p++ = (uchar)(dst_off+i);
+    FD_STORE( uint,  p, (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER ); p += 4UL;
+    FD_STORE( ulong, p, lamports );       p += 8UL;
+  }
   fd_memset( p, 0, 64UL );
   FD_STORE( ulong, p, sig );              p += 64UL;
   return (ulong)(p-buf);
@@ -1921,7 +1968,7 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
     FD_TEST( fd_runtime_v1_account_lock_limit( env->bank )==( cases[c].feature_128==FD_FEATURE_DISABLED ? MAX_TX_ACCOUNT_LOCKS_V1_96 : MAX_TX_ACCOUNT_LOCKS ) );
 
     fd_memset( txnp, 0, sizeof(txnp) );
-    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports, c+1UL );
+    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, cases[c].cnt-1UL, 1UL, 1000U, &blockhash, lamports, c+1UL );
     FD_TEST( sz<=FD_TXN_MTU );
     txnp->payload_sz = (ushort)sz;
     FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
@@ -1946,10 +1993,104 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
 
     /* The transfer credits the last account only if the transaction
        committed. */
-    fd_acc_t dst = fd_accdb_read_one( env->runtime->accdb, env->fork_id, keys[ cases[c].cnt-1UL ].uc );
-    FD_TEST( dst.lamports==( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ? lamports : 0UL ) );
-    fd_accdb_unread_one( env->runtime->accdb, &dst );
+    FD_TEST( read_lamports( env, &keys[ cases[c].cnt-1UL ] )==( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ? lamports : 0UL ) );
   }
+}
+
+static fd_event_runtime_txn_account_diffs_t const *
+find_bundle_diff( fd_bundle_overlay_t const * bundle,
+                  ulong                       member_idx,
+                  fd_pubkey_t const *         pk ) {
+  for( ulong k=0UL; k<bundle->diff_cnt[ member_idx ]; k++ ) {
+    fd_event_runtime_txn_account_diffs_t const * d = &bundle->diffs[ member_idx ][ k ];
+    if( !memcmp( d->pubkey, pk->uc, 32UL ) ) return d;
+  }
+  return NULL;
+}
+
+/* Verify per-member runtime diff capture for bundles when
+   report_runtime_diffs is enabled:
+   1. A round-trip balance change (100 -> 110 -> 100 across two members)
+      records both transitions (100->110 on member 0, 110->100 on member 1).
+   2. Draining a data-bearing account to 0 lamports records a normalized
+      post-state (lamports=0, data_sz=0, owner=0, is_executable=0) and
+      emits no spurious diff on a later member that leaves it untouched. */
+
+static void
+test_bundle_runtime_diffs( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+  mini->banks->report_runtime_diffs = 1;
+
+  fd_pubkey_t system    = fd_solana_system_program_id;
+  fd_pubkey_t prog_own  = { .ul = { 0xD1FF0001UL } };
+  fd_pubkey_t payer     = { .ul = { 0xD1FF0002UL } };
+  fd_pubkey_t bounce    = { .ul = { 0xD1FF0003UL } };
+  fd_pubkey_t drain     = { .ul = { 0xD1FF0004UL } };
+  fd_pubkey_t filler    = { .ul = { 0xD1FF0005UL } };
+  uchar       dbytes[16]; fd_memset( dbytes, 0x5A, sizeof(dbytes) );
+
+  create_test_account( env->runtime->accdb, env->fork_id, &payer,  10000000UL, 0U,             NULL,   &system   );
+  create_test_account( env->runtime->accdb, env->fork_id, &bounce,      100UL, 0U,             NULL,   &system   );
+  create_test_account( env->runtime->accdb, env->fork_id, &drain,    500000UL, sizeof(dbytes), dbytes, &prog_own );
+
+  fd_signature_t sig     = {0};
+  fd_hash_t      bh;     fd_memset( bh.uc, 0xAB, sizeof(bh) );
+  fd_pubkey_t    keys[4] = { payer, bounce, drain, filler };
+  fd_txn_p_t     txns[2] = {0};
+  fd_txn_in_t    ins [2] = {0};
+  for( ulong i=0UL; i<2UL; i++ ) {
+    sig.uc[0] = (uchar)(i+1UL);
+    ulong sz = txn_serialize( txns[i].payload, 1UL, &sig, 1UL, 0UL, i, 3UL+i, keys, &bh );
+    txns[i].payload_sz = (ushort)sz;
+    FD_TEST( fd_txn_parse( txns[i].payload, sz, TXN( &txns[i] ), NULL ) );
+    ins[i].txn                 = &txns[i];
+    ins[i].bundle.is_bundle    = 1;
+    ins[i].bundle.prev_txn_cnt = i;
+    if( i ) ins[i].bundle.prev_txn_outs[0] = &env->txn_out[0];
+  }
+
+  FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, ins, env->txn_out, 2UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+
+  /* Member 0: bounce 100 -> 110; drain -> 0 lamports (unnormalized in acc). */
+  fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &ins[0], &env->txn_out[0] );
+  FD_TEST( env->txn_out[0].err.is_committable && env->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  env->txn_out[0].accounts.account[1]->lamports   = 110UL;
+  env->txn_out[0].accounts.touched[1]             = 1;
+  env->txn_out[0].accounts.account[2]->lamports   = 0UL;
+  env->txn_out[0].accounts.account[2]->executable = 1; /* must be normalized to 0 */
+  env->txn_out[0].accounts.touched[2]             = 1;
+
+  /* Member 1: bounce 110 -> 100 (back to pre-bundle balance); drain untouched. */
+  fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &ins[1], &env->txn_out[1] );
+  FD_TEST( env->txn_out[1].err.is_committable && env->txn_out[1].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->txn_out[1].accounts.account[1]->lamports==110UL );
+  env->txn_out[1].accounts.account[1]->lamports = 100UL;
+  env->txn_out[1].accounts.touched[1]           = 1;
+
+  /* First commit captures member 1's diff before flushing overlay. */
+  fd_runtime_commit_txn( env->runtime, env->bank, &ins[0], &env->txn_out[0] );
+
+  uchar zero_owner[32] = {0};
+  fd_event_runtime_txn_account_diffs_t const * d;
+
+  d = find_bundle_diff( env->runtime->bundle, 0UL, &bounce );
+  FD_TEST( d && d->prev_lamports==100UL && d->lamports==110UL );
+
+  d = find_bundle_diff( env->runtime->bundle, 0UL, &drain );
+  FD_TEST( d && d->prev_lamports==500000UL && d->lamports==0UL );
+  FD_TEST( d->prev_data_sz==sizeof(dbytes) && d->data_sz==0UL );
+  FD_TEST( !memcmp( d->prev_owner, prog_own.uc, 32UL ) );
+  FD_TEST( !memcmp( d->owner, zero_owner, 32UL ) && !d->is_executable );
+
+  d = find_bundle_diff( env->runtime->bundle, 1UL, &bounce );
+  FD_TEST( d && d->prev_lamports==110UL && d->lamports==100UL );
+  FD_TEST( !find_bundle_diff( env->runtime->bundle, 1UL, &drain ) );
+
+  fd_runtime_commit_txn( env->runtime, env->bank, &ins[1], &env->txn_out[1] );
+  fd_runtime_fini_bundle( env->runtime );
+  mini->banks->report_runtime_diffs = 0;
+
+  FD_LOG_NOTICE(( "test bundle runtime diffs... ok" ));
 }
 
 int
@@ -1957,8 +2098,7 @@ main( int     argc,
       char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
-  /* A small largest class limit for test_bundle_largest_class_limit */
-  limits->accdb_acquire_acct_max = TEST_LARGE_MAX/2UL;
+  limits->max_accounts = 1024UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
   test_execute_bundles( mini );
@@ -1968,7 +2108,8 @@ main( int     argc,
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
   test_v1_wide_txn( mini );
-  test_bundle_largest_class_limit( mini );
+  test_bundle_overlay_wide_and_rollback( mini );
+  test_bundle_runtime_diffs( mini );
   for( int i=0; i<4; i++ ) test_invoked_program_writable( mini, i&1, i>>1 );
 
   FD_LOG_NOTICE(( "pass" ));

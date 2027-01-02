@@ -128,9 +128,32 @@ fd_event_exec_err_kind_from_exec_err_kind( int kind ) {
   }
 }
 
+/* Append a single writable-account diff to out_diffs[*diff_cnt] if the
+   account's post-state in txn_out->accounts.account[ acct_idx ] differs
+   from the supplied pre-state. */
+
+void
+fd_event_runtime_txn_diff_append( fd_event_runtime_txn_account_diffs_t * out_diffs,
+                                  ulong *                                diff_cnt,
+                                  fd_txn_out_t const *                   txn_out,
+                                  ulong                                  acct_idx,
+                                  ulong                                  prev_lamports,
+                                  int                                    prev_executable,
+                                  ulong                                  prev_data_len,
+                                  uchar const *                          prev_owner,
+                                  uchar const *                          prev_data );
+
 /* Build a runtime_txn event from (txn_in, txn_out, bank) and publish
    it on the calling tile's event link.  No-op when the tile has no
-   event link. */
+   event link.  When opt_diffs is non-NULL, uses the pre-captured diffs
+   instead of inspecting txn_out->accounts.account[]. */
+
+void
+fd_event_runtime_txn_emit_with_diffs( fd_txn_in_t  const *                         txn_in,
+                                      fd_txn_out_t const *                         txn_out,
+                                      fd_bank_t    const *                         bank,
+                                      fd_event_runtime_txn_account_diffs_t const * opt_diffs,
+                                      ulong                                        opt_diffs_cnt );
 
 void
 fd_event_runtime_txn_emit( fd_txn_in_t  const * txn_in,

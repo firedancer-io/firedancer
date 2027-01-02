@@ -541,14 +541,6 @@ struct fd_accdb_shmem_private {
      fragmentation threshold during the load. */
   int snapshot_loading;
 
-  /* Set at construction (fd_accdb_shmem_new) when this validator
-     supports bundles.  A bundle coalesces up to
-     FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions into one acquire, so when
-     set, fd_accdb_acquire_inner permits pubkeys_cnt up to
-     FD_ACCDB_MAX_ACQUIRE_CNT instead of the single-transaction limit
-     FD_ACCDB_MAX_TX_ACCOUNT_LOCKS. */
-  int bundle_enabled;
-
   /* Per-class CLOCK sweep position.  Atomically incremented by
      eviction scans (modulo cache_class_max[c]).  Each element is on
      its own cacheline to avoid false sharing between classes. */

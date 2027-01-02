@@ -45,22 +45,20 @@
 
 /* Maximum accounts a single acquire may request.
    FD_ACCDB_MAX_TX_ACCOUNT_LOCKS mirrors the mainnet per-transaction
-   account-lock limit.  FD_ACCDB_MAX_TXN_PER_ACQUIRE mirrors
-   FD_PACK_MAX_TXN_PER_BUNDLE, a bundle coalesces up to that many
-   transactions into one acquire. */
+   account-lock limit.  Bundles execute one transaction at a time via a
+   leader-only overlay in fd_runtime_t, so accdb only ever acquires for
+   a single transaction. */
 #define FD_ACCDB_MAX_TX_ACCOUNT_LOCKS (MAX_TX_ACCOUNT_LOCKS)
-#define FD_ACCDB_MAX_TXN_PER_ACQUIRE  (5UL)
-#define FD_ACCDB_MAX_ACQUIRE_CNT      (FD_ACCDB_MAX_TXN_PER_ACQUIRE*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
+#define FD_ACCDB_MAX_ACQUIRE_CNT      (FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 
 /* acquire_acct_max is the number of accounts per acquire that the
    cache is sized for.  It determines the minimum number of slots
-   reserved per class so a worst-case batch of transactions can always
-   execute fully in-memory.
+   reserved per class so a worst-case transaction can always execute
+   fully in-memory.
 
    The floor is driven by the per-class peak that fd_accdb_acquire_a can
-   atomically increment for the simultaneously live transactions (a
-   bundle of up to 5).  Per pubkey, per class, the acquire reservation
-   can add up to:
+   atomically increment for one transaction.  Per pubkey, per class, the
+   acquire reservation can add up to:
      +1 for the existing account's own size class (cache read line)
      +1 for the writable staging buffer (added to the largest class)
      +1 for the unknown-programdata placeholder (added to EVERY class,
@@ -71,42 +69,11 @@
 
    So worst case (all 128 writable + existing in the same class) gives
    128 * (1+1+1) = 384 slots in the largest class and 128 * (1+1) = 256
-   slots in any other class per transaction.
-
-   A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
-   writable +1 in the largest class).  Unfortunately
-   - The bundle path acquires every deduped pubkey writable.
-   - We do NOT subtract for a read-only program.  A transaction is free
-     to declare a program as writable.  The writability is demoted
-     unless BPFUpgradeableLoader is present.  That said,
-     BPFUpgradeableLoader is one of the ones that gets demoted.  So if
-     demotion logic happens before acquire (which it is for the
-     non-bundle path), we'd have at least one read-only account.
-     Nonetheless, a transaction with zero instructions is valid, so
-     there need not be an invoked program at all.
-   - We do NOT subtract for the fee payer cannot-be-programdata
-     constraint: the fee payer is still writable and still receives the
-     placeholder reservation at (3) — only an acquire_a code change
-     could exploit that.  Likewise, the read-only program likely lives
-     in a BPF size class (class 3+), but we do not assume which class:
-     we just deduct the writable (2) contribution that any read-only
-     pubkey can never provide.)
-
-   With bundles, the largest class needs fewer than that, because a
-   bundle transaction can load at most 64 MiB of account data.  See
-   fd_accdb_cache_largest_class_acct_max.
-
-   To summarize:
-
-   Bundles disabled: 2 * 128 =  256 slots/class, 384 in the largest (worst case single transaction)
-   Bundles enabled:  5 * 256 = 1280 slots/class, 955 in the largest (worst case 5-transaction bundle)
-
-   The above works out to ~4.04 GiB minimum cache budget for bundles
-   disabled, and ~10.79 GiB minimum cache budget for bundles enabled. */
+   slots in any other class (~4.04 GiB minimum cache budget). */
 
 FD_FN_CONST static inline ulong
-fd_accdb_cache_acquire_acct_max( int bundle_enabled ) {
-  return bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
+fd_accdb_cache_acquire_acct_max( void ) {
+  return FD_ACCDB_MAX_ACQUIRE_CNT;
 }
 
 static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
@@ -120,48 +87,16 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
   10485760UL+FD_ACCDB_CACHE_META_SZ, /* class 7: 1M-10 MiB   */
 };
 
-#define FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT (64UL<<20)
-
-/* fd_accdb_cache_largest_class_acct_max returns the most read lines and
-   programdata placeholders one acquire can need in the largest class,
-   given acquire_acct_max.  A bundle transaction can load at most
-   FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT bytes of account data,
-   programdata included, which is 63 accounts of over 1 MiB (315 for a
-   bundle of 5 transactions).  We don't check this limit before the
-   accounts-db cache acquires for normal, non-bundle transactions, to
-   keep the executor code paths simple. */
-
-FD_FN_CONST static inline ulong
-fd_accdb_cache_largest_class_acct_max( ulong acquire_acct_max ) {
-  /* Calculate the size of the smallest account in the largest cache
-     class. This is the smallest account size that is allocated to the
-     largest cache class (so 1MiB + 1) - excluding the meta header. */
-  ulong large_sz_min    = fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT-2UL ]-FD_ACCDB_CACHE_META_SZ+1UL;
-  /* The account loaded data size limit is per transaction, and a
-     bundle has up to FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions. */
-  ulong bundle_max      = FD_ACCDB_MAX_TXN_PER_ACQUIRE*(FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT/large_sz_min);
-  /* We only limit bundle transactions to the account loaded data size
-     limit, to keep the executor code simple. */
-  ulong txn_max         = 2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
-  /* Work out what the limiting factor is: the account lock limit, or
-     the loaded account data size limit. */
-  return fd_ulong_min( 2UL*acquire_acct_max, fd_ulong_max( bundle_max, txn_max ) );
-}
-
 /* fd_accdb_cache_class_min_reserved returns the minimum number of
-   slots reserved for class c, given acquire_acct_max. All classes apart
-   from the largest class need to have at least 2 slots per account.
-   The largest class needs fd_accdb_cache_largest_class_acct_max
-   slots, and also a staging slot per account. */
+   slots reserved for class c, given acquire_acct_max.  Every class
+   needs at least 2 slots per account (read + programdata placeholder),
+   and the largest class also needs 1 staging slot per account. */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_class_min_reserved( ulong acquire_acct_max,
                                    ulong c ) {
   ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, acquire_acct_max, 0UL );
-  ulong load_slots    = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL,
-                                     fd_accdb_cache_largest_class_acct_max( acquire_acct_max ),
-                                     2UL*acquire_acct_max );
-  return load_slots + staging_slots;
+  return 2UL*acquire_acct_max + staging_slots;
 }
 
 /* fd_accdb_cache_class_cnt computes the number of slots to allocate for

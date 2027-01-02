@@ -53,7 +53,7 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
                           TEST_SYSVAR_PARTITION_CNT,
                           TEST_SYSVAR_PARTITION_SZ,
                           TEST_SYSVAR_CACHE_FOOTPRINT,
-                          TEST_SYSVAR_ACQUIRE_ACCT_MAX, 0, 42UL, 1UL, 0UL ) );
+                          TEST_SYSVAR_ACQUIRE_ACCT_MAX, 42UL, 1UL, 0UL ) );
   FD_TEST( shmem );
 
   ulong join_fp = fd_accdb_footprint( TEST_SYSVAR_MAX_LIVE_SLOTS, 0 );

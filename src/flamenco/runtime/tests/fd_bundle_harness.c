@@ -192,10 +192,10 @@ fd_solfuzz_bundle_execute( fd_solfuzz_runner_t *                 runner,
   ulong                ran_cnt      = 0UL;
   int                  saw_exec_err = 0;
 
-  /* Set up every txn_in up-front.  For bundles, acquire all of the
-     bundle's accounts in a single acquire_a/acquire_b pair before any
-     txn executes; each txn then binds to this shared pool, which is
-     released once after the bundle is committed or cancelled. */
+  /* Set up every txn_in up-front.  For bundles, validate keys and
+     initialize the leader overlay up-front; each member acquires
+     per-txn against accdb and carries writes through the overlay,
+     which flushes on all-success commit or discards on abort. */
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     txn_ins[i]                     = (fd_txn_in_t){0};
     txn_ins[i].txn                 = &txns[i];

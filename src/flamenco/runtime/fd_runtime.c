@@ -1009,22 +1009,11 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
   int sanitize_err = fd_sanitize_compute_unit_limits( txn_out );
   fd_executor_calculate_fee( txn_out, TXN( txn_in->txn ), txn_in->txn->payload, &txn_out->details.execution_fee, &txn_out->details.priority_fee );
 
-  /* Set up the transaction accounts and other txn ctx metadata. This
-     also resolves ALUT-referenced account keys and validates account
-     locks before accounts are acquired.  Bundle transactions bind to
-     the pool acquired and validated once for the whole bundle by
-     fd_runtime_prepare_bundle_accounts() and never acquire on a
-     per-transaction basis.  However, the implicit programdata state
-     must be re-derived here per-transaction, and not once up front.  An
-     earlier bundle transaction can deploy a program, which changes
-     whether a pool account parses as a program account, and therefore
-     which PD account is being implicitly accounted for. */
-  if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
-    fd_executor_setup_accounts_for_txn_bundle( runtime, txn_in, txn_out );
-    err = fd_runtime_setup_bundle_executables( runtime, bank, txn_out );
-  } else {
-    err = fd_executor_setup_accounts_for_txn( runtime, bank, txn_in, txn_out );
-  }
+  /* Set up the transaction accounts and other txn ctx metadata.  Resolves
+     ALUT-referenced account keys, validates locks, and acquires this
+     transaction's <=MAX_TX_ACCOUNT_LOCKS accounts (overlaying any prior
+     bundle members' uncommitted writes when txn_in->bundle.is_bundle). */
+  err = fd_executor_setup_accounts_for_txn( runtime, bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
     txn_out->err.is_committable = 0;
     return err;
@@ -1181,6 +1170,176 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
   }
 }
 
+static void
+fd_runtime_release_accounts_uncommitted( fd_runtime_t * runtime ) {
+  if( runtime->accounts.account_cnt || runtime->accounts.executable_cnt ) {
+    for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) runtime->accounts.account[ k ].commit = 0;
+    fd_accdb_release_ab( runtime->accdb,
+                         runtime->accounts.account_cnt, runtime->accounts.account,
+                         runtime->accounts.executable_cnt, runtime->accounts.executable );
+    runtime->accounts.account_cnt    = 0UL;
+    runtime->accounts.executable_cnt = 0UL;
+  }
+}
+
+static void
+fd_runtime_bundle_flush_overlay( fd_runtime_t * runtime,
+                                 fd_bank_t *    bank ) {
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  if( FD_UNLIKELY( !bundle->cnt ) ) return;
+
+  fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
+  fd_bundle_overlay_entry_t * chunk_ent[ MAX_TX_ACCOUNT_LOCKS ];
+  uchar const *               chunk_pks[ MAX_TX_ACCOUNT_LOCKS ];
+  int                         chunk_wr [ MAX_TX_ACCOUNT_LOCKS ];
+
+  ulong idx = 0UL;
+  while( idx<bundle->cnt ) {
+    ulong n = fd_ulong_min( bundle->cnt - idx, MAX_TX_ACCOUNT_LOCKS );
+    for( ulong k=0UL; k<n; k++ ) {
+      fd_bundle_overlay_entry_t * ent = &bundle->entries[ idx++ ];
+      chunk_ent[ k ] = ent;
+      chunk_pks[ k ] = ent->pubkey.uc;
+      chunk_wr [ k ] = FD_ACCDB_ACQUIRE_WRITE_LAZY;
+    }
+
+    fd_accdb_acquire( runtime->accdb, bank->accdb_fork_id, n, chunk_pks, chunk_wr, runtime->accounts.account );
+    for( ulong k=0UL; k<n; k++ ) {
+      fd_bundle_overlay_entry_t * ent = chunk_ent[ k ];
+      fd_acc_t *                  acc = &runtime->accounts.account[ k ];
+      acc->lamports   = ent->lamports;
+      acc->executable = ent->executable;
+      acc->pd_write   = ent->pd_write;
+      acc->data_len   = ent->data_len;
+      fd_memcpy( acc->owner, ent->owner, 32UL );
+      if( ent->data_len ) {
+        uchar * dst = fd_accdb_acc_data_mut( acc, 0UL );
+        fd_memcpy( dst, bundle->buf + ent->data_off, ent->data_len );
+      }
+      acc->commit = 1;
+
+      if( FD_UNLIKELY( ent->stake_update ) ) {
+        fd_stake_history_t stake_history[1];
+        fd_stakes_update_stake_delegation( &ent->pubkey, acc, bank,
+            fd_sysvar_cache_stake_history_view( runtime->sysvar_cache, stake_history ),
+            bundle->commit_txn_ins[ ent->last_writer_idx ] );
+      }
+      if( ent->vote_update ) {
+        int is_valid = acc->lamports &&
+                       fd_vsv_is_correct_size_owner_and_init( acc->owner, acc->data, acc->data_len );
+        fd_vote_stakes_update_state( vote_stakes, bank->vote_stakes_fork_id, &ent->pubkey, is_valid );
+      }
+      fd_runtime_lthash_account( runtime, bank, &ent->pubkey, acc, runtime->log.capture_ctx );
+    }
+    fd_accdb_release( runtime->accdb, n, runtime->accounts.account );
+  }
+}
+
+static void
+fd_runtime_bundle_capture_and_release( fd_runtime_t * runtime ) {
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
+  fd_txn_out_t * last = bundle->last_txn_out;
+  bundle->last_txn_out = NULL;
+  if( FD_LIKELY( last && last->err.is_committable && !last->err.txn_err ) ) {
+    ulong member_idx = (ulong)( last - bundle->txn_outs );
+    FD_TEST( member_idx<bundle->prepared_cnt );
+    int report_diffs = bundle->bank && fd_bank_report_runtime_diffs( bundle->bank );
+    fd_event_runtime_txn_account_diffs_t * out_diffs = report_diffs ? bundle->diffs[ member_idx ] : NULL;
+    ulong                                  diff_cnt  = 0UL;
+
+    for( ushort i=0; i<last->accounts.cnt; i++ ) {
+      if( FD_UNLIKELY( !last->accounts.is_writable[ i ] ) ) continue;
+      if( FD_UNLIKELY( !last->accounts.touched[ i ] ) ) continue;
+      fd_acc_t * acc = last->accounts.account[ i ];
+      if( FD_UNLIKELY( !acc ) ) continue;
+
+      /* Normalize drained accounts once before diff capture and overlay
+         storage so both match the committed tombstone state. */
+      if( FD_UNLIKELY( !acc->lamports ) ) {
+        acc->data_len   = 0UL;
+        acc->executable = 0;
+        fd_memset( acc->owner, 0, 32UL );
+      }
+
+      fd_pubkey_t const * pk = &last->accounts.keys[ i ];
+      if( FD_UNLIKELY( !bundle->cnt ) ) {
+        bundle->map_seed = (ulong)fd_tickcount();
+        fd_memset( bundle->map, 0xFF, sizeof(bundle->map) );
+      }
+      ulong mask = FD_BUNDLE_OVERLAY_MAP_CNT - 1UL;
+      ulong slot = fd_hash32( pk->uc, bundle->map_seed ) & mask;
+      fd_bundle_overlay_entry_t * ent = NULL;
+      int existed = 0;
+      for( ulong probe=0UL; probe<FD_BUNDLE_OVERLAY_MAP_CNT; probe++ ) {
+        ushort idx = bundle->map[ slot ];
+        if( idx==FD_BUNDLE_OVERLAY_MAP_EMPTY ) {
+          FD_TEST( bundle->cnt<FD_BUNDLE_OVERLAY_ACCT_MAX );
+          ushort new_idx = (ushort)bundle->cnt++;
+          bundle->map[ slot ] = new_idx;
+          ent = &bundle->entries[ new_idx ];
+          fd_memset( ent, 0, sizeof(*ent) );
+          ent->pubkey = *pk;
+          break;
+        }
+        fd_bundle_overlay_entry_t * cand = &bundle->entries[ idx ];
+        if( FD_LIKELY( fd_pubkey_eq( &cand->pubkey, pk ) ) ) {
+          ent     = cand;
+          existed = 1;
+          break;
+        }
+        slot = (slot + 1UL) & mask;
+      }
+      FD_TEST( ent );
+
+      /* Capture per-member diff against this member's starting state
+         (prior overlay entry if an earlier bundle member touched pk,
+         otherwise acc->prior_*) before overwriting ent. */
+      if( FD_UNLIKELY( report_diffs ) ) {
+        fd_event_runtime_txn_diff_append(
+            out_diffs, &diff_cnt, last, i,
+            existed ? ent->lamports   : acc->prior_lamports,
+            existed ? ent->executable : acc->prior_executable,
+            existed ? ent->data_len   : acc->prior_data_len,
+            existed ? ent->owner      : acc->prior_owner,
+            existed ? ( ent->data_len ? (bundle->buf + ent->data_off) : NULL )
+                    : acc->prior_data );
+      }
+
+      ulong dlen = acc->data_len;
+      ent->lamports        = acc->lamports;
+      ent->executable      = acc->executable;
+      ent->pd_write       |= acc->pd_write;
+      ent->data_len        = dlen;
+      fd_memcpy( ent->owner, acc->owner, 32UL );
+
+      if( dlen ) {
+        ulong need = fd_ulong_align_up( dlen, 64UL );
+        if( need>ent->data_cap ) {
+          FD_TEST( bundle->buf_used+need<=sizeof(bundle->buf) );
+          ent->data_off = bundle->buf_used;
+          ent->data_cap = need;
+          bundle->buf_used += need;
+        }
+        fd_memcpy( bundle->buf + ent->data_off, acc->data, dlen );
+      }
+
+      ent->stake_update   |= last->accounts.stake_update[ i ];
+      ent->vote_update    |= last->accounts.vote_update[ i ];
+      ent->last_writer_idx = (uchar)member_idx;
+    }
+    if( FD_UNLIKELY( report_diffs ) ) {
+      bundle->diff_cnt[ member_idx ] = diff_cnt;
+    }
+  }
+  if( FD_LIKELY( last ) ) {
+    for( ushort i=0; i<last->accounts.cnt; i++ )            last->accounts.account[ i ]    = NULL;
+    for( ushort i=0; i<last->accounts.executable_cnt; i++ ) last->accounts.executable[ i ] = NULL;
+  }
+
+  fd_runtime_release_accounts_uncommitted( runtime );
+}
+
 /* fd_runtime_commit_txn is a helper used by the transaction executor to
    finalize account changes back into the database.  It also handles
    txncache insertion and updates to the vote/stake cache.  TODO: This
@@ -1195,7 +1354,22 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
 
   txn_out->details.commit_start_ticks = fd_tickcount();
 
-  if( FD_UNLIKELY( !txn_out->err.txn_err ) ) {
+  if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    FD_TEST( bundle && bundle->prepared_cnt );
+    FD_TEST( !txn_out->err.txn_err );
+    FD_TEST( !bundle->failed );
+    FD_TEST( bundle->ok_cnt    ==bundle->prepared_cnt );
+    FD_TEST( bundle->commit_cnt< bundle->prepared_cnt );
+    FD_TEST( txn_out           ==&bundle->txn_outs[ bundle->commit_cnt ] );
+    FD_TEST( bank              ==bundle->bank );
+
+    if( FD_UNLIKELY( bundle->last_txn_out ) ) {
+      fd_runtime_bundle_capture_and_release( runtime );
+    }
+    bundle->commit_txn_ins[ bundle->commit_cnt ] = txn_in;
+    if( FD_UNLIKELY( txn_out->details.tips ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, txn_out->details.tips );
+  } else if( FD_UNLIKELY( !txn_out->err.txn_err ) ) {
     fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
     for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
       /* We are only interested in saving writable accounts and the fee
@@ -1206,14 +1380,6 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
       if( FD_UNLIKELY( !txn_out->accounts.touched[ i ] ) ) continue;
 
       fd_pubkey_t const * pubkey = &txn_out->accounts.keys[ i ];
-
-      /* Only the txn that owns the accdb reference commits the account
-         state.  In a bundle, an account is owned by its last writable
-         user (account_acquired==1); every other txn referencing it has
-         account_acquired==0 and skips here, so the final shared state is
-         lthashed exactly once and not double-counted.  stake_update/
-         vote_update are recomputed from the final state and were moved
-         onto this owner, so they also fire here exactly once. */
       if( FD_UNLIKELY( !txn_out->accounts.account_acquired[ i ] ) ) continue;
 
       fd_acc_t * account = txn_out->accounts.account[ i ];
@@ -1271,8 +1437,9 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
   }
 
   /* No-op transactions have no effect on the state so we should skip
-     these rollbacks. */
-  if( FD_UNLIKELY( txn_out->err.txn_err && !txn_out->err.is_noop ) ) {
+     these rollbacks.  Bundle transactions only commit when every member
+     succeeded (txn_err==0). */
+  if( FD_UNLIKELY( !txn_out->accounts.is_bundle && txn_out->err.txn_err && !txn_out->err.is_noop ) ) {
     /* With nonce account rollbacks, there are three cases:
 
        1. No nonce account in the transaction
@@ -1314,12 +1481,28 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
     }
   }
 
-  if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_txn_emit( txn_in, txn_out, bank );
+  if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) {
+    if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+      fd_bundle_overlay_t const * bundle = runtime->bundle;
+      fd_event_runtime_txn_emit_with_diffs( txn_in, txn_out, bank,
+                                            bundle->diffs   [ bundle->commit_cnt ],
+                                            bundle->diff_cnt[ bundle->commit_cnt ] );
+    } else {
+      fd_event_runtime_txn_emit( txn_in, txn_out, bank );
+    }
+  }
 
-  if( FD_LIKELY( !txn_out->accounts.is_bundle ) ) {
+  if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    bundle->commit_cnt++;
+    if( FD_UNLIKELY( bundle->commit_cnt==bundle->prepared_cnt ) ) {
+      fd_runtime_bundle_flush_overlay( runtime, bank );
+    }
+  } else {
     fd_accdb_release_ab( runtime->accdb,
                          runtime->accounts.account_cnt, runtime->accounts.account,
                          runtime->accounts.executable_cnt, runtime->accounts.executable );
+    runtime->accounts.account_cnt    = 0UL;
     runtime->accounts.executable_cnt = 0UL;
   }
 }
@@ -1331,23 +1514,32 @@ fd_runtime_cancel_txn( fd_runtime_t *      runtime,
                        fd_txn_out_t *      txn_out ) {
   FD_TEST( !txn_out->err.is_committable );
 
+  /* Dropped bundles intentionally do not emit runtime_txn events and
+     release their accdb references via fd_runtime_fini_bundle. */
+  if( FD_UNLIKELY( txn_out->accounts.is_bundle ) ) {
+    if( runtime->bundle ) runtime->bundle->failed = 1;
+    return;
+  }
+
   if( FD_UNLIKELY( bank && fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_txn_emit( txn_in, txn_out, bank );
 
-  if( FD_UNLIKELY( !txn_out->accounts.is_setup || txn_out->accounts.is_bundle ) ) return;
+  if( FD_UNLIKELY( !txn_out->accounts.is_setup ) ) return;
 
   fd_accdb_release_ab( runtime->accdb,
                        runtime->accounts.account_cnt, runtime->accounts.account,
                        runtime->accounts.executable_cnt, runtime->accounts.executable );
+  runtime->accounts.account_cnt    = 0UL;
   runtime->accounts.executable_cnt = 0UL;
 }
 
 void
 fd_runtime_fini_bundle( fd_runtime_t * runtime ) {
-  fd_accdb_release_ab( runtime->accdb,
-    runtime->accounts.account_cnt, runtime->accounts.account,
-    runtime->accounts.executable_cnt, runtime->accounts.executable );
-  runtime->accounts.account_cnt    = 0UL;
-  runtime->accounts.executable_cnt = 0UL;
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
+  /* A bundle must either be committed in full or cancelled in full. */
+  FD_TEST( !bundle->commit_cnt || bundle->commit_cnt==bundle->prepared_cnt );
+  fd_runtime_release_accounts_uncommitted( runtime );
+  fd_memset( bundle, 0, offsetof(fd_bundle_overlay_t, map) );
 }
 
 static inline void
@@ -1391,22 +1583,15 @@ fd_runtime_new_txn_out( fd_txn_in_t const * txn_in,
 
   txn_out->accounts.is_setup           = 0;
   txn_out->accounts.is_bundle          = txn_in->bundle.is_bundle;
-  if( FD_LIKELY( !txn_in->bundle.is_bundle ) ) txn_out->accounts.cnt= 0UL;
+  txn_out->accounts.cnt                = 0UL;
 
   FD_STATIC_ASSERT( offsetof(fd_txn_out_t, accounts.touched)-offsetof(fd_txn_out_t, accounts.stake_update)==4UL*MAX_TX_ACCOUNT_LOCKS, txn_out_flags_contiguous );
   memset( txn_out->accounts.is_writable,  0, sizeof(txn_out->accounts.is_writable) );
   memset( txn_out->accounts.stake_update, 0, 5UL*MAX_TX_ACCOUNT_LOCKS );
   txn_out->accounts.nonce_idx_in_txn            = ULONG_MAX;
 
-  /* For bundle transactions the resolved key list is bound once up
-     front by fd_runtime_prepare_bundle_accounts() before this runs per
-     transaction, so preserve it here.  For a non-bundle transaction the
-     executable list is built in fd_executor_setup_accounts_for_txn(),
-     so reset it here. */
-  if( FD_LIKELY( !txn_in->bundle.is_bundle ) ) {
-    txn_out->accounts.executable_cnt         = 0UL;
-    txn_out->accounts.executable_skipped_cnt = 0;
-  }
+  txn_out->accounts.executable_cnt         = 0UL;
+  txn_out->accounts.executable_skipped_cnt = 0;
   txn_out->accounts.nonce_rollback_data_len     = 0UL;
   txn_out->accounts.fee_payer_rollback_lamports = 0UL;
 
@@ -1434,6 +1619,15 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
                                     fd_bank_t *         bank,
                                     fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out ) {
+  if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    FD_TEST( bundle && bundle->prepared_cnt );
+    FD_TEST( bank==bundle->bank );
+    FD_TEST( !bundle->failed && !bundle->commit_cnt );
+    FD_TEST( bundle->ok_cnt<bundle->prepared_cnt );
+    FD_TEST( txn_out==&bundle->txn_outs[ bundle->ok_cnt ] );
+    fd_runtime_bundle_capture_and_release( runtime );
+  }
   fd_runtime_reset_runtime( runtime );
   fd_runtime_sysvar_cache_refresh( runtime, bank );
 
@@ -1479,6 +1673,16 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
   }
   ulong cu_after = txn_out->details.compute_budget.compute_meter;
   runtime->metrics.cu_cum += fd_ulong_sat_sub( cu_before, cu_after );
+
+  if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
+    fd_bundle_overlay_t * bundle = runtime->bundle;
+    bundle->last_txn_out = txn_out;
+    if( FD_LIKELY( txn_out->err.is_committable && !txn_out->err.txn_err ) ) {
+      bundle->ok_cnt++;
+    } else {
+      bundle->failed = 1;
+    }
+  }
 
   /* Phase 2: Capture TxnResult after execution and write to disk. */
   if( FD_UNLIKELY( dump_txn && runtime->log.txn_dump_ctx ) ) {
@@ -2054,58 +2258,25 @@ fd_account_meta_checked_sub_lamports( fd_acc_t * acc,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* reuse_bundle_executable scans the runtime's deduplicated
-   account pools for a programdata account matching programdata_key that
-   was already opened by an earlier transaction in the bundle (either as
-   a regular transaction account or as a programdata account).  Returns
-   the existing fd_acc_t so it can be reused instead of re-acquiring it,
-   or NULL if none is found.  Must only be called for bundle txns. */
-
-static fd_acc_t *
-reuse_bundle_executable( fd_runtime_t *      runtime,
-                         fd_pubkey_t const * programdata_key ) {
-  for( ulong j=0UL; j<runtime->accounts.account_cnt; j++ ) {
-    if( FD_LIKELY( !fd_pubkey_eq( fd_type_pun_const( &runtime->accounts.account[ j ].pubkey ), programdata_key ) ) ) continue;
-    return &runtime->accounts.account[ j ];
-  }
-  for( ulong j=0UL; j<runtime->accounts.executable_cnt; j++ ) {
-    if( FD_LIKELY( !fd_pubkey_eq( fd_type_pun_const( &runtime->accounts.executable[ j ].pubkey ), programdata_key ) ) ) continue;
-    return &runtime->accounts.executable[ j ];
-  }
-  return NULL;
-}
-
 int
 fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
                                     fd_bank_t *         bank,
                                     fd_txn_in_t const * txn_ins,
                                     fd_txn_out_t *      txn_outs,
                                     ulong               txn_cnt ) {
-
-# define FD_BUNDLE_ACCT_MAX (FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS)
+  FD_TEST( txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE );
+  fd_bundle_overlay_t * bundle = runtime->bundle;
+  FD_TEST( bundle );
 
   runtime->accounts.account_cnt    = 0UL;
   runtime->accounts.executable_cnt = 0UL;
 
+  fd_memset( bundle, 0, offsetof(fd_bundle_overlay_t, map) );
+  bundle->prepared_cnt = txn_cnt;
+  bundle->bank         = bank;
+  bundle->txn_outs     = txn_outs;
+
   fd_runtime_sysvar_cache_refresh( runtime, bank );
-
-  uchar const * acquire_pubkeys[ FD_BUNDLE_ACCT_MAX ];
-  int           acquire_writable[ FD_BUNDLE_ACCT_MAX ];
-  ulong         acquire_cnt = 0UL;
-
-  /* Drop any bundles that contain too many large accounts. These would
-     exceed the loaded accounts data size, so they are fine to drop.
-     We need to drop them before reserving slots for them in the
-     accountsdb cache, as the accountsdb cache only contains enough
-     slots for transactions that respect the loaded accounts data size
-     limit. */
-  ulong largest_class     = FD_ACCDB_CACHE_CLASS_CNT-1UL;
-  ulong largest_class_max = fd_accdb_largest_class_acct_max( runtime->accdb );
-  ulong largest_class_cnt = 0UL;
-
-  /* First resolve a deduped set of account keys for all txns in the
-    bundle.  This includes static account keys as well as ALUT resolved
-    addresses. */
 
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_in_t const * txn_in  = &txn_ins [ i ];
@@ -2124,245 +2295,14 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       txn_out->accounts.account[ j ]          = NULL;
       txn_out->accounts.account_acquired[ j ] = 0U;
     }
-    /* Validate account locks before the union acquire below, bounding
-       the deduped set within the accdb acquire limit. */
     if( FD_LIKELY( err==FD_RUNTIME_EXECUTE_SUCCESS ) ) err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
     if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
       txn_out->err.txn_err = err;
+      bundle->prepared_cnt = 0UL;
+      bundle->txn_outs     = NULL;
       return err;
     }
-
-    uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
-    for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
-      fd_pubkey_t const * key = &txn_out->accounts.keys[ j ];
-      int writable = fd_runtime_account_is_writable_idx_flat( j, key, TXN( txn_in->txn ), bpf_upgradeable )
-                   ? FD_ACCDB_ACQUIRE_WRITE_LAZY : FD_ACCDB_ACQUIRE_READ;
-      int dup = 0;
-      for( ulong k=0UL; k<acquire_cnt; k++ ) if( FD_UNLIKELY( !memcmp( acquire_pubkeys[ k ], key->uc, 32UL ) ) ) { acquire_writable[ k ] |= writable; dup = 1; break; }
-      if( FD_UNLIKELY( dup ) ) continue;
-
-      /* Check that this transaction doesn't exceed the capacity of the
-         largest cache class. */
-      ulong data_len     = fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, key->uc );
-      largest_class_cnt += (ulong)( fd_accdb_cache_class( data_len )==largest_class );
-      if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
-        txn_out->err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-        return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-      }
-
-      FD_TEST( acquire_cnt<FD_BUNDLE_ACCT_MAX );
-      acquire_pubkeys [ acquire_cnt ] = key->uc;
-      /* Acquire writable if any bundle member can write this account. */
-      acquire_writable[ acquire_cnt ] = writable;
-      acquire_cnt++;
-    }
   }
 
-  if( FD_LIKELY( acquire_cnt ) ) {
-    fd_accdb_acquire_a( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, acquire_writable, runtime->accounts.account );
-    runtime->accounts.account_cnt = acquire_cnt;
-  }
-
-  for( ulong i=0UL; i<txn_cnt; i++ ) {
-    fd_txn_out_t * txn_out = &txn_outs[ i ];
-    for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
-      txn_out->accounts.account[ j ] = NULL;
-      for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) {
-        fd_acc_t * acc = &runtime->accounts.account[ k ];
-        if( FD_LIKELY( !fd_pubkey_eq( fd_type_pun_const( &acc->pubkey ), &txn_out->accounts.keys[ j ] ) ) ) continue;
-        txn_out->accounts.account[ j ]           = acc;
-        txn_out->accounts.starting_lamports[ j ] = acc->prior_lamports;
-        txn_out->accounts.starting_data_len[ j ] = acc->prior_data_len;
-        memcpy( &txn_out->accounts.starting_owner[ j ], acc->prior_owner, sizeof(fd_pubkey_t) );
-        break;
-      }
-    }
-  }
-
-  /* Do the same for executable accounts (programdata accounts).  Dedup
-    against all other executable-only accounts as well as ones that
-    were already included. */
-
-  fd_pubkey_t   programdata_keys[ FD_BUNDLE_ACCT_MAX ];
-  uchar const * pd_pubkeys      [ FD_BUNDLE_ACCT_MAX ];
-  ulong         pd_cnt = 0UL;
-
-  FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-
-  for( ulong i=0UL; i<runtime->accounts.account_cnt; i++ ) {
-    fd_acc_t * acc = &runtime->accounts.account[ i ];
-    if( FD_LIKELY( memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) continue;
-    fd_bpf_state_t program_loader_state[1];
-    if( FD_UNLIKELY( fd_bpf_loader_program_get_state( acc, program_loader_state )!=FD_EXECUTOR_INSTR_SUCCESS ) ) continue;
-    if( FD_UNLIKELY( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) continue;
-
-    fd_pubkey_t const * programdata_key = &program_loader_state->inner.program.programdata_address;
-    /* PD is not live as of the parent, so there is nothing to acquire
-       from the parent.  We will still need its latest length for loaded
-       accounts data size, but that is taken care of per transaction by
-       fd_runtime_setup_bundle_executables() without acquiring. */
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) continue;
-
-    /* Already part of the transaction account pool, or already queued. */
-    if( reuse_bundle_executable( runtime, programdata_key ) ) continue;
-    int dup = 0;
-    for( ulong u=0UL; u<pd_cnt; u++ ) if( FD_UNLIKELY( !memcmp( programdata_keys[ u ].uc, programdata_key->uc, 32UL ) ) ) { dup = 1; break; }
-    if( dup ) continue;
-
-    /* Check that any large implicit programdata accounts also do not
-       cause the bundle to exceed the loaded accounts data size limit. */
-    ulong programdata_len = fd_accdb_data_len( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc );
-    largest_class_cnt    += (ulong)( fd_accdb_cache_class( programdata_len )==largest_class );
-    if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
-      /* Find the transaction that declares the program so that the
-         error can be attributed to the correct transaction. */
-      ulong t = 0UL;
-      while( (t+1UL)<txn_cnt && fd_runtime_find_index_of_account( &txn_outs[ t ], fd_type_pun_const( &acc->pubkey ) )==ULONG_MAX ) t++;
-      fd_accdb_release_a( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
-      runtime->accounts.account_cnt = 0UL;
-      txn_outs[ t ].err.txn_err     = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-    }
-
-    FD_TEST( pd_cnt<FD_BUNDLE_ACCT_MAX );
-    programdata_keys[ pd_cnt ] = *programdata_key;
-    pd_pubkeys[ pd_cnt ]       = programdata_keys[ pd_cnt ].uc;
-    pd_cnt++;
-  }
-
-  /* acquire_b refunds the per-class reservations acquire_a made for the
-    union (reserved_cnt==acquire_cnt) that did not turn out to be
-    programdata.  Skip it entirely for an empty bundle (nothing was
-    reserved and nothing is executable). */
-  if( FD_LIKELY( acquire_cnt || pd_cnt ) ) {
-    fd_accdb_acquire_b( runtime->accdb, bank->parent_accdb_fork_id, acquire_cnt, pd_cnt, pd_pubkeys, runtime->accounts.executable );
-  }
-  runtime->accounts.executable_cnt = pd_cnt;
-
-  return FD_RUNTIME_EXECUTE_SUCCESS;
-
-# undef FD_BUNDLE_ACCT_MAX
-}
-
-int
-fd_runtime_setup_bundle_executables( fd_runtime_t * runtime,
-                                     fd_bank_t *    bank,
-                                     fd_txn_out_t * txn_out ) {
-  FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-
-  ushort exe_cnt = 0;
-  txn_out->accounts.executable_skipped_cnt = 0;
-  for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    /* The checks below mimic the ones in the non-bundle path.  The
-       difference is only the source of state as of this transaction.
-       Here it's from the live pool when possible, and in the non-bundle
-       path it's from the accdb. */
-    fd_acc_t * acc = txn_out->accounts.account[ i ]; /* This has gone through zero-lamport reset by fd_executor_setup_accounts_for_txn_bundle(). */
-    if( FD_LIKELY( memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) continue;
-    fd_bpf_state_t program_loader_state[1];
-    if( FD_UNLIKELY( fd_bpf_loader_program_get_state( acc, program_loader_state )!=FD_EXECUTOR_INSTR_SUCCESS ) ) continue;
-    if( FD_UNLIKELY( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) continue;
-
-    fd_pubkey_t const * programdata_key = &program_loader_state->inner.program.programdata_address;
-
-    /* Declared PD is charged as a plain top-level transaction account
-       and is preferred by fd_runtime_get_executable_account(). */
-    if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, programdata_key )!=ULONG_MAX ) ) continue;
-
-    fd_acc_t * programdata = reuse_bundle_executable( runtime, programdata_key );
-
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
-      /* PD is not live as of the parent.  Length only, and no
-         executable[] entry, so the loader reports "Program is not
-         deployed" exactly as the non-bundle path does.  The non-bundle
-         path takes the length from the latest accdb view committed on
-         this fork.  The equivalent here is the live pool copy, which an
-         earlier bundle transaction may have created, resized or
-         drained.  Only a LIVE PD is recorded.  Membership in the
-         skipped list is the liveness answer, so a dead PD is left out
-         entirely rather than recorded with a zero length: a live PD may
-         itself have zero-length data, and Agave still charges the
-         64-byte base for that. */
-      ulong skip_len;
-      if( FD_LIKELY( programdata ) ) {
-        /* A dead PD must contribute nothing to loaded accounts data
-           size.  Like every other consumer, the lamports need to be
-           checked first.  The pool copy that programdata points to has
-           an up to date lamports, but it is not necessarily otherwise
-           normalized: zero length, non-executable, and system-owned.
-           The reset in setup_accounts_for_txn_bundle() only covers the
-           declared accounts of the transaction.  If PD were declared,
-           it would have short circuited above.  So an in-bundle Close
-           leaves PD here at zero lamports with length at
-           SIZE_OF_UNINITIALIZED. */
-        if( FD_UNLIKELY( !programdata->lamports ) ) continue;
-        skip_len = programdata->data_len;
-      } else {
-        /* At this point, this PD
-           - has no pool copy, so no bundle transaction declares PD, and
-           - it is not live on the parent.
-
-           So PD was created this slot by something outside the bundle,
-           and only the latest accdb view has the length we need for
-           accounting.  It may also have been created and closed within
-           this slot, in which case it is dead and contributes nothing. */
-        int   probe_pd  = 0;
-        ulong probe_len = 0UL;
-        ulong probe_lamports = 0UL;
-        if( FD_UNLIKELY( !fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, programdata_key->uc, &probe_pd, &probe_len, &probe_lamports ) ) ) continue;
-        if( FD_UNLIKELY( !probe_lamports ) ) continue;
-        skip_len = probe_len;
-      }
-      ushort s = txn_out->accounts.executable_skipped_cnt++;
-      txn_out->accounts.executable_skipped_key[ s ] = *programdata_key;
-      txn_out->accounts.executable_skipped_len[ s ] = skip_len;
-      continue;
-    }
-
-    /* At this point, PD exists in the parent.  So prepare() must have
-       acquired PD, either in accounts[] if a bundle transaction
-       declares it, or in executable[] aka implied load from the parent.
-       A miss would imply that a pool account only began parsing as
-       Program{PD} after prepare() computed the acquire set, naming a PD
-       no bundle transaction declares.  This should not be possible,
-       because only the DeployWithMaxDataLen instruction writes
-       Program{PD}.  The instruction declares PD, and its CreateAccount
-       CPI cannot succeed against a PD that is already live on the
-       parent.  We cannot acquire the PD at this point, since a
-       mid-bundle acquire of an account the bundle might be holding as
-       writable would violate the accdb acquire contract.  So fail the
-       bundle. */
-    if( FD_UNLIKELY( !programdata ) ) {
-      FD_BASE58_ENCODE_32_BYTES( programdata_key->uc, pd_str );
-      FD_BASE58_ENCODE_64_BYTES( txn_out->details.signature.uc, sig_str );
-      FD_LOG_INFO(( "dropping bundle: bundle txn %s in slot %lu implies unacquired programdata %s", sig_str, bank->f.slot, pd_str ));
-      return FD_RUNTIME_TXN_ERR_PROGRAM_ACCOUNT_NOT_FOUND;
-    }
-
-    int from_parent = ( programdata>=runtime->accounts.executable ) &&
-                      ( programdata< runtime->accounts.executable+runtime->accounts.executable_cnt ) &&
-                      ( bank->parent_accdb_fork_id.val!=bank->accdb_fork_id.val );
-    txn_out->accounts.executable[ exe_cnt ]             = programdata;
-    txn_out->accounts.executable_from_parent[ exe_cnt ] = from_parent;
-    if( from_parent ) {
-      /* A from_parent copy is one no bundle transaction declared, hence
-         one no bundle transaction could have modified, because mutating
-         PD requires declaring it writable.  So the probe from accdb
-         reports the latest state that we need. */
-      int   pd  = 0;
-      ulong len = ULONG_MAX;
-      ulong lamports = 0UL;
-      fd_accdb_probe_pd_this_fork( runtime->accdb, bank->accdb_fork_id, programdata_key->uc, &pd, &len, &lamports );
-      txn_out->accounts.executable_pd_write    [ exe_cnt ] = pd;
-      txn_out->accounts.executable_cur_len     [ exe_cnt ] = len;
-      txn_out->accounts.executable_cur_lamports[ exe_cnt ] = lamports;
-    } else {
-      txn_out->accounts.executable_pd_write    [ exe_cnt ] = 0;
-      txn_out->accounts.executable_cur_len     [ exe_cnt ] = ULONG_MAX;
-      txn_out->accounts.executable_cur_lamports[ exe_cnt ] = 0UL;
-    }
-    exe_cnt++;
-  }
-  txn_out->accounts.executable_cnt = exe_cnt;
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }

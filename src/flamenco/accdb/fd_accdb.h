@@ -413,10 +413,6 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   int *                 writable,
                   fd_acc_t *            out_accs );
 
-/* fd_accdb_acquire_a and fd_accdb_acquire_b together must not acquire
-   more accounts of the largest cache class than
-   fd_accdb_largest_class_acct_max. */
-
 void
 fd_accdb_acquire_a( fd_accdb_t *          accdb,
                     fd_accdb_fork_id_t    fork_id,
@@ -453,14 +449,6 @@ void
 fd_accdb_release( fd_accdb_t * accdb,
                   ulong        accs_cnt,
                   fd_acc_t *   accs );
-
-/* fd_accdb_largest_class_acct_max returns the most accounts of the
-   largest cache class that one two-phase acquire may hold: those found
-   by fd_accdb_acquire_a plus those acquired by fd_accdb_acquire_b.  The
-   cache does not reserve for more, so the caller must not exceed it. */
-
-ulong
-fd_accdb_largest_class_acct_max( fd_accdb_t const * accdb );
 
 /* fd_accdb_release_a abandons a two-phase acquire after
    fd_accdb_acquire_a, without calling fd_accdb_acquire_b.  It releases
